@@ -11,9 +11,13 @@ Captures the lifecycle events exposed by each CLI: user prompts, assistant respo
 ```bash
 # Generate Claude Code hooks config
 agent-strace setup
+# Check the hooks you added to Claude Code settings (read-only; no trace is created)
+agent-strace setup --cli claude --verify
 
 # Install OpenAI Codex user-level hooks
 agent-strace setup --cli codex
+# Check installed Codex config and executable (read-only; no trace is created)
+agent-strace setup --cli codex --verify
 
 # Install Gemini CLI extension hooks
 agent-strace setup --cli gemini
@@ -34,7 +38,7 @@ agent-strace setup --global
 agent-strace setup --no-redact
 ```
 
-`agent-strace setup` prints the hooks JSON. Add it to `~/.claude/settings.json` (user-level, applies to all projects):
+`agent-strace setup` prints the hooks JSON and the file to add it to: `~/.claude/settings.json` (user-level, applies to all projects), or `$CLAUDE_CONFIG_DIR/settings.json` when that variable is set:
 
 ```json
 {
@@ -52,15 +56,85 @@ agent-strace setup --no-redact
 
 Then use Claude Code normally. Sessions appear in `.agent-traces/`.
 
+To keep traces somewhere else, set `AGENT_TRACE_DIR` (a relative path resolves against the working directory). Hooks write there, and `list`, `replay`, `health` and the other commands read from there unless you pass `--trace-dir`. An empty value is treated as unset. See [global options](commands.md#global-options).
+
+Traces can contain prompts and tool output, so `.agent-traces/` writes its own `.gitignore` and stays out of git by default. To commit a trace deliberately, use `git add -f`.
+
 ```bash
 agent-strace list     # list sessions
 agent-strace replay   # replay the latest
 agent-strace explain  # plain-English summary
 ```
 
+### Claude Code hook verification
+
+`agent-strace setup --cli claude --verify` checks the Claude Code hooks without
+changing any file. It reads the user settings file:
+`$CLAUDE_CONFIG_DIR/settings.json` when that variable is set in your shell,
+otherwise `~/.claude/settings.json`. As in Claude Code, a set value is used as
+is: `~` is not expanded, a relative path starts from the current directory, and
+an empty value means the current directory. That file must be valid JSON and
+contain each of the 7 generated hooks exactly once, as a `command` handler. The
+`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart` and
+`SessionEnd` hooks need a match-all matcher (`""`, `"*"` or omitted).
+Unrelated hooks and extra fields such as `timeout` are allowed. Stale
+AgentTrace hooks, hooks under the wrong event, an `if` or `args` field on an
+AgentTrace hook, and mixed redaction modes fail. Any consistent redaction mode
+passes, whatever flags you pass to `--verify`. The check also runs
+`agent-strace --version` from `PATH` and fails if it is missing or reports
+another version.
+
+It also reads the other settings layers that can stop these hooks:
+
+- `.claude/settings.json` and `.claude/settings.local.json` in the current
+  directory. Run the check from the directory where you start Claude Code.
+- Managed settings: `managed-settings.json` and the `managed-settings.d/*.json`
+  drop-ins in `/Library/Application Support/ClaudeCode` (macOS),
+  `/etc/claude-code` (Linux and WSL) or `C:\Program Files\ClaudeCode`
+  (Windows).
+
+The check fails when:
+
+- `disableAllHooks` is `true` in the highest layer that sets it (managed, then
+  local, then project, then user). An invalid managed value is ignored, as
+  Claude Code does. In other files it must be `true` or `false`.
+- `disableAllHooks` is `true` in user settings and only a project or local file
+  sets it back to `false`. Other projects then run no hooks.
+- Managed settings set `allowManagedHooksOnly` to anything but `false`. Claude
+  Code reads an invalid value as `true`, and then runs only managed hooks.
+- A settings file it reads is not valid JSON or cannot be read. A missing
+  project, local or managed file is fine. Claude Code skips a managed file that
+  the OS will not let it read, so the check skips it too.
+- A project, local or managed file has AgentTrace hooks that are not exact
+  copies of the user settings hooks. Claude Code merges hooks from all layers
+  and runs an identical handler once, so exact copies pass. Other copies can
+  record events twice or with another redaction mode.
+
+**A passing check does not mean Claude Code trusted this folder, ran the hooks
+or captured events.** In an interactive session, Claude Code runs no hooks
+until you accept the workspace trust dialog. Run a local session and inspect it
+with `agent-strace list` and `agent-strace inspect SESSION_ID`.
+
+Not checked: other settings values (run `claude doctor`), the `--settings`,
+`--setting-sources`, `--bare` and `--safe-mode` flags, MDM and server-managed
+policy, plugin and skill hooks, and `settings.local.json` at the repository
+root when you start Claude Code in a subdirectory or worktree. A
+`CLAUDE_CONFIG_DIR` set only in a settings `env` block is not followed.
+
 ### OpenAI Codex hooks
 
-`agent-strace setup --cli codex` writes user-level hooks to `$CODEX_CONFIG_DIR/hooks.json` or `~/.codex/hooks.json`, and also prints the JSON:
+`agent-strace setup --cli codex` writes user-level hooks to `$CODEX_HOME/hooks.json`, or to `~/.codex/hooks.json` when `CODEX_HOME` is unset or empty, and also prints the JSON shown below. This is the directory Codex reads.
+
+As in Codex, a set `CODEX_HOME` must name an existing directory, and `~` in its value is not expanded. Otherwise setup fails and writes nothing. Setup creates `~/.codex` when it is missing. Codex does not read `CODEX_CONFIG_DIR`, so setup ignores it and prints a note when it names another directory. Older agent-strace versions wrote `hooks.json` there, where Codex never loads it. You can delete that stale file.
+
+Before replacing an existing file, setup copies its original bytes once to `hooks.json.agent-strace.bak` in the same directory. Repeated setup runs preserve that first backup. To restore the pre-AgentTrace config:
+
+```bash
+cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json
+```
+
+When `CODEX_HOME` is set, use `cp "$CODEX_HOME/hooks.json.agent-strace.bak" "$CODEX_HOME/hooks.json"` instead. If no config existed before setup, no backup is created; remove the generated `hooks.json` from that directory. **Setup replaces the entire hooks file**; if you added other tools after a prior backup, inspect and merge hooks manually instead of blindly re-running setup.
+
 
 ```json
 {
@@ -69,22 +143,67 @@ agent-strace explain  # plain-English summary
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex user-prompt" }] }],
     "PreToolUse": [{ "matcher": ".*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex pre-tool" }] }],
     "PostToolUse": [{ "matcher": ".*", "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex post-tool" }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex stop" }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex stop" }] }],
+    "SubagentStart": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex subagent-start" }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex subagent-stop" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex session-end", "timeout": 3 }] }]
   }
 }
 ```
 
-Codex sends one JSON object to each command hook on stdin. agent-strace records the common Codex fields (`session_id`, `turn_id`, `tool_use_id`, `tool_name`, `tool_input`, `tool_response`, `prompt`, and `last_assistant_message`) into the same `.agent-traces/` session store used by Claude Code.
+Codex sends one JSON object to each command hook on stdin. agent-strace records the common Codex fields (`session_id`, `turn_id`, `tool_use_id`, `tool_name`, `tool_input`, `tool_response`, `prompt`, `last_assistant_message`, and for subagent hooks `agent_id` and `agent_type`) into the same `.agent-traces/` session store used by Claude Code. `SessionEnd` records a `session_end` event; its `timeout` of 3 seconds is the most Codex allows for that hook. A Codex subagent is not a separate session: `SubagentStart` and `SubagentStop` are recorded as `subagent_start` and `subagent_stop` events in the parent's trace, and the subagent's tool calls are recorded there too. See the [capture matrix](capture-matrix.md#openai-codex) for details.
+
+**Upgrading from an earlier agent-strace:** installs made before `SessionEnd`, `SubagentStart` and `SubagentStop` were added do not have those hooks, so Codex traces have no `session_end` or subagent events. Re-run `agent-strace setup --cli codex`, then trust the new hooks in `/hooks`; Codex treats them as new hooks, and `codex exec` skips them until they are trusted. `agent-strace setup --cli codex --verify` reports them as missing until setup is re-run.
 
 If Codex does not list the hooks after you create the file:
 
-- Use the root `~/.codex/hooks.json` file for user-level hooks, or `<repo>/.codex/hooks.json` for project-level hooks. `~/.codex/hooks/hooks.json` is for plugin-bundled hooks and is not the normal user config path.
-- Check `~/.codex/config.toml` and remove `[features].hooks = false` if present. Hooks are enabled by default unless a user, system, or admin config layer disables them.
-- Reload Codex or press refresh in the Hooks view. Non-managed command hooks must be reviewed and trusted before they run.
+- Use the root `$CODEX_HOME/hooks.json` file (default `~/.codex/hooks.json`) for user-level hooks, or `<repo>/.codex/hooks.json` for project-level hooks. `$CODEX_HOME/hooks/hooks.json` is for plugin-bundled hooks and is not the normal user config path.
+- Run setup with the same `CODEX_HOME` that Codex sees. Setup resolves the directory from its own environment.
+- Check `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) and remove `[features].hooks = false` (or the legacy `[features].codex_hooks = false`) if present. Hooks are enabled by default unless a user, system, or admin config layer disables them.
+- Reload Codex or press refresh in the Hooks view. Non-managed command hooks must be reviewed and trusted before they run. `codex exec` skips untrusted hooks without a warning, so trust them in an interactive session's `/hooks` view before relying on headless runs.
+
+To diagnose the installed **Codex user-level** configuration without changing
+files, run `agent-strace setup --cli codex --verify`. It checks that
+`hooks.json` in the directory Codex reads (`$CODEX_HOME`, or `~/.codex` when
+`CODEX_HOME` is unset or empty) is valid and
+contains the generated commands expected by this AgentTrace version. Unrelated
+user hooks are allowed. It also verifies that `agent-strace` is on `PATH`
+and that its `--version` output matches this installation, and returns non-zero
+for missing/stale config, hooks disabled in `config.toml`, a set `CODEX_HOME`
+that is not an existing directory, missing executable or version mismatch.
+Like setup, it ignores `CODEX_CONFIG_DIR` and prints a note when it names
+another directory. A Codex project-specific hooks file is **not** checked by
+this command.
+
+The check also reads `config.toml` from the same directory and fails when its
+top-level `[features]` table sets `hooks = false` (including the dotted form
+`features.hooks = false`). The legacy key `codex_hooks` counts too; when both
+keys are set, `hooks` wins, as in Codex. A missing `config.toml` or an unset
+key passes because Codex enables hooks by default. Invalid TOML, or a
+non-boolean value for either key, fails with a diagnostic naming the file,
+because Codex rejects such a config. Codex profiles
+(`[profiles.<name>.features]`), `-c` overrides, and project, system, or managed
+config layers are **not** checked. On Python 3.10, which has no `tomllib`, a
+minimal built-in reader looks only for these keys and does not validate the
+rest of the file.
+
+**A passing check does not mean Codex has enabled or trusted these hooks, that
+a provider process ran, or that events were captured.** Reload Codex, review
+the command hooks in its Hooks UI, run a local test session, and use
+`agent-strace list` / `agent-strace inspect SESSION_ID` to inspect
+actually observed evidence. Verification invokes only the local AgentTrace
+executable with `--version`; it does not execute hooks or write config.
+
+A successful verification prints the installed hooks path, matching event count,
+actual redaction mode, the `config.toml` path and hooks feature state, and
+resolved executable path and version. It accepts
+consistent default, `--redact` and `--no-redact` installations regardless
+of flags passed to `--verify`. On mismatches, inspect and edit the reported
+hook entry; re-running setup can overwrite non-AgentTrace user hooks.
 
 ### Gemini CLI hooks
 
-`agent-strace setup --cli gemini` writes a Gemini CLI extension:
+`agent-strace setup --cli gemini` writes a Gemini CLI extension to the user extensions directory that Gemini CLI loads:
 
 ```
 ~/.gemini/extensions/agent-strace/
@@ -93,7 +212,11 @@ If Codex does not list the hooks after you create the file:
     └── hooks.json
 ```
 
-Set `GEMINI_CONFIG_DIR` to install into a different Gemini config directory. The generated `hooks.json` registers `SessionStart`, `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, and `SessionEnd` command hooks:
+When `GEMINI_CLI_HOME` is set and not empty, setup writes to `$GEMINI_CLI_HOME/.gemini/extensions/agent-strace` instead, as Gemini CLI does. The value is used as is: `~` is not expanded, and a relative value starts from the current directory. Run setup with the same `GEMINI_CLI_HOME` that Gemini CLI sees, and prefer an absolute path: a relative one only matches when both start in the same directory. Setup creates missing directories, as Gemini CLI does, and prints the paths it wrote.
+
+Gemini CLI does not read `GEMINI_CONFIG_DIR`, so setup ignores it and prints a note when it names a different directory. In that case an older agent-strace version may have installed the extension under `$GEMINI_CONFIG_DIR/extensions/agent-strace`, which Gemini CLI does not load. You can delete that copy.
+
+The generated `hooks.json` registers `SessionStart`, `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, and `SessionEnd` command hooks:
 
 ```json
 {
@@ -168,12 +291,16 @@ Set `COPILOT_HOME` to install into a different Copilot config directory. The gen
     "postToolUse": [{ "type": "command", "command": "agent-strace hook --provider copilot post-tool", "timeoutSec": 10 }],
     "postToolUseFailure": [{ "type": "command", "command": "agent-strace hook --provider copilot post-tool-failure", "timeoutSec": 10 }],
     "agentStop": [{ "type": "command", "command": "agent-strace hook --provider copilot stop", "timeoutSec": 10 }],
+    "subagentStart": [{ "type": "command", "command": "agent-strace hook --provider copilot subagent-start", "timeoutSec": 10 }],
+    "subagentStop": [{ "type": "command", "command": "agent-strace hook --provider copilot subagent-stop", "timeoutSec": 10 }],
     "sessionEnd": [{ "type": "command", "command": "agent-strace hook --provider copilot session-end", "timeoutSec": 10 }]
   }
 }
 ```
 
-Copilot sends hook payloads on stdin. agent-strace records session starts, user prompts, hook-visible tool calls/results, stop markers, and session ends. Assistant text capture depends on the fields Copilot includes; stop hooks often provide `transcript_path` and `stop_reason` rather than response text.
+Copilot sends hook payloads on stdin. agent-strace records session starts, user prompts, hook-visible tool calls/results, failed tools, stop markers, subagent starts and stops, and session ends. Copilot's stop hook provides `transcriptPath` and `stopReason` but no response text, so assistant responses are not captured.
+
+Copilot can fire the first `userPromptSubmitted` before `sessionStart`. A subagent started with the `task` tool is recorded as its own session with no start and no end; the parent's `subagentStart` and `subagentStop` hooks link it to the parent, so `agent-strace tree` shows it. If you set up Copilot hooks before this release, re-run `agent-strace setup --cli copilot` (or update the plugin) to register the subagent hooks; sessions captured earlier stay unlinked. See the [capture matrix](capture-matrix.md#github-copilot-cli) for the verified Copilot CLI version and known gaps.
 
 Stop and session-end coverage is provider-defined. agent-strace records these hooks when the agent CLI emits them, including empty stop payloads, but it cannot force an agent to emit a stop hook for every UI action such as deleting a conversation or interrupting a run.
 
@@ -332,6 +459,8 @@ call_llm([{"role": "user", "content": "Fix the bug"}])
 meta = end_session()
 print(f"Replay with: agent-strace replay {meta.session_id}")
 ```
+
+`start_session()` writes to `$AGENT_TRACE_DIR` when it is set and non-empty, else `.agent-traces`, so the CLI reads the same store. An explicit `start_session(trace_dir=...)` wins.
 
 ---
 

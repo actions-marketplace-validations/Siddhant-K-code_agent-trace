@@ -4,6 +4,26 @@ Full flag reference for every `agent-strace` command.
 
 ---
 
+## Global options
+
+```
+agent-strace [--trace-dir DIR] <command> ...
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--trace-dir DIR` | `$AGENT_TRACE_DIR`, else `.agent-traces` | Trace store that commands read and write |
+
+The store is chosen in this order:
+
+1. `--trace-dir DIR`, when given.
+2. `$AGENT_TRACE_DIR`, when set to a non-empty value. Hooks and auto-instrumentation write to the same directory, so `list`, `replay`, `health`, `mcp` and the other commands see their sessions.
+3. `.agent-traces`.
+
+An empty `AGENT_TRACE_DIR` is treated as unset. Relative paths resolve against the current working directory.
+
+---
+
 ## Session capture
 
 ### `record`
@@ -31,13 +51,14 @@ Capture an MCP HTTP/SSE server session. Listens on `--port` (default: 3100) and 
 ### `setup`
 ```
 agent-strace setup [--cli claude|codex|gemini|cursor|copilot|all]
-                    [--redact | --no-redact] [--global]
+                    [--redact | --no-redact] [--global] [--verify]
 ```
-Print or install hooks config for supported agent CLIs. `--cli claude` prints Claude Code settings JSON for `~/.claude/settings.json`; `--cli codex` writes `$CODEX_CONFIG_DIR/hooks.json` or `~/.codex/hooks.json`; `--cli gemini` writes a Gemini CLI extension under `$GEMINI_CONFIG_DIR/extensions/agent-strace` or `~/.gemini/extensions/agent-strace`; `--cli cursor` writes `.cursor/hooks.json` or `$CURSOR_CONFIG_DIR/hooks.json`; `--cli copilot` writes `$COPILOT_HOME/hooks/agent-strace.json` or `~/.copilot/hooks/agent-strace.json`; `--cli all` configures all supported CLIs. Secret redaction is enabled by default; use `--no-redact` only for trusted local traces.
+Print or install hooks config for supported agent CLIs. `--cli claude` prints Claude Code settings JSON for `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`); `--cli codex` writes `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`, the directory Codex reads (a set `CODEX_HOME` must already exist; `CODEX_CONFIG_DIR` is ignored), first preserving an existing file once as `hooks.json.agent-strace.bak`; `--cli gemini` writes a Gemini CLI extension under `$GEMINI_CLI_HOME/.gemini/extensions/agent-strace` or `~/.gemini/extensions/agent-strace`, the directory Gemini CLI loads (`GEMINI_CONFIG_DIR` is ignored); `--cli cursor` writes `.cursor/hooks.json` or `$CURSOR_CONFIG_DIR/hooks.json`; `--cli copilot` writes `$COPILOT_HOME/hooks/agent-strace.json` or `~/.copilot/hooks/agent-strace.json`; `--cli all` configures all supported CLIs. Restore Codex with `cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json` (use `$CODEX_HOME` when set); repeated setup runs do not overwrite the backup. Secret redaction is enabled by default; use `--no-redact` only for trusted local traces.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--cli PROVIDER` | `claude` | Configure `claude`, `codex`, `gemini`, `cursor`, `copilot`, or `all` |
+| `--verify` | off | Read-only check of installed hooks and the AgentTrace CLI version; requires `--cli codex` or `--cli claude`; returns non-zero if incomplete or hooks are disabled; does not capture events. With `--cli codex`: **Codex user-level** hooks in `$CODEX_HOME` or `~/.codex` and the `config.toml` `[features]` hooks flag; also fails if a set `CODEX_HOME` is not an existing directory; skips Codex profiles, `-c` overrides, and project, system, or managed config layers. With `--cli claude`: **Claude Code user settings** hooks, plus hook-disabling settings and AgentTrace hooks in project, local, and managed settings (see [setup.md](setup.md)) |
 | `--redact` | on | Explicitly enable secret redaction in generated hook commands |
 | `--no-redact` | off | Disable automatic secret redaction in generated hook commands |
 | `--global` | off | Compatibility flag; Claude setup already targets the user-level settings file |
@@ -52,13 +73,15 @@ normalized event to the active session. `--provider` defaults to `claude`.
 
 | Event | Recorded data |
 |---|---|
-| `session-start` | Start or resume the provider-scoped session |
+| `session-start` | Start the provider-scoped session, or continue it on `resume` or `compact` and keep its metadata. Records `redaction`: `on` or `off`, the secret-redaction mode the hook wrote with |
 | `user-prompt` | User prompt text and available provider metadata |
-| `pre-tool` | Tool name and input before execution |
-| `post-tool` | Successful tool result and duration when it can be linked to the call |
+| `pre-tool` | Tool name and input before execution, plus `agent_id` and `agent_type` when a Codex subagent made the call |
+| `post-tool` | Successful tool result and duration when it can be linked to the call, plus `agent_id` and `agent_type` when a Codex subagent made the call |
 | `post-tool-failure` | Failed tool result as an error event |
 | `file-write` | Provider-reported file edit |
 | `stop` | Assistant response or provider stop metadata |
+| `subagent-start` | Subagent start in the parent session: agent type and name, plus the child session ID for GitHub Copilot CLI or the agent ID for Codex |
+| `subagent-stop` | Subagent stop in the parent session, with the same fields and the stop reason when the provider sends one. For Codex, also the subagent's final message as `text` and its `agent_transcript_path`, both redacted |
 | `session-end` | Finish the active session and clear its hook state |
 
 Provider-specific aliases in generated configurations are normalized to these
@@ -101,14 +124,21 @@ agent-strace replay [session-id] [--format terminal|html] [--live] [--speed N]
 | `--speed N` | Speed multiplier for `--live` (default: 1.0) |
 | `--filter TYPES` | Comma-separated event types to show |
 | `--limit N` | Cap at N events |
-| `--expand-subagents` | Inline subagent sessions under parent tool_call |
+| `--expand-subagents` | Inline subagent sessions under the parent tool_call that started them (the child's `parent_event_id`) |
 | `--tree` | Show session hierarchy without full replay |
+
+Codex runs subagents inside the parent session. Replay tags each of their
+tool events with `[subagent <agent_type> <last 8 characters of agent_id>]`,
+shows the full `agent=<agent_id>` on `subagent_start`/`subagent_stop`, and
+shows what the subagent returned under `subagent_stop`. `--tree` and
+`--expand-subagents` use the same tags and list each in-session subagent with
+its tool count under the session.
 
 ### `tree`
 ```
 agent-strace tree [session-id] [--format text|json]
 ```
-Show the parent/child session hierarchy for a root session, including per-node cost, tool calls, status, and duration. Parent links come from `record --parent`, `AGENT_STRACE_PARENT_SESSION`, A2A trace propagation, or imported trace metadata.
+Show the parent/child session hierarchy for a root session, including per-node cost, tool calls, status, and duration. Parent links come from `record --parent`, `AGENT_STRACE_PARENT_SESSION`, A2A trace propagation, imported trace metadata, or GitHub Copilot CLI's `subagentStart`/`subagentStop` hooks, which link `task` subagent sessions to their parent. Copilot sessions captured before those hooks were registered stay unlinked; see the [capture matrix](capture-matrix.md#github-copilot-cli). Codex subagents run inside the parent session, so they are listed under it as `subagent <agent_type> <short agent_id>  N tools` lines, and `--format json` adds a `subagents` list to that node.
 
 ### `list`
 ```
@@ -127,7 +157,116 @@ Dump full session as JSON (meta + events).
 ```
 agent-strace stats [session-id] [--include-subagents]
 ```
-Tool call frequency and timing. `--include-subagents` rolls up across the full subagent tree.
+Tool call frequency and timing. When a Codex subagent made tool calls in the session, a Subagent Tool Calls section counts them per subagent. `--include-subagents` rolls up across the full subagent tree.
+
+### `health`
+```
+agent-strace health [session-id] [--format text|json]
+```
+Assess the [evidence health](evidence-health.md) of a session (default: the
+latest). Text output starts with the status, the session, the provider and the
+event count. Then it names the observed event types and the redaction state.
+Then it lists observed reasons and provider limitations separately, and names
+the capture-matrix entry that was applied and its `verification_status`.
+
+```
+Evidence health: partial
+Session:   abc123def456ghij
+Provider:  claude (from hook events)
+Finalized: yes
+Events:    6
+Types:     session_start 1, session_end 1, tool_call 1, tool_result 1, user_prompt 1, assistant_response 1
+Redaction: on (recorded by the session start hook)
+Redacted:  1 of 6 events
+```
+
+| Status | Exit code |
+|---|---|
+| `healthy`, `partial` | 0 |
+| `unknown`, `invalid` | 1 |
+
+A missing session, an empty store or an unreadable session also exits 1.
+`partial` passes because some providers can never be `healthy`: every entry
+declares known gaps, so their sessions are at least `partial`.
+
+Each reason has a `kind`:
+
+- `observed`: found in the recorded events, such as `missing_session_end`,
+  `unpaired_tool_call` or `session_active`.
+- `provider_limitation`: declared for the provider in the packaged
+  [capture matrix](capture-matrix.md), never inferred from the trace. Every
+  `known_gaps` entry is listed verbatim, followed by one line for each
+  `coverage` capability marked `unavailable`. `provider_defined` coverage adds
+  no line. When the entry lists `events_before_start` and only those event
+  types precede the first session start, `declared_events_before_session_start`
+  replaces the observed `events_before_session_start`. GitHub Copilot CLI
+  declares `user_prompt`, because it sends the first prompt before its session
+  start.
+
+The provider comes only from hook-written evidence: the `session_start` and
+stop events the hooks record, or the metadata the hooks write when a session's
+first hook was not SessionStart. Names set with `record --name`, the SDK or an
+importer are not used. When no matrix entry applies, no provider limitations
+are assessed and a note says why. This covers sessions recorded by the MCP
+proxy, exec wrapper or SDK, imported sessions, providers without an entry
+(Gemini CLI, Cursor) and sessions whose events name more than one provider.
+
+Whether the session has finished:
+
+- Finished when its metadata records an end time.
+- Active when the matrix marks `session_end` as captured for the provider and a
+  hook active-session marker still names the session. Active sessions report
+  `session_active` instead of `missing_session_end`. A crashed session can
+  leave its marker behind and keep reading as active.
+- Otherwise not known, and a missing end marker is reported as observed.
+
+Codex installs made before setup registered its `SessionEnd` hook never end a
+session, so those sessions keep their markers and read as active. Re-run
+`agent-strace setup --cli codex` and trust the new hooks in `/hooks`.
+
+A resumed or compacted session is assessed as one session. See
+[session boundaries](evidence-health.md#session-boundaries).
+
+Event types and redaction are reported as facts. They never change the status,
+the reasons or the exit code.
+
+- Event types are counted per type, in a fixed order. Only types present in
+  the trace are listed.
+- The redaction mode comes from the hook-written `session_start` events. Each
+  one records `redaction` as `on` or `off`, including resume and compact
+  starts. The mode is `on` or `off` when every session start recorded the same
+  value, `mixed` when they differ or only some recorded it, and `not_recorded`
+  when none did. Sessions recorded before hooks wrote the field and sessions
+  captured by the MCP proxy, exec wrapper, SDK or an importer read as
+  `not_recorded`. When a session's first hook was not SessionStart, that
+  implicit start counts as `not_recorded`, so a later resume or compact start
+  makes the session `mixed`. A startup session start replaces that metadata,
+  as GitHub Copilot CLI does after its first prompt. The mode is not recorded
+  for each event.
+- The redacted count is the number of events whose `redacted` flag is set,
+  counted as `share --dry-run` counts them. Redaction sets the flag only when it
+  changed something, so zero redacted events does not prove that redaction was
+  on. Redacted session metadata is reported separately.
+
+`--format json` prints the evidence-health result and the inputs supplied to it:
+
+| Key | Contents |
+|---|---|
+| `status`, `reasons`, `provider`, `capture_method`, `capture_matrix_version`, `observed_start`, `observed_end`, `event_count`, `schema_version` | The evidence-health result. Each reason has `code`, `message`, `kind` and `event_id` |
+| `session_id` | The resolved session |
+| `session_finalized` | `true`, `false` (active) or `null` (not known) |
+| `provider_source` | `hook_events`, `hook_metadata` or `null` |
+| `event_types` | Count of each observed event type, such as `{"session_start": 1, "tool_call": 2}`. Empty when the session has no events |
+| `redaction` | `mode` (`on`, `off`, `mixed` or `not_recorded`), `session_start_modes` (`on`, `off` or `not_recorded` for each session start in order: the implicit start first when the first hook was not SessionStart, then each `session_start` event), `redacted_event_count` and `metadata_redacted` |
+| `capture_matrix` | `schema_version`, `version` (SHA-256 of the packaged matrix), the `entry` applied or `null`, its `blind_spots` (`source`, `text`, and `capability` for coverage lines) and a `note` when no entry was applied |
+
+`capture_matrix_version` is empty when no entry was applied, while
+`capture_matrix.version` always names the matrix that was consulted. To list
+only the gaps found in the trace:
+
+```bash
+agent-strace health <session-id> --format json | jq '.reasons[] | select(.kind == "observed")'
+```
 
 ---
 
@@ -137,7 +276,7 @@ Tool call frequency and timing. `--include-subagents` rolls up across the full s
 ```
 agent-strace explain [session-id]
 ```
-Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. No LLM required.
+Plain-English phase breakdown: what the agent did, files touched, retries, wasted time. Each phase lists the Codex subagents that ran in it with their tool counts. No LLM required.
 
 ### `timeline`
 ```
@@ -436,6 +575,8 @@ Supported actions are `read_sessions`, `run_agent`, `annotate`,
 `export_compliance`, `manage_rbac`, `manage_billing`, and `manage_sso`.
 Unknown actions require the effective `owner` role.
 
+Assignments are stored in `rbac.json` in the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
+
 ### `auth`
 ```
 agent-strace auth login --host URL [--client-id ID] [--issuer URL]
@@ -448,13 +589,13 @@ Authenticate with a hosted collector via OIDC. Stores the token in `~/.agent-str
 ```
 agent-strace apply [--config FILE] [--host URL] [--dry-run]
 ```
-Apply `.agent-strace.yaml` to the local store or a hosted collector. Use `--dry-run` to preview changes without writing.
+Apply `.agent-strace.yaml` to the local store or a hosted collector. Use `--dry-run` to preview changes without writing. The local store is `--dir DIR` when given, else the global trace store (`--trace-dir`, else `$AGENT_TRACE_DIR`, else `.agent-traces`).
 
 ### `config-diff`
 ```
 agent-strace config-diff [--config FILE] [--host URL]
 ```
-Show the diff between the local `.agent-strace.yaml` and the live config on a hosted collector.
+Show the diff between the local `.agent-strace.yaml` and the live config on a hosted collector. Local diffs read `--dir DIR` when given, else the global trace store.
 
 ### `workspace`
 ```
@@ -720,7 +861,17 @@ Measure unreviewed agent-written code from trace file-write events and local git
 agent-strace context-score [--file AGENTS.md] [--history N] [--compare]
                            [--min-sessions N] [--format text|json]
 ```
-Score AGENTS.md, CLAUDE.md, or GEMINI.md from actual session outcomes. The command groups sessions by context-file hashes recorded by `config-watch`, then compares cost efficiency, tool efficiency, lint findings, and scope adherence between versions. If no version history exists, it reports current-version stats only.
+Compare efficiency stats across AGENTS.md, CLAUDE.md, or GEMINI.md versions. Sessions are grouped by context-file hashes from `config-watch`. Each dimension (cost, tool calls, lint findings, scope violations per session) scores `50 + 100 × (baseline − current) / baseline`, clipped to 0–100; the overall score is their mean. With no version history it reports current-version stats only.
+
+Read with care:
+- Efficiency proxies, not outcomes. Tests, task success, merges, and reverts are not measured.
+- 50 means no change vs baseline, which grades F (A ≥ 90 … F < 60).
+- Lower cost or fewer tool calls scores higher, even if the agent skipped work.
+- Before/after only: no task-mix control, no confidence intervals, default minimum 5 sessions per version.
+- Baseline is the oldest version, or the previous version with `--compare`.
+- Sessions that start before the first `config-watch` snapshot count as the current version.
+- Cost is estimated from event size (chars/4) at default model pricing, not recorded token usage.
+- Ignores skills and whether the agent read the context file. For adoption, see [skills.md](skills.md).
 
 | Flag | Description |
 |---|---|
@@ -729,6 +880,49 @@ Score AGENTS.md, CLAUDE.md, or GEMINI.md from actual session outcomes. The comma
 | `--compare` | Compare current context version against the previous version |
 | `--min-sessions N` | Minimum sessions per version before scoring; default is `5` |
 | `--format text|json` | Output format |
+
+### `skills`
+```
+agent-strace skills [SESSION_ID] [--since DATE] [--workspace PATH]
+                    [--skills-dir DIR ...] [--min-sessions N] [--format text|json]
+```
+Skill adoption from recorded behavior: available → loaded → followed → outcome. Counts and signals only, no score. Omit `SESSION_ID` to aggregate per skill. Skills with `disable-model-invocation: true` are listed as user-only instead of never loaded, and alias or forwarder skills get hints. To test whether a skill loads when it should, use [`skills eval`](#skills-eval). See [skills.md](skills.md).
+
+| Flag | Description |
+|---|---|
+| `SESSION_ID` | Session ID or prefix. Omit for aggregate mode |
+| `--since DATE` | Aggregate window. Accepts ISO dates or durations like `30d`; default is `30d` |
+| `--workspace PATH` | Repository root for skill discovery when a session has no `session_start` cwd; default is the current directory |
+| `--skills-dir DIR` | Extra skill directory to scan (plugin or app-bundled skills). Repeatable |
+| `--min-sessions N` | Minimum sessions for the never-loaded and user-only lists and for each group in the loaded vs not-loaded comparison; default is `5` |
+| `--format text\|json` | Output format |
+
+### `skills eval`
+```
+agent-strace skills eval CASES_FILE (--agent claude|copilot | --agent-cmd TEMPLATE | --from-traces DIR)
+                         [--runs N] [--timeout SECONDS] [--case ID ...]
+                         [--workspace PATH] [--skills-dir DIR ...]
+                         [--save-traces DIR] [--keep-workspaces] [--format text|json]
+                         [--fail-on-miss] [--fail-on-false-trigger]
+```
+Experimental skill trigger eval. Runs each case's prompt through a headless agent N times in a temp workspace, captures each run with agent-strace hooks, and counts the runs in which the model loaded the skill. Counts only, no score. Cases whose skill sets `disable-model-invocation: true` are marked user-only. See [skills-eval.md](skills-eval.md).
+
+| Flag | Description |
+|---|---|
+| `CASES_FILE` | JSON list of `{id, skill, prompt, should_trigger}` with optional `fixture_dir`, `runs`, `note` |
+| `--agent claude\|copilot` | Run a preset headless command. Presets never approve every tool |
+| `--agent-cmd TEMPLATE` | Custom agent command. Placeholders: `{prompt}` (required), `{workspace}`, `{trace_dir}`, `{hooks_plugin_dir}`, `{claude_settings}` |
+| `--from-traces DIR` | Score recorded runs in `DIR/<case_id>/<run>/` instead of running an agent |
+| `--runs N` | Runs per case without its own `runs`; default is `3` |
+| `--timeout SECONDS` | Per-run timeout; default is `300` |
+| `--case ID` | Only this case. Repeatable |
+| `--workspace PATH` | With `--from-traces`: repository root for skill discovery when a run has no recorded cwd |
+| `--skills-dir DIR` | Extra skill directory to scan. Repeatable |
+| `--save-traces DIR` | Copy each run's trace store to `DIR/<case_id>/run-<n>/` with `run.json`. Must be new or empty |
+| `--keep-workspaces` | Keep each run's temp workspace, traces, and agent logs |
+| `--format text\|json` | Output format |
+| `--fail-on-miss` | Exit 1 if a should-trigger run missed or was unscored |
+| `--fail-on-false-trigger` | Exit 1 if a should-not-trigger run loaded the skill or was unscored |
 
 ### `standup`
 ```
@@ -800,17 +994,58 @@ and event-level line hashes for `agent-strace verify --from-export`.
 
 ### `share`
 ```
-agent-strace share <session-id> [-o FILE]
+agent-strace share [session-id] [-o FILE | --stdout] [--open] [--postmortem]
+agent-strace share [session-id] --dry-run [--format text|json]
 agent-strace share --assignment [session-id] --output submission.zip
 ```
-Generate a self-contained HTML report. No server needed.
+Generate a self-contained HTML report. No server needed. The HTML embeds every
+event payload and lists every annotation, so treat it as sensitive.
+
+| Flag | Description |
+|---|---|
+| `session-id` | Session ID or prefix (default: latest session) |
+| `-o`, `--output FILE` | Output path (default: `session-<id>.html`) |
+| `--stdout` | Write the HTML to stdout instead of a file |
+| `--open` | Open the written HTML in the default browser |
+| `--postmortem` | Include postmortem analysis (shown for failed sessions) |
+| `--dry-run` | Print a value-free disclosure preview instead of writing HTML |
+| `--format text\|json` | Preview format (default: `text`); requires `--dry-run` |
+| `--assignment` | Write a privacy-minimized assignment ZIP instead of HTML |
+
+`--dry-run` reports what the HTML would disclose as category counts: events,
+prompts, responses, tool inputs, tool results, command-bearing and path-bearing
+events, annotations, content-rich events, redacted events, and unredacted
+content-rich events. It never prints prompt, response, command, path, result, or
+annotation text. The mode is `include_content` because ordinary share output
+embeds full event data. No HTML is written, printed, or opened: `--output`,
+`--stdout`, and `--open` are ignored with a note on stderr, so you can append
+`--dry-run` to the command you plan to run. `--postmortem` is accepted and does
+not change the counts, because that section restates the same events.
+`--format json` prints one object with `session_id` plus the
+[disclosure preview](share-disclosure-preview.md) fields; that page also
+explains how each category is counted. Redaction is heuristic, so review the
+session itself before sharing the HTML.
 
 `--assignment` instead creates a deterministic, privacy-minimized ZIP with a
 sanitized trace, offline replay, derived stats/cost/lint reports, and a versioned
-manifest. It cannot be combined with `--stdout`, `--open`, or `--postmortem`.
+manifest. It cannot be combined with `--stdout`, `--open`, `--postmortem`, or
+`--dry-run`; the preview describes ordinary share HTML, not the ZIP contents.
 The output name must have a lowercase `.zip` suffix and is atomically written
 with owner-only permissions. See the [assignment review guide](hiring.md) for
 the privacy boundary and interpretation limits.
+
+Every event's `data` must be a JSON object. If any event's `data` is an array,
+string, number, boolean, or null (for example after a hand edit or from another
+writer), share exits 1 before it writes, prints, or opens anything. This applies
+to ordinary share, `--dry-run`, and `--assignment`, so the preview never succeeds
+for a session that share refuses. Ordinary share and `--dry-run` name the first
+such event by position and event type and count the rest, for example
+`Error: session event data must be an object: event 4 of 9 (tool_result) has
+string data; 1 more event has non-object data`. The message never includes data
+values. The preview refuses these sessions instead of counting them, because key
+names cannot be read from a non-object payload. Other commands that read event
+data refuse the same way; see
+[Sessions with non-object event data](#sessions-with-non-object-event-data).
 
 ### `score`
 ```
@@ -962,6 +1197,121 @@ Report monthly cost allocation, produce a tenant-scoped subject access export,
 or irreversibly erase all local trace data for one tenant. Deletion requires
 `--confirm` and appends a minimal audit record. See the
 [multi-tenant deployment guide](tenancy.md) for isolation and GDPR notes.
+
+### `backfill-meta`
+```
+agent-strace backfill-meta [--apply] [--agent-name NAME] [--format text|json]
+```
+Write `meta.json` for session directories that have `events.ndjson` but no
+metadata. Stores captured before the subagent capture fix contain many of
+these: GitHub Copilot CLI subagents (the `task` tool) fired prompt, tool and
+stop hooks but never `sessionStart`. `list`, `skills` and the other readers
+that list sessions skip those directories, and `tenant report`, `tenant export`,
+`tenant delete` and `org-report` stop with "unrecognized or incomplete session
+directory" while any of them exist.
+
+`backfill-meta` does not link those sessions to their parent; only the
+Copilot `subagentStart`/`subagentStop` hooks do, as sessions are captured.
+
+The command scans the flat store and every `workspaces/<id>/` store. It is a
+dry run unless `--apply` is given.
+
+| Flag | Description |
+|---|---|
+| `--apply` | Write the metadata. Without it nothing is written |
+| `--agent-name NAME` | Agent name when the events do not identify one (default: `agent-cli`, the hooks' default) |
+| `--format text\|json` | Output format (default: `text`) |
+
+Metadata is derived from the events, with the same field meaning as the
+hook-written metadata:
+
+| Field | Value |
+|---|---|
+| `started_at` / `ended_at` | Earliest and latest event timestamps |
+| `total_duration_ms` | `ended_at - started_at` |
+| `tool_calls` / `errors` / `llm_requests` | Count of `tool_call`, `error` and `llm_request` events |
+| `agent_name` | From a hook `session_start` mode or a hook `stop` response provider; otherwise `--agent-name`; otherwise `agent-cli` |
+| `command` | `"<agent_name> (backfilled)"`, distinct from captured metadata and from hook metadata marked `(no session-start)` |
+| `tenant_id` | The single tenant ID on the events, or empty. `AGENT_STRACE_TENANT_ID` is ignored |
+| `workspace_id` | The workspace store the directory is in |
+| `attribution` | Empty: the current user and git state do not describe the original capture |
+
+Safety:
+
+- `events.ndjson` is only read, so the hash chain checked by `verify` is unchanged.
+- `meta.json` is created exclusively and never replaces an existing file, even one that appears during the run.
+- Writes hold the store write lock used by every other writer.
+- Symlinked entries and workspaces are reported and never followed. Invalid
+  session IDs, empty or unparseable event streams, and events naming another
+  session are reported and skipped.
+- Sessions covered by a tenant erasure tombstone, or named by a pending tenant
+  delete or tag journal, are skipped so erased data is never resurrected. An
+  unreadable erasure audit or journal blocks the whole store.
+- Event streams with more than one tenant ID, and parents whose child sessions
+  belong to another tenant, are skipped.
+- Directories with `identity.json` are skipped: the signature covers metadata
+  fields that cannot be rebuilt.
+
+Backfilled sessions keep their original timestamps, so retention age limits
+apply to them as soon as they are visible. Run `agent-strace retention status`
+after `--apply` and before the next `retention clean`.
+
+Exit status is 1 when a store cannot be scanned or a write fails, otherwise 0.
+
+---
+
+## Sessions with non-object event data
+
+Hook capture records every event's `data` as a JSON object. `agent-strace server`
+stores array, string, number, and boolean `data` as it arrives, and a hand edit
+can store any JSON value. A command that reads keys from `data` checks the
+session first. If an event it reads has non-object data, the command writes one
+line to stderr and exits 1 before it prints, writes, sends, or opens anything.
+`optimize` with an LLM configured is the one exception, described below. The
+line looks like this:
+
+```
+Error: session event data must be an object: event 6 of 25 (tool_call) has string data; 5 more events have non-object data
+```
+
+The message names the first such event by position and event type, gives the
+JSON type of its data, and counts every other event in the session with
+non-object data. It never includes data values or event IDs. Commands that read
+more than one session name the session, for example `Error: session
+c3d4e5f6a7b80003 event data must be an object: event 3 of 7 (tool_call) has
+array data`.
+
+These commands refuse such sessions: `a2a-tree`, `audit`, `budget-report`,
+`cognitive-debt`, `compaction`, `compare`, `compliance export`,
+`context-score --file`, `cost`, `dashboard --trend`, `diff`, `explain`,
+`export` with `--format otlp`, `otlp-genai`, `temporal`, or `eu-ai-act` or with
+`--backend`, `inflation`, `mcp-scan --session`, `oncall`, `optimize`,
+`policy generate`, `postmortem`, `pr-comment`, `replay`, `sample`, `share`,
+`standup`, `stats`, `team-report`, `tenant report`, `timeline`, `token-budget`,
+and `why`. A command refuses only when it reads an event whose data is not an
+object, so the same session keeps working with commands that never read that
+event. For example, `export --format otlp-genai` and `temporal` pair events by
+ID and do not read a tool_call that an error event pairs with.
+`export --format temporal` checks the session's Temporal trace context first, so
+a session without one keeps its `Temporal export failed` message. `optimize`
+with `--base-url` and `--api-key` checks the events in its prompt before it sends
+the request. When the LLM returns no patterns, `optimize` falls back to its
+heuristics, which read more events, so it can refuse after it sent the request.
+`freeze`, `regression`, `compliance-report`, `org-report`, and `compare` for
+events other than decisions already stopped on these sessions with their own
+error message and exit code 1, and they keep it.
+
+`list`, `inspect`, `tree`, `verify`, and `export --format json`, `ndjson`, or `csv`
+keep working on these sessions. The export formats include the data exactly as
+stored.
+
+`watch` keeps running when a live event that one of its checks reads has
+non-object data. It skips the checks for that event, prints one line such as
+`[watch] Skipped checks for one tool_call event because its data is a string,
+not an object.` to stderr, and still counts the event. `watch
+--compaction-checkpoint` refuses at startup when the session already has an
+event with non-object data. `mcp-scan --watch` refuses at startup in the same
+way and skips live events with non-object data with an `[mcp-scan]` line.
 
 ---
 

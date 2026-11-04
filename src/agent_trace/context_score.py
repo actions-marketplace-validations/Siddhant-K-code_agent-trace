@@ -1,4 +1,8 @@
-"""Score AGENTS.md / CLAUDE.md quality from session outcomes."""
+"""Compare efficiency stats across AGENTS.md / CLAUDE.md versions.
+
+Dimensions are efficiency proxies (cost, tool calls, lint, scope), not
+outcomes such as tests passing or task success.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ from typing import TextIO
 
 from .config_watch import ConfigSnapshot, _load_snapshots
 from .cost import estimate_cost
+from .event_data import require_object_event_data
 from .freshness import _parse_scope_from_agents_md
 from .lint import lint_session
 from .models import EventType, SessionMeta, TraceEvent
@@ -24,6 +29,19 @@ from .store import TraceStore
 
 
 _CONTEXT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
+
+TEXT_CAVEAT = "50 = no change vs baseline. Efficiency proxies, not outcomes. Not causal."
+
+CAVEATS = (
+    "Efficiency proxies (cost, tool calls, lint, scope), not outcomes such as tests or task success.",
+    "50 = no change vs baseline, which grades F.",
+    "Lower cost or fewer tool calls scores higher, even if the agent skipped work.",
+    "Before/after only: no task-mix control, no confidence intervals.",
+    "Baseline is the oldest version, or the previous version with --compare.",
+    "Sessions that start before the first config-watch snapshot count as the current version.",
+    "Cost is estimated from event size (chars/4), not recorded token usage.",
+    "Ignores skills and whether the agent read the context file.",
+)
 
 
 @dataclass
@@ -225,6 +243,19 @@ def _session_lint(store: TraceStore, session_id: str) -> tuple[int, int, int]:
     return len(report.findings), redundant, saturation
 
 
+def _metrics_data_event_types(
+    scope_globs: list[str],
+    instruction_lines: list[str],
+) -> frozenset[EventType]:
+    """Return the event types whose data _session_metrics reads."""
+    types: set[EventType] = set()
+    if scope_globs:
+        types.update({EventType.FILE_READ, EventType.FILE_WRITE, EventType.TOOL_CALL})
+    if instruction_lines:
+        types.add(EventType.TOOL_CALL)
+    return frozenset(types)
+
+
 def _session_metrics(
     store: TraceStore,
     meta: SessionMeta,
@@ -237,6 +268,11 @@ def _session_metrics(
         events = store.load_events(meta.session_id)
     except Exception:
         events = []
+    require_object_event_data(
+        events,
+        event_types=_metrics_data_event_types(scope_globs, instruction_lines),
+        session_id=meta.session_id,
+    )
     lint_count, redundant_reads, context_saturation = _session_lint(store, meta.session_id)
     return SessionContextMetrics(
         session_id=meta.session_id,
@@ -407,7 +443,8 @@ def format_context_score_text(report: ContextScoreReport, out: TextIO = sys.stdo
             w(f"{dimension.name:<20}  {score:>6}  {_fmt_change(dimension.change_pct):>12}\n")
         w("-" * 44 + "\n")
         overall = "n/a" if report.overall_score is None else f"{report.overall_score:.0f}"
-        w(f"Overall score: {overall} ({report.grade})\n\n")
+        w(f"Overall score: {overall} ({report.grade})\n")
+        w(f"{TEXT_CAVEAT}\n\n")
 
     w("Current version stats:\n")
     w(f"  sessions: {current.session_count}\n")
@@ -474,6 +511,7 @@ def format_context_score_json(report: ContextScoreReport) -> str:
             for dimension in report.dimensions
         ],
         "suggestions": report.suggestions,
+        "caveats": list(CAVEATS),
     }, indent=2)
 
 

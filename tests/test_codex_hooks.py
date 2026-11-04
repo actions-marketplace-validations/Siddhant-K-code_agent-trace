@@ -4,14 +4,19 @@ import argparse
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_trace.cli import cmd_setup
+from agent_trace import __version__
+from agent_trace.cli import _codex_config_dir, _codex_hooks_config, cmd_setup
+from agent_trace.compaction import build_checkpoint_markdown
+from agent_trace.health import assess_session, load_capture_matrix
 from agent_trace.hooks import (
+    _PROVIDER_ENV,
     _read_active_session,
     handle_post_tool,
     handle_pre_tool,
@@ -21,7 +26,9 @@ from agent_trace.hooks import (
     hook_main,
 )
 from agent_trace.models import EventType
+from agent_trace.otlp import session_to_otlp, session_to_otlp_genai
 from agent_trace.store import TraceStore
+from agent_trace.timeline import build_timeline, format_timeline
 
 
 class TestCodexHooks(unittest.TestCase):
@@ -161,16 +168,20 @@ class TestCodexHooks(unittest.TestCase):
 class TestCodexSetup(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
-        os.environ["CODEX_CONFIG_DIR"] = self.tmpdir
         self.gemini_dir = tempfile.mkdtemp()
-        os.environ["GEMINI_CONFIG_DIR"] = self.gemini_dir
+        self.cursor_dir = tempfile.mkdtemp()
         self.copilot_home = tempfile.mkdtemp()
-        os.environ["COPILOT_HOME"] = self.copilot_home
-
-    def tearDown(self):
+        env = patch.dict(os.environ, {
+            "CODEX_HOME": self.tmpdir,
+            "GEMINI_CLI_HOME": self.gemini_dir,
+            "CURSOR_CONFIG_DIR": self.cursor_dir,
+            "COPILOT_HOME": self.copilot_home,
+        })
+        env.start()
+        self.addCleanup(env.stop)
         os.environ.pop("CODEX_CONFIG_DIR", None)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ.pop("GEMINI_CONFIG_DIR", None)
-        os.environ.pop("COPILOT_HOME", None)
 
     def test_setup_cli_codex_outputs_hooks_json(self):
         args = argparse.Namespace(
@@ -189,10 +200,12 @@ class TestCodexSetup(unittest.TestCase):
         written_config = json.loads((Path(self.tmpdir) / "hooks.json").read_text())
         err_text = err.getvalue()
         self.assertEqual(written_config, config)
+        self.assertFalse((Path(self.tmpdir) / "hooks.json.agent-strace.bak").exists())
+        self.assertIn("No existing OpenAI Codex hooks config to back up", err_text)
         self.assertIn("Wrote OpenAI Codex hooks config", err_text)
-        self.assertIn("~/.codex/hooks.json", err_text)
+        self.assertIn(str(Path(self.tmpdir) / "hooks.json"), err_text)
         self.assertIn("Codex hook checklist", err_text)
-        self.assertIn("~/.codex/hooks/hooks.json", err_text)
+        self.assertIn(str(Path(self.tmpdir) / "hooks" / "hooks.json"), err_text)
         self.assertIn("[features].hooks = false", err_text)
         self.assertIn("SessionStart", config["hooks"])
         self.assertEqual(
@@ -202,6 +215,96 @@ class TestCodexSetup(unittest.TestCase):
         self.assertEqual(
             config["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
             "agent-strace hook --provider codex post-tool",
+        )
+
+    def test_setup_cli_codex_checklist_respects_codex_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            args = argparse.Namespace(
+                redact=False, no_redact=False, global_config=False, cli="codex"
+            )
+            out = io.StringIO()
+            err = io.StringIO()
+            with patch.dict(os.environ, {"CODEX_CONFIG_DIR": "", "CODEX_HOME": home}):
+                with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                    cmd_setup(args)
+            text = err.getvalue()
+            hooks_path = Path(home) / "hooks.json"
+            self.assertTrue(hooks_path.exists())
+            self.assertIn(f"Put the JSON at {hooks_path}", text)
+            self.assertIn(str(Path(home) / "hooks" / "hooks.json"), text)
+            self.assertIn(str(Path(home) / "config.toml"), text)
+            self.assertNotIn("~/.codex", text)
+
+    def test_setup_cli_codex_backs_up_existing_file_bytes(self):
+        hooks_path = Path(self.tmpdir) / "hooks.json"
+        backup_path = Path(self.tmpdir) / "hooks.json.agent-strace.bak"
+        original_bytes = b'{"custom": "hooks"}\r\n\xff'
+        hooks_path.write_bytes(original_bytes)
+        args = argparse.Namespace(
+            redact=False,
+            no_redact=False,
+            global_config=False,
+            cli="codex",
+        )
+
+        err = io.StringIO()
+        with patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", err):
+            cmd_setup(args)
+
+        self.assertEqual(backup_path.read_bytes(), original_bytes)
+        self.assertIn(
+            f"Backed up existing OpenAI Codex hooks config: {backup_path}",
+            err.getvalue(),
+        )
+        self.assertIn(f"cp {backup_path} {hooks_path}", err.getvalue())
+
+    def test_setup_cli_codex_without_existing_file_does_not_create_backup(self):
+        hooks_path = Path(self.tmpdir) / "hooks.json"
+        backup_path = Path(self.tmpdir) / "hooks.json.agent-strace.bak"
+        args = argparse.Namespace(
+            redact=False,
+            no_redact=False,
+            global_config=False,
+            cli="codex",
+        )
+
+        err = io.StringIO()
+        with patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", err):
+            cmd_setup(args)
+
+        self.assertTrue(hooks_path.exists())
+        self.assertFalse(backup_path.exists())
+        self.assertIn(
+            f"No existing OpenAI Codex hooks config to back up at {hooks_path}",
+            err.getvalue(),
+        )
+
+    def test_repeated_setup_preserves_original_codex_backup(self):
+        hooks_path = Path(self.tmpdir) / "hooks.json"
+        backup_path = Path(self.tmpdir) / "hooks.json.agent-strace.bak"
+        original_bytes = b'{"original": true}\n'
+        hooks_path.write_bytes(original_bytes)
+        args = argparse.Namespace(
+            redact=False,
+            no_redact=False,
+            global_config=False,
+            cli="codex",
+        )
+
+        with patch.object(sys, "stdout", io.StringIO()), patch.object(
+            sys, "stderr", io.StringIO()
+        ):
+            cmd_setup(args)
+        hooks_path.write_bytes(b'{"changed_after_first_setup": true}\n')
+
+        err = io.StringIO()
+        with patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", err):
+            cmd_setup(args)
+
+        self.assertEqual(backup_path.read_bytes(), original_bytes)
+        self.assertIn(
+            f"Preserved existing OpenAI Codex hooks backup (not overwritten): {backup_path}",
+            err.getvalue(),
         )
 
     def test_setup_cli_all_outputs_claude_and_codex_sections(self):
@@ -223,9 +326,572 @@ class TestCodexSetup(unittest.TestCase):
         self.assertTrue((Path(self.tmpdir) / "hooks.json").exists())
         self.assertTrue((Path(self.copilot_home) / "hooks" / "agent-strace.json").exists())
         self.assertIn("~/.claude/settings.json", err.getvalue())
-        self.assertIn("~/.codex/hooks.json", err.getvalue())
+        self.assertIn(str(Path(self.tmpdir) / "hooks.json"), err.getvalue())
         self.assertIn("GitHub Copilot hooks config", err.getvalue())
         self.assertIn("Codex hook checklist", err.getvalue())
+
+
+class TestCodexHomeResolution(unittest.TestCase):
+    """Setup and --verify use the directory Codex reads: CODEX_HOME, else ~/.codex."""
+
+    _ARGS = {"redact": False, "no_redact": False, "global_config": False}
+    _BAD_HOME = (
+        "CODEX_HOME is set to {}, which is not an existing directory. Codex rejects "
+        "that value. Point CODEX_HOME at an existing directory or unset it.\n"
+    )
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "home"
+        self.default_dir = self.home / ".codex"
+        self.codex_home = self.root / "codex-home"
+        self.legacy_dir = self.root / "legacy"
+        self.other_dirs = [self.root / name for name in ("gemini", "cursor", "copilot")]
+        for path in (self.home, self.codex_home, self.legacy_dir, *self.other_dirs):
+            path.mkdir()
+        env = patch.dict(os.environ, {
+            "HOME": str(self.home),
+            "GEMINI_CLI_HOME": str(self.other_dirs[0]),
+            "CURSOR_CONFIG_DIR": str(self.other_dirs[1]),
+            "COPILOT_HOME": str(self.other_dirs[2]),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CODEX_HOME", None)
+        os.environ.pop("CODEX_CONFIG_DIR", None)
+        os.environ.pop("GEMINI_CONFIG_DIR", None)
+
+    def _run(self, env, cli="codex", verify=False):
+        args = argparse.Namespace(cli=cli, verify=verify, **self._ARGS)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env), patch.object(sys, "stdout", out), patch.object(
+            sys, "stderr", err
+        ):
+            status = cmd_setup(args)
+        return status, out.getvalue(), err.getvalue()
+
+    def _verify(self, env):
+        probe = subprocess.CompletedProcess(
+            args=["/bin/agent-strace", "--version"],
+            returncode=0,
+            stdout=f"agent-strace {__version__}\n",
+            stderr="",
+        )
+        with patch(
+            "agent_trace.setup_verify.shutil.which", return_value="/bin/agent-strace"
+        ), patch("agent_trace.setup_verify.subprocess.run", return_value=probe):
+            return self._run(env, verify=True)
+
+    def _hooks_json(self):
+        return json.dumps(_codex_hooks_config(argparse.Namespace(**self._ARGS)))
+
+    def test_resolution_matches_codex(self):
+        legacy, codex_home = str(self.legacy_dir), str(self.codex_home)
+        cases = [
+            ({}, self.default_dir),
+            ({"CODEX_HOME": ""}, self.default_dir),
+            ({"CODEX_HOME": codex_home}, self.codex_home),
+            ({"CODEX_CONFIG_DIR": legacy}, self.default_dir),
+            ({"CODEX_CONFIG_DIR": legacy, "CODEX_HOME": ""}, self.default_dir),
+            ({"CODEX_CONFIG_DIR": legacy, "CODEX_HOME": codex_home}, self.codex_home),
+            ({"CODEX_HOME": "~/codex"}, Path("~/codex")),  # Codex does not expand "~".
+        ]
+        for env, expected in cases:
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertEqual(_codex_config_dir(), expected)
+
+    def test_setup_ignores_codex_config_dir_set_alone(self):
+        status, out, err = self._run({"CODEX_CONFIG_DIR": str(self.legacy_dir)})
+
+        self.assertIsNone(status)
+        written = json.loads((self.default_dir / "hooks.json").read_text())
+        self.assertEqual(written, json.loads(out))
+        self.assertEqual(list(self.legacy_dir.iterdir()), [])
+        self.assertEqual(err.count("CODEX_CONFIG_DIR"), 1)
+        self.assertIn(
+            f"Note: ignoring CODEX_CONFIG_DIR={self.legacy_dir}. Codex does not read it",
+            err,
+        )
+        self.assertIn(
+            f"may have written {self.legacy_dir / 'hooks.json'}, which Codex does not load",
+            err,
+        )
+        self.assertIn(f"Put the JSON at {self.default_dir / 'hooks.json'}", err)
+
+    def test_setup_prefers_codex_home_when_both_are_set(self):
+        status, _, err = self._run({
+            "CODEX_CONFIG_DIR": str(self.legacy_dir),
+            "CODEX_HOME": str(self.codex_home),
+        })
+
+        self.assertIsNone(status)
+        self.assertTrue((self.codex_home / "hooks.json").is_file())
+        self.assertEqual(list(self.legacy_dir.iterdir()), [])
+        self.assertFalse(self.default_dir.exists())
+        self.assertEqual(err.count("Note: ignoring CODEX_CONFIG_DIR"), 1)
+        self.assertIn(
+            f"Wrote OpenAI Codex hooks config: {self.codex_home / 'hooks.json'}", err
+        )
+        self.assertIn(f"In {self.codex_home / 'config.toml'}", err)
+
+    def test_empty_codex_home_uses_and_creates_default_dir(self):
+        self.assertFalse(self.default_dir.exists())
+
+        status, _, err = self._run({"CODEX_HOME": ""})
+
+        self.assertIsNone(status)
+        self.assertTrue((self.default_dir / "hooks.json").is_file())
+        self.assertIn(
+            f"Wrote OpenAI Codex hooks config: {self.default_dir / 'hooks.json'}", err
+        )
+        self.assertNotIn("CODEX_CONFIG_DIR", err)
+
+    def test_no_note_when_codex_config_dir_is_the_codex_dir(self):
+        for env in (
+            {"CODEX_CONFIG_DIR": f"{self.codex_home}/", "CODEX_HOME": str(self.codex_home)},
+            {"CODEX_CONFIG_DIR": "~/.codex"},
+        ):
+            with self.subTest(env=env):
+                status, _, err = self._run(env)
+                self.assertIsNone(status)
+                self.assertNotIn("CODEX_CONFIG_DIR", err)
+
+    def test_setup_rejects_codex_home_that_is_not_a_directory_without_writing(self):
+        missing = self.root / "missing"
+        not_a_dir = self.root / "file"
+        not_a_dir.write_text("x")
+        for value in (missing, not_a_dir):
+            for cli in ("codex", "all"):
+                with self.subTest(value=value.name, cli=cli):
+                    status, out, err = self._run({"CODEX_HOME": str(value)}, cli=cli)
+
+                    self.assertEqual(status, 1)
+                    self.assertEqual(out, "")
+                    self.assertEqual(err, "Setup failed: " + self._BAD_HOME.format(value))
+                    self.assertFalse(missing.exists())
+                    self.assertEqual(not_a_dir.read_text(), "x")
+                    self.assertFalse(self.default_dir.exists())
+                    for path in self.other_dirs:
+                        self.assertEqual(list(path.iterdir()), [])
+
+    def test_verify_checks_codex_home_not_codex_config_dir(self):
+        # Older versions verified this file although Codex never loads it.
+        (self.legacy_dir / "hooks.json").write_text(self._hooks_json())
+
+        status, out, err = self._verify({"CODEX_CONFIG_DIR": str(self.legacy_dir)})
+
+        self.assertEqual(status, 1)
+        self.assertEqual(out, "")
+        self.assertIn(f"Missing Codex hooks config: {self.default_dir / 'hooks.json'}", err)
+        self.assertEqual(err.count("Note: ignoring CODEX_CONFIG_DIR"), 1)
+        self.assertFalse(self.default_dir.exists())
+
+        (self.codex_home / "hooks.json").write_text(self._hooks_json())
+        status, out, err = self._verify({
+            "CODEX_CONFIG_DIR": str(self.legacy_dir),
+            "CODEX_HOME": str(self.codex_home),
+        })
+
+        self.assertEqual(status, 0)
+        self.assertIn(f"hooks:      {self.codex_home / 'hooks.json'} (", out)
+        self.assertIn(f"config:     {self.codex_home / 'config.toml'} (", out)
+        self.assertEqual(err.count("Note: ignoring CODEX_CONFIG_DIR"), 1)
+
+    def test_verify_rejects_codex_home_that_is_not_a_directory(self):
+        missing = self.root / "missing"
+
+        status, out, err = self._verify({"CODEX_HOME": str(missing)})
+
+        self.assertEqual(status, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "Setup verification failed: " + self._BAD_HOME.format(missing))
+        self.assertFalse(missing.exists())
+
+
+class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
+    """SessionEnd, SubagentStart and SubagentStop as Codex 0.163.0-alpha.11 sends them."""
+
+    PARENT = "d0000101-0000-4000-8000-000000000101"
+    AGENT = "d0000102-0000-4000-8000-000000000102"
+    CHILD_TURN = "d0000103-0000-4000-8000-000000000103"
+    CWD = "/workspace/project"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / ".agent-traces"
+        env = patch.dict(
+            os.environ, {"AGENT_TRACE_DIR": str(self.root), "DO_NOT_TRACK": "1"}, clear=False
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (*_PROVIDER_ENV.values(), "AGENT_TRACE_REDACT"):
+            os.environ.pop(name, None)
+
+    def dispatch(self, event, *, expect_stderr="", **payload):
+        payload = {
+            "session_id": self.PARENT,
+            "cwd": self.CWD,
+            "hook_event_name": event,
+            **payload,
+        }
+        err = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), patch.object(
+            sys, "stderr", err
+        ):
+            hook_main(["--provider", "codex", event])
+        self.assertEqual(err.getvalue(), expect_stderr, event)
+
+    def start(self, source="startup"):
+        self.dispatch("SessionStart", source=source, model="synthetic-model")
+
+    def subagent(self, event, **extra):
+        self.dispatch(
+            event,
+            agent_id=self.AGENT,
+            agent_type="default",
+            turn_id=self.CHILD_TURN,
+            model="synthetic-model",
+            permission_mode="bypassPermissions",
+            transcript_path="/codex-home/sessions/rollout-child.jsonl",
+            **extra,
+        )
+
+    def end(self):
+        self.dispatch(
+            "SessionEnd",
+            reason="other",
+            transcript_path="/codex-home/sessions/rollout-parent.jsonl",
+        )
+
+    def store(self):
+        return TraceStore(str(self.root))
+
+    def events(self, event_type=None):
+        events = self.store().load_events(self.PARENT[:16])
+        if event_type is None:
+            return events
+        return [e for e in events if e.event_type == event_type]
+
+    def health(self):
+        store = self.store()
+        session_id = self.PARENT[:16]
+        return assess_session(
+            store,
+            session_id,
+            store.load_meta(session_id),
+            store.load_events(session_id),
+            load_capture_matrix(),
+        )
+
+    def test_setup_registers_session_end_and_subagent_hooks(self):
+        hooks = _codex_hooks_config(
+            argparse.Namespace(redact=False, no_redact=False, global_config=False)
+        )["hooks"]
+        self.assertEqual(
+            list(hooks),
+            [
+                "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
+                "SubagentStart", "SubagentStop", "SessionEnd",
+            ],
+        )
+        for event, subcommand in (
+            ("SubagentStart", "subagent-start"),
+            ("SubagentStop", "subagent-stop"),
+            ("SessionEnd", "session-end"),
+        ):
+            with self.subTest(event=event):
+                (group,) = hooks[event]
+                self.assertNotIn("matcher", group)
+                (handler,) = group["hooks"]
+                self.assertEqual(handler["type"], "command")
+                self.assertEqual(
+                    handler["command"], f"agent-strace hook --provider codex {subcommand}"
+                )
+        self.assertEqual(hooks["SessionEnd"][0]["hooks"][0]["timeout"], 3)
+        self.assertNotIn("timeout", hooks["SubagentStart"][0]["hooks"][0])
+
+    def test_subagent_hooks_are_recorded_in_the_parent_trace(self):
+        self.start()
+        self.subagent("SubagentStart")
+        self.subagent(
+            "SubagentStop",
+            agent_transcript_path="/codex-home/sessions/rollout-child.jsonl",
+            last_assistant_message="Synthetic subagent answer.",
+            stop_hook_active=False,
+        )
+
+        (start,) = self.events(EventType.SUBAGENT_START)
+        (stop,) = self.events(EventType.SUBAGENT_STOP)
+        for event in (start, stop):
+            self.assertEqual(event.data["agent_id"], self.AGENT)
+            self.assertEqual(event.data["agent_type"], "default")
+            self.assertEqual(event.data["turn_id"], self.CHILD_TURN)
+            self.assertEqual(event.data["provider"], "codex")
+            self.assertNotIn("child_session_id", event.data)
+            self.assertNotIn("child_link", event.data)
+            self.assertEqual(event.parent_id, "")
+        self.assertNotIn("text", start.data)
+        self.assertNotIn("agent_transcript_path", start.data)
+        self.assertEqual(stop.data["text"], "Synthetic subagent answer.")
+        self.assertEqual(
+            stop.data["agent_transcript_path"], "/codex-home/sessions/rollout-child.jsonl"
+        )
+        self.assertNotIn("last_assistant_message", stop.data)
+        self.assertEqual(
+            [m.session_id for m in self.store().list_sessions()], [self.PARENT[:16]]
+        )
+        self.assertEqual(self.store().load_meta(self.PARENT[:16]).parent_session_id, "")
+
+    def tool(self, phase, tool_use_id="", subagent=True, **extra):
+        payload = {"tool_name": "Bash", "tool_input": {"command": "echo synthetic"}, **extra}
+        if tool_use_id:
+            payload["tool_use_id"] = tool_use_id
+        if subagent:
+            payload.update(agent_id=self.AGENT, agent_type="default", turn_id=self.CHILD_TURN)
+        self.dispatch(phase, **payload)
+
+    def test_subagent_stop_is_recorded_while_stop_hook_active(self):
+        self.start()
+        self.subagent(
+            "SubagentStop",
+            last_assistant_message="Synthetic answer.",
+            stop_hook_active=True,
+        )
+
+        (stop,) = self.events(EventType.SUBAGENT_STOP)
+        self.assertEqual(stop.data["text"], "Synthetic answer.")
+        self.assertNotIn("stop_hook_active", stop.data)
+
+    def test_subagent_stop_without_message_records_no_text(self):
+        self.start()
+        self.subagent("SubagentStop", last_assistant_message="", agent_transcript_path="")
+
+        (stop,) = self.events(EventType.SUBAGENT_STOP)
+        self.assertNotIn("text", stop.data)
+        self.assertNotIn("agent_transcript_path", stop.data)
+
+    def test_subagent_stop_fields_are_redacted(self):
+        secret = "ghp_" + "A" * 36
+        path_secret = "token-" + "b" * 20
+        self.start()
+        self.subagent(
+            "SubagentStop",
+            expect_stderr="agent-strace: redacted secrets from trace event\n",
+            last_assistant_message=f"Synthetic answer with {secret}.",
+            agent_transcript_path=f"/codex-home/sessions/{path_secret}.jsonl",
+        )
+
+        (stop,) = self.events(EventType.SUBAGENT_STOP)
+        self.assertTrue(stop.redacted)
+        self.assertNotIn(secret, stop.data["text"])
+        self.assertIn("Synthetic answer with", stop.data["text"])
+        self.assertNotIn(path_secret, stop.data["agent_transcript_path"])
+
+    def test_subagent_stop_fields_are_redacted_by_the_hook_when_requested(self):
+        secret = "ghp_" + "C" * 36
+        self.start()
+        with patch.dict(os.environ, {"AGENT_TRACE_REDACT": "1"}):
+            self.subagent(
+                "SubagentStop",
+                expect_stderr="agent-strace: redacted secrets from trace event\n",
+                last_assistant_message=f"Synthetic answer with {secret}.",
+                agent_transcript_path=f"/codex-home/sessions/{secret}.jsonl",
+            )
+
+        (stop,) = self.events(EventType.SUBAGENT_STOP)
+        self.assertEqual(stop.data["text"], "Synthetic answer with [REDACTED:github-token].")
+        self.assertEqual(
+            stop.data["agent_transcript_path"],
+            "/codex-home/sessions/[REDACTED:github-token].jsonl",
+        )
+
+    def test_subagent_tool_events_carry_agent_id_and_type(self):
+        self.start()
+        self.tool("PreToolUse", tool_use_id="call-parent", subagent=False)
+        self.tool("PostToolUse", tool_use_id="call-parent", subagent=False,
+                  tool_response={"output": "parent", "exit_code": 0})
+        self.tool("PreToolUse", tool_use_id="call-child")
+        self.tool("PostToolUse", tool_use_id="call-child",
+                  tool_response={"output": "child", "exit_code": 0})
+
+        parent_call, child_call = self.events(EventType.TOOL_CALL)
+        parent_result, child_result = self.events(EventType.TOOL_RESULT)
+        for event in (parent_call, parent_result):
+            self.assertNotIn("agent_id", event.data)
+            self.assertNotIn("agent_type", event.data)
+        for event in (child_call, child_result):
+            self.assertEqual(event.data["agent_id"], self.AGENT)
+            self.assertEqual(event.data["agent_type"], "default")
+            self.assertEqual(event.data["turn_id"], self.CHILD_TURN)
+        self.assertEqual(parent_result.parent_id, parent_call.event_id)
+        self.assertEqual(child_result.parent_id, child_call.event_id)
+
+    def test_failed_subagent_tool_records_agent_id_on_the_error(self):
+        self.start()
+        self.tool("PreToolUse", tool_use_id="call-child")
+        self.tool("PostToolUse", tool_use_id="call-child",
+                  tool_response={"output": "synthetic failure", "exit_code": 1})
+
+        (call,) = self.events(EventType.TOOL_CALL)
+        (error,) = self.events(EventType.ERROR)
+        self.assertEqual(error.data["agent_id"], self.AGENT)
+        self.assertEqual(error.data["agent_type"], "default")
+        self.assertEqual(error.parent_id, call.event_id)
+
+    def test_agent_type_without_agent_id_is_not_recorded(self):
+        self.start()
+        self.dispatch("PreToolUse", tool_name="Bash", tool_input={"command": "true"},
+                      agent_type="default")
+        self.dispatch("PreToolUse", tool_name="Bash", tool_input={"command": "true"},
+                      agent_id="", agent_type="default")
+
+        for call in self.events(EventType.TOOL_CALL):
+            self.assertNotIn("agent_id", call.data)
+            self.assertNotIn("agent_type", call.data)
+
+    def test_interleaved_calls_pair_by_tool_use_id(self):
+        self.start()
+        self.tool("PreToolUse", tool_use_id="call-parent", subagent=False)
+        self.tool("PreToolUse", tool_use_id="call-child")
+        self.tool("PostToolUse", tool_use_id="call-child", tool_response="child")
+        self.tool("PostToolUse", tool_use_id="call-parent", subagent=False,
+                  tool_response="parent")
+
+        parent_call, child_call = self.events(EventType.TOOL_CALL)
+        child_result, parent_result = self.events(EventType.TOOL_RESULT)
+        self.assertEqual(child_result.parent_id, child_call.event_id)
+        self.assertEqual(parent_result.parent_id, parent_call.event_id)
+
+    def test_interleaved_calls_without_tool_use_id_pair_with_the_same_agent(self):
+        self.start()
+        self.tool("PreToolUse", subagent=False)
+        self.tool("PreToolUse")
+        self.tool("PostToolUse", tool_response="child")
+        self.tool("PostToolUse", subagent=False, tool_response="parent")
+
+        parent_call, child_call = self.events(EventType.TOOL_CALL)
+        child_result, parent_result = self.events(EventType.TOOL_RESULT)
+        self.assertEqual(child_result.parent_id, child_call.event_id)
+        self.assertEqual(parent_result.parent_id, parent_call.event_id)
+
+    def test_result_without_a_same_agent_call_pairs_with_the_oldest_call(self):
+        self.start()
+        self.tool("PreToolUse", subagent=False)
+        self.tool("PostToolUse", tool_response="child")
+
+        (call,) = self.events(EventType.TOOL_CALL)
+        (result,) = self.events(EventType.TOOL_RESULT)
+        self.assertEqual(result.parent_id, call.event_id)
+
+    def test_final_answer_is_unchanged_by_a_later_subagent_stop(self):
+        self.start()
+        self.dispatch("UserPromptSubmit", prompt="Synthetic task.")
+        self.dispatch("Stop", last_assistant_message="Synthetic final answer.")
+        self.subagent("SubagentStop", last_assistant_message="Synthetic subagent answer.")
+
+        session_id = self.PARENT[:16]
+        events = self.store().load_events(session_id)
+        meta = self.store().load_meta(session_id)
+        self.assertEqual(events[-1].event_type, EventType.SUBAGENT_STOP)
+        self.assertEqual(events[-1].data["text"], "Synthetic subagent answer.")
+
+        checkpoint = build_checkpoint_markdown(events, session_id)
+        self.assertIn("Latest agent state: Synthetic final answer.", checkpoint)
+        self.assertNotIn("Synthetic subagent answer.", checkpoint)
+
+        for payload in (session_to_otlp(meta, events), session_to_otlp_genai(meta, events)):
+            attributes = [
+                attr["value"].get("stringValue", "")
+                for span in payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                for span_event in span.get("events", [])
+                for attr in span_event.get("attributes", [])
+            ]
+            self.assertIn("Synthetic final answer.", attributes)
+            self.assertNotIn("Synthetic subagent answer.", attributes)
+
+        out = io.StringIO()
+        format_timeline(build_timeline(self.store(), session_id), out=out)
+        self.assertIn("Synthetic final answer.", out.getvalue())
+        self.assertNotIn("Synthetic subagent answer.", out.getvalue())
+
+    def test_subagent_hooks_never_link_a_session_named_by_agent_id(self):
+        child = self.AGENT[:16]
+        self.dispatch("SessionStart", session_id=self.AGENT, source="startup")
+        self.end()
+        meta_path = self.root / child / "meta.json"
+        events_path = self.root / child / "events.ndjson"
+        before = (meta_path.read_bytes(), events_path.read_bytes())
+
+        self.start()
+        self.subagent("SubagentStart")
+        self.subagent("SubagentStop")
+
+        self.assertEqual((meta_path.read_bytes(), events_path.read_bytes()), before)
+        (stop,) = self.events(EventType.SUBAGENT_STOP)
+        self.assertNotIn("child_link", stop.data)
+
+    def test_subagent_hooks_without_session_start_do_not_fail(self):
+        self.subagent("SubagentStart")
+        self.subagent("SubagentStop")
+        self.assertEqual(len(self.events(EventType.SUBAGENT_START)), 1)
+        self.assertEqual(len(self.events(EventType.SUBAGENT_STOP)), 1)
+
+    def test_session_end_finishes_the_session(self):
+        self.start()
+        report = self.health()
+        self.assertIs(report.session_finalized, False)
+        self.assertIn("session_active", [r.code for r in report.result.reasons])
+
+        self.end()
+
+        (end,) = self.events(EventType.SESSION_END)
+        self.assertEqual(end.data["reason"], "other")
+        self.assertEqual(end.data["hook_event_name"], "SessionEnd")
+        self.assertIsNotNone(self.store().load_meta(self.PARENT[:16]).ended_at)
+        self.assertIsNone(_read_active_session(provider="codex"))
+        report = self.health()
+        self.assertIs(report.session_finalized, True)
+        self.assertEqual([r.code for r in report.result.reasons if r.kind.value == "observed"], [])
+
+    def test_hooks_after_session_end_are_recorded_and_reported(self):
+        self.start()
+        self.end()
+        self.dispatch("Stop", last_assistant_message="Late synthetic response.")
+
+        kinds = [e.event_type for e in self.events()]
+        self.assertEqual(kinds[-2:], [EventType.SESSION_END, EventType.ASSISTANT_RESPONSE])
+        self.assertEqual(len(self.store().list_sessions()), 1)
+        report = self.health()
+        self.assertIn(
+            "events_after_session_end",
+            [r.code for r in report.result.reasons if r.kind.value == "observed"],
+        )
+
+    def test_resume_after_session_end_continues_the_session(self):
+        self.start()
+        self.end()
+        self.start(source="resume")
+        self.dispatch("UserPromptSubmit", prompt="Synthetic follow-up prompt.")
+        self.end()
+
+        kinds = [e.event_type for e in self.events()]
+        self.assertEqual(
+            kinds,
+            [
+                EventType.SESSION_START,
+                EventType.SESSION_END,
+                EventType.SESSION_START,
+                EventType.USER_PROMPT,
+                EventType.SESSION_END,
+            ],
+        )
+        self.assertEqual(len(self.store().list_sessions()), 1)
+        self.assertIsNotNone(self.store().load_meta(self.PARENT[:16]).ended_at)
+        report = self.health()
+        self.assertEqual([r.code for r in report.result.reasons if r.kind.value == "observed"], [])
 
 
 if __name__ == "__main__":

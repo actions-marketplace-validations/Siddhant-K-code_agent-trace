@@ -17,11 +17,14 @@ import argparse
 import csv
 import json
 import os
+import shlex
 import sys
 import time
 from pathlib import Path
 
 from . import __version__
+from .store import default_trace_dir
+from .setup_verify import verify_claude_setup, verify_codex_setup
 from .hooks import hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
@@ -46,6 +49,11 @@ from .audit import cmd_audit, verify_chain
 from .cost import PRICING, cmd_cost
 from .cognitive_debt import cmd_cognitive_debt
 from .context_score import cmd_context_score
+from .skills import cmd_skills
+from .skills_eval import DEFAULT_RUNS as _SKILLS_EVAL_DEFAULT_RUNS
+from .skills_eval import DEFAULT_TIMEOUT as _SKILLS_EVAL_DEFAULT_TIMEOUT
+from .skills_eval import PRESETS as _SKILLS_EVAL_PRESETS
+from .skills_eval import cmd_skills_eval
 from .curve import cmd_curve
 from .dashboard import cmd_dashboard
 from .shadow_ai import cmd_audit_tools
@@ -81,15 +89,24 @@ from .config_watch import cmd_config_watch
 from .lint import cmd_lint
 from .mcp_scan import cmd_mcp_scan
 from .retention import cmd_retention
+from .backfill import cmd_backfill_meta
+from .health import cmd_health
 from .sample import cmd_sample
 from .server import cmd_server
 from .watch import cmd_watch
 from .why import cmd_why
+from .event_data import NonObjectEventDataError, require_object_event_data
 from .models import EventType, SessionMeta, TraceEvent
 from .proxy import MCPProxy
 from .replay import format_event, format_summary, list_sessions, replay_session
 from .store import TraceStore
-from .subagent import cmd_replay_tree, cmd_stats_tree, cmd_tree
+from .subagent import (
+    cmd_replay_tree,
+    cmd_stats_tree,
+    cmd_tree,
+    in_session_subagents,
+    short_agent_id,
+)
 from .why import cmd_why
 
 
@@ -396,10 +413,22 @@ def cmd_export(args: argparse.Namespace) -> int:
             sys.stdout.write(e.to_json() + "\n")
 
     elif args.format in ("otlp", "otlp-genai", "temporal"):
-        from .otlp import export_otlp, session_to_otlp, session_to_otlp_genai
+        from .otlp import (
+            export_otlp,
+            otlp_data_indexes,
+            otlp_genai_data_indexes,
+            session_to_otlp,
+            session_to_otlp_genai,
+        )
 
         use_genai = args.format == "otlp-genai"
         use_temporal = args.format == "temporal"
+        # session_to_temporal_otlp checks the data after it validates the
+        # session's Temporal context, so a session without one keeps its message.
+        if use_genai:
+            require_object_event_data(events, indexes=otlp_genai_data_indexes(events))
+        elif not use_temporal:
+            require_object_event_data(events, indexes=otlp_data_indexes(events))
         endpoint = args.endpoint
 
         # When --endpoint is set and format is plain otlp, default to otlp-genai
@@ -419,6 +448,8 @@ def cmd_export(args: argparse.Namespace) -> int:
                     payload = session_to_otlp_genai(meta, events, service_name=args.service_name)
                 else:
                     payload = session_to_otlp(meta, events, service_name=args.service_name)
+            except NonObjectEventDataError:
+                raise
             except ValueError as exc:
                 sys.stderr.write(f"Temporal export failed: {exc}\n")
                 return 1
@@ -509,6 +540,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+# cmd_stats reads the data of every event of these types.
+STATS_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL, EventType.ERROR})
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     """Show statistics for a session."""
     if getattr(args, "include_subagents", False):
@@ -532,6 +567,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
             return 1
 
     events = store.load_events(session_id)
+    require_object_event_data(events, event_types=STATS_DATA_EVENT_TYPES)
     meta = store.load_meta(session_id)
 
     # tool call frequency
@@ -560,6 +596,14 @@ def cmd_stats(args: argparse.Namespace) -> int:
                 avg = sum(durations) / len(durations)
                 avg_ms = f"  avg: {avg:.0f}ms"
             print(f"    {name:<30} {count:>4}x{avg_ms}")
+
+    subagents = [sub for sub in in_session_subagents(events) if sub.tool_calls or sub.errors]
+    if subagents:
+        print(f"\n  Subagent Tool Calls:")
+        for sub in subagents:
+            label = f"{sub.agent_type} {short_agent_id(sub.agent_id)}".strip()
+            errors_str = f"  {sub.errors} errors" if sub.errors else ""
+            print(f"    {label:<30} {sub.tool_calls:>4}x{errors_str}")
 
     # error summary
     errors = [e for e in events if e.event_type == EventType.ERROR]
@@ -616,6 +660,68 @@ def _claude_hooks_config(args: argparse.Namespace) -> dict:
     return config
 
 
+def _claude_config_dir() -> Path:
+    """Return the directory Claude Code reads user settings from.
+
+    Like Claude Code's path.resolve(CLAUDE_CONFIG_DIR ?? ~/.claude), a set value
+    is used as is, even when empty: no "~" expansion, and a relative value
+    starts from the current directory.
+    """
+    value = os.environ.get("CLAUDE_CONFIG_DIR")
+    if value is None:
+        return Path("~/.claude").expanduser()
+    return Path(os.path.abspath(value))
+
+
+def _claude_settings_target() -> str:
+    """Name the user settings file for setup output: the file --verify reads."""
+    if os.environ.get("CLAUDE_CONFIG_DIR") is None:
+        return "~/.claude/settings.json"
+    return str(_claude_config_dir() / "settings.json")
+
+
+def _claude_managed_settings_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/ClaudeCode")
+    if sys.platform == "win32":
+        return Path(r"C:\Program Files\ClaudeCode")
+    return Path("/etc/claude-code")
+
+
+def _verify_claude_setup(args: argparse.Namespace) -> int:
+    settings_path = _claude_config_dir() / "settings.json"
+    details: dict = {}
+    ok, messages = verify_claude_setup(
+        settings_path,
+        _claude_hooks_config(args),
+        __version__,
+        project_dir=Path.cwd(),
+        managed_dir=_claude_managed_settings_dir(),
+        details=details,
+    )
+    if not ok:
+        for message in messages:
+            sys.stderr.write(f"Setup verification failed: {message}\n")
+        return 1
+    lines = [
+        "Claude Code static hook setup verified.",
+        f"settings:   {settings_path} ({details['event_count']}/{details['event_total']} events, "
+        f"redaction: {details['redaction']})",
+    ]
+    lines += [f"{scope + ':':<12}{path} ({state})" for scope, path, state in details["layers"]]
+    lines += [
+        f"executable: {details['executable']} ({details['version']})",
+        "Not checked: other settings values (run claude doctor), the --settings, "
+        "--setting-sources, --bare and --safe-mode flags, MDM and server-managed policy, "
+        "plugin and skill hooks, and settings.local.json at the repository root when run "
+        "from a subdirectory or worktree.",
+        "This does not prove Claude Code trusted this folder, ran the hooks or captured an "
+        "event; run a local session and inspect its trace to check actual capture.",
+    ]
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
 def _codex_hooks_config(args: argparse.Namespace) -> dict:
     cmd_prefix = _hook_command_prefix(args, provider="codex")
     return {
@@ -651,6 +757,27 @@ def _codex_hooks_config(args: argparse.Namespace) -> dict:
                 "hooks": [{
                     "type": "command",
                     "command": f"{cmd_prefix} stop",
+                }],
+            }],
+            "SubagentStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": f"{cmd_prefix} subagent-start",
+                }],
+            }],
+            "SubagentStop": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": f"{cmd_prefix} subagent-stop",
+                }],
+            }],
+            # Codex gives SessionEnd hooks 1 second by default and allows at
+            # most 3; use the maximum so a slow start-up still records the end.
+            "SessionEnd": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": f"{cmd_prefix} session-end",
+                    "timeout": 3,
                 }],
             }],
         }
@@ -690,6 +817,16 @@ def _copilot_hooks_config(args: argparse.Namespace) -> dict:
             "agentStop": [{
                 "type": "command",
                 "command": f"{cmd_prefix} stop",
+                "timeoutSec": 10,
+            }],
+            "subagentStart": [{
+                "type": "command",
+                "command": f"{cmd_prefix} subagent-start",
+                "timeoutSec": 10,
+            }],
+            "subagentStop": [{
+                "type": "command",
+                "command": f"{cmd_prefix} subagent-stop",
                 "timeoutSec": 10,
             }],
             "sessionEnd": [{
@@ -813,24 +950,104 @@ def _gemini_extension_manifest() -> dict:
 
 
 def _gemini_config_dir() -> Path:
-    return Path(os.environ.get("GEMINI_CONFIG_DIR", "~/.gemini")).expanduser()
+    """Return the .gemini directory that Gemini CLI loads user extensions from.
+
+    Like homedir() in gemini-cli, a non-empty GEMINI_CLI_HOME is used as is:
+    no "~" expansion, and a relative value starts from the current directory.
+    Otherwise the OS home directory is used. Gemini CLI never reads
+    GEMINI_CONFIG_DIR.
+    """
+    cli_home = os.environ.get("GEMINI_CLI_HOME")
+    home = Path(os.path.abspath(cli_home)) if cli_home else Path.home()
+    return home / ".gemini"
+
+
+def _note_ignored_gemini_config_dir(config_dir: Path) -> None:
+    """Note a GEMINI_CONFIG_DIR that older agent-strace versions installed under."""
+    legacy = os.environ.get("GEMINI_CONFIG_DIR")
+    if not legacy:
+        return
+    # GEMINI_CONFIG_DIR named the .gemini directory itself, not its parent.
+    legacy_dir = Path(legacy).expanduser()
+    if os.path.realpath(legacy_dir) != os.path.realpath(config_dir):
+        sys.stderr.write(
+            f"Note: ignoring GEMINI_CONFIG_DIR={legacy}. Gemini CLI does not read it; "
+            "it reads GEMINI_CLI_HOME, else your home directory. Older agent-strace "
+            "versions may have installed the extension under "
+            f"{legacy_dir / 'extensions' / 'agent-strace'}, which Gemini CLI does not load.\n"
+        )
 
 
 def _codex_config_dir() -> Path:
-    return Path(os.environ.get("CODEX_CONFIG_DIR", "~/.codex")).expanduser()
+    """Return the directory Codex reads, as find_codex_home() in openai/codex does.
+
+    Codex uses a non-empty CODEX_HOME verbatim (no "~" expansion), else
+    ~/.codex. It never reads CODEX_CONFIG_DIR.
+    """
+    codex_home = os.environ.get("CODEX_HOME")
+    return Path(codex_home) if codex_home else Path.home() / ".codex"
 
 
-def _write_codex_hooks_config(args: argparse.Namespace) -> Path:
+def _codex_dir_problem(config_dir: Path) -> str | None:
+    """Note an ignored CODEX_CONFIG_DIR; return why Codex would reject CODEX_HOME."""
+    legacy = os.environ.get("CODEX_CONFIG_DIR")
+    if legacy:
+        legacy_dir = Path(legacy).expanduser()
+        if os.path.realpath(legacy_dir) != os.path.realpath(config_dir):
+            sys.stderr.write(
+                f"Note: ignoring CODEX_CONFIG_DIR={legacy}. Codex does not read it; "
+                "it reads CODEX_HOME, else ~/.codex. Older agent-strace versions may "
+                f"have written {legacy_dir / 'hooks.json'}, which Codex does not load.\n"
+            )
+    if os.environ.get("CODEX_HOME") and not os.path.isdir(config_dir):
+        return (
+            f"CODEX_HOME is set to {config_dir}, which is not an existing directory. "
+            "Codex rejects that value. Point CODEX_HOME at an existing directory or unset it."
+        )
+    return None
+
+
+def _write_codex_hooks_config(args: argparse.Namespace) -> tuple[Path, Path | None, bool]:
     config_dir = _codex_config_dir()
+    # cmd_setup rejects a missing CODEX_HOME first, so this only creates ~/.codex.
     config_dir.mkdir(parents=True, exist_ok=True)
     hooks_path = config_dir / "hooks.json"
-    hooks_path.write_text(json.dumps(_codex_hooks_config(args), indent=2) + "\n")
-    return hooks_path
+    backup_path = hooks_path.with_name(f"{hooks_path.name}.agent-strace.bak")
+    existing_backup = None
+    backup_created = False
+
+    if hooks_path.exists():
+        original_bytes = hooks_path.read_bytes()
+        original_mode = hooks_path.stat().st_mode & 0o777
+        try:
+            backup_fd = os.open(
+                backup_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                original_mode,
+            )
+        except FileExistsError:
+            existing_backup = backup_path
+        else:
+            try:
+                with os.fdopen(backup_fd, "wb") as backup_file:
+                    backup_file.write(original_bytes)
+            except Exception:
+                backup_path.unlink(missing_ok=True)
+                raise
+            existing_backup = backup_path
+            backup_created = True
+
+    hooks_path.write_text(
+        json.dumps(_codex_hooks_config(args), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return hooks_path, existing_backup, backup_created
 
 
 def _write_gemini_extension(args: argparse.Namespace) -> tuple[Path, Path]:
     extension_dir = _gemini_config_dir() / "extensions" / "agent-strace"
     hooks_dir = extension_dir / "hooks"
+    # Like Gemini CLI, create a missing GEMINI_CLI_HOME and .gemini directory.
     hooks_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_path = extension_dir / "gemini-extension.json"
@@ -864,18 +1081,75 @@ def _write_copilot_hooks_config(args: argparse.Namespace) -> Path:
     return hooks_path
 
 
-def cmd_setup(args: argparse.Namespace) -> None:
-    """Generate hooks configuration for supported agent CLIs."""
+def cmd_setup(args: argparse.Namespace) -> int | None:
+    """Generate hooks configuration, or verify Codex or Claude Code setup read-only."""
     cli = getattr(args, "cli", "claude") or "claude"
+    if getattr(args, "verify", False):
+        if cli == "claude":
+            return _verify_claude_setup(args)
+        if cli != "codex":
+            sys.stderr.write(
+                "Setup verification supports only --cli codex or --cli claude, one provider per run.\n"
+            )
+            return 2
+        config_dir = _codex_config_dir()
+        problem = _codex_dir_problem(config_dir)
+        if problem:
+            sys.stderr.write(f"Setup verification failed: {problem}\n")
+            return 1
+        hooks_path = config_dir / "hooks.json"
+        config_path = config_dir / "config.toml"
+        details: dict = {}
+        ok, messages = verify_codex_setup(
+            hooks_path,
+            _codex_hooks_config(args),
+            __version__,
+            config_path=config_path,
+            details=details,
+        )
+        if ok:
+            sys.stdout.write(
+                "Codex static hook setup verified.\n"
+                f"hooks:      {hooks_path} "
+                f"({details['event_count']}/{details['event_total']} events, "
+                f"redaction: {details['redaction']})\n"
+                f"config:     {config_path} ({details['hooks_feature']})\n"
+                f"executable: {details['executable']} ({details['version']})\n"
+                "Not checked: Codex profiles, -c overrides, and project, system, "
+                "or managed config layers.\n"
+                "This does not prove Codex enabled/trusted hooks or captured an event; "
+                "run a local session and inspect its trace to check actual capture.\n"
+            )
+            return 0
+        for message in messages:
+            sys.stderr.write(f"Setup verification failed: {message}\n")
+        return 1
 
     configs: list[tuple[str, str, dict]] = []
     if cli in ("claude", "all"):
-        configs.append(("Claude Code", "~/.claude/settings.json", _claude_hooks_config(args)))
+        configs.append(("Claude Code", _claude_settings_target(), _claude_hooks_config(args)))
     if cli in ("codex", "all"):
-        hooks_path = _write_codex_hooks_config(args)
+        problem = _codex_dir_problem(_codex_config_dir())
+        if problem:
+            sys.stderr.write(f"Setup failed: {problem}\n")
+            return 1
+        hooks_path, backup_path, backup_created = _write_codex_hooks_config(args)
+        if backup_created:
+            sys.stderr.write(
+                f"Backed up existing OpenAI Codex hooks config: {backup_path}\n"
+            )
+        elif backup_path is not None:
+            sys.stderr.write(
+                f"Preserved existing OpenAI Codex hooks backup (not overwritten): {backup_path}\n"
+            )
+        else:
+            sys.stderr.write(
+                f"No existing OpenAI Codex hooks config to back up at {hooks_path}\n"
+            )
         sys.stderr.write(f"Wrote OpenAI Codex hooks config: {hooks_path}\n")
         configs.append(("OpenAI Codex", str(hooks_path), _codex_hooks_config(args)))
     if cli in ("gemini", "all"):
+        _note_ignored_gemini_config_dir(_gemini_config_dir())
         manifest_path, hooks_path = _write_gemini_extension(args)
         sys.stderr.write(
             f"Wrote Gemini CLI extension manifest: {manifest_path}\n"
@@ -898,11 +1172,21 @@ def cmd_setup(args: argparse.Namespace) -> None:
         sys.stdout.write(json.dumps(config, indent=2) + "\n")
 
     if cli in ("codex", "all"):
+        codex_hooks_path = _codex_config_dir() / "hooks.json"
+        backup_path = codex_hooks_path.with_name(
+            f"{codex_hooks_path.name}.agent-strace.bak"
+        )
+        restore_command = (
+            f"cp {shlex.quote(str(backup_path))} "
+            f"{shlex.quote(str(codex_hooks_path))}"
+        )
         sys.stderr.write(
             "\nCodex hook checklist:\n"
-            "- Put the JSON at ~/.codex/hooks.json or <repo>/.codex/hooks.json, not ~/.codex/hooks/hooks.json.\n"
-            "- In ~/.codex/config.toml, remove [features].hooks = false if present.\n"
-            "- Reload Codex, then review and trust command hooks in the Hooks UI or /hooks.\n"
+            f"- Put the JSON at {codex_hooks_path} or <repo>/.codex/hooks.json, not {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
+            f"- Restore the pre-AgentTrace config, when backed up, with: {restore_command}\n"
+            f"- In {codex_hooks_path.with_name('config.toml')}, remove [features].hooks = false if present.\n"
+            "- Reload Codex, then review and trust command hooks in the Hooks UI or /hooks. "
+            "Hooks added by a newer agent-strace need trusting again; codex exec skips untrusted hooks.\n"
         )
 
     if cli == "gemini":
@@ -929,8 +1213,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"agent-strace {__version__}")
     parser.add_argument(
         "--trace-dir",
-        default=".agent-traces",
-        help="directory to store traces (default: .agent-traces)",
+        default=default_trace_dir(),
+        help=(
+            "trace store directory to read and write "
+            "(default: $AGENT_TRACE_DIR if set and non-empty, else .agent-traces)"
+        ),
     )
 
     sub = parser.add_subparsers(dest="command")
@@ -1079,10 +1366,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--global",
         dest="global_config",
         action="store_true",
-        help="compatibility flag; Claude setup already targets ~/.claude/settings.json",
+        help="compatibility flag; Claude setup already targets ~/.claude/settings.json, "
+             "or $CLAUDE_CONFIG_DIR/settings.json when that is set",
     )
     p_setup.add_argument("--cli", choices=["claude", "codex", "gemini", "cursor", "copilot", "all"], default="claude",
                          help="agent CLI to configure (default: claude)")
+    p_setup.add_argument("--verify", action="store_true",
+                         help="verify installed hooks without changing files: Codex user-level "
+                              "hooks and the config.toml hooks feature flag, or Claude Code "
+                              "settings files (requires --cli codex or --cli claude)")
 
     # anonymous product telemetry controls
     p_telemetry = sub.add_parser(
@@ -1161,6 +1453,14 @@ def build_parser() -> argparse.ArgumentParser:
                           help="verify hash chain from an EU AI Act export")
     p_verify.add_argument("--format", choices=["text", "json"], default="text")
 
+    # health
+    p_health = sub.add_parser(
+        "health",
+        help="assess evidence health of a session against the capture matrix",
+    )
+    p_health.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
+    p_health.add_argument("--format", choices=["text", "json"], default="text")
+
     # share
     p_share = sub.add_parser("share", help="generate a self-contained HTML replay of a session")
     p_share.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
@@ -1171,6 +1471,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_share.add_argument(
         "--assignment", action="store_true",
         help="create a privacy-minimized deterministic assignment ZIP instead of ordinary HTML",
+    )
+    p_share.add_argument(
+        "--dry-run", action="store_true", dest="dry_run",
+        help="print a value-free disclosure preview (category counts only) instead of writing HTML",
+    )
+    p_share.add_argument(
+        "--format", choices=["text", "json"], default=None,
+        help="format for the --dry-run preview (default: text)",
     )
 
     # score (assignment bundles; separate from session eval)
@@ -1362,7 +1670,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="GitHub token for optional PR review/comment enrichment")
 
     # context-score
-    p_context_score = sub.add_parser("context-score", help="score AGENTS.md / CLAUDE.md from session outcomes")
+    p_context_score = sub.add_parser(
+        "context-score",
+        help="compare efficiency stats across AGENTS.md / CLAUDE.md versions (not an outcome score)",
+        description=(
+            "Compare efficiency stats (cost, tool calls, lint, scope) across AGENTS.md / CLAUDE.md "
+            "versions. Not an outcome score: 50 = no change vs baseline, lower cost or fewer "
+            "tool calls scores higher, and differences are not causal. For skill adoption, "
+            "see 'agent-strace skills'."
+        ),
+    )
     p_context_score.add_argument("--file", default="",
                                  help="context file to score (default: AGENTS.md, CLAUDE.md, or GEMINI.md)")
     p_context_score.add_argument("--history", type=int, default=30,
@@ -1373,6 +1690,71 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="minimum sessions per version before scoring (default: 5)")
     p_context_score.add_argument("--format", choices=["text", "json"], default="text",
                                  help="output format (default: text)")
+
+    # skills
+    p_skills = sub.add_parser(
+        "skills",
+        help="report skill availability, loads, follow signals, and post-load facts (no scores)",
+        epilog=(
+            "To test whether a skill loads when it should (experimental), run "
+            "'agent-strace skills eval CASES_FILE'. See docs/skills-eval.md."
+        ),
+    )
+    p_skills.add_argument("session_id", nargs="?",
+                          help="session ID or prefix (default: aggregate across sessions)")
+    p_skills.add_argument("--since", default="30d", metavar="DATE",
+                          help="aggregate window start, ISO date or duration (default: 30d)")
+    p_skills.add_argument("--workspace", default="", metavar="PATH",
+                          help="repo root for skill discovery when a session has no recorded cwd "
+                               "(default: current directory)")
+    p_skills.add_argument("--skills-dir", action="append", default=[], dest="skills_dirs",
+                          metavar="DIR", help="extra skill directory to scan (repeatable)")
+    p_skills.add_argument("--min-sessions", type=int, default=5,
+                          help="minimum sessions for never-loaded, user-only, and comparison output (default: 5)")
+    p_skills.add_argument("--format", choices=["text", "json"], default="text",
+                          help="output format (default: text)")
+
+    # skills eval (routed from `skills eval` by _normalise_skills_argv)
+    p_skills_eval = sub.add_parser(
+        "skills-eval",
+        prog="agent-strace skills eval",
+        help="(experimental) same as 'skills eval': count skill loads over should/should-not trigger cases",
+        description=(
+            "Experimental. Run each case's prompt through a headless agent several times, "
+            "capture each run with agent-strace hooks, and count the runs in which the model "
+            "loaded the case's skill. Reports counts only. See docs/skills-eval.md."
+        ),
+    )
+    p_skills_eval.add_argument("cases_file", metavar="CASES_FILE",
+                               help="JSON list of {id, skill, prompt, should_trigger[, fixture_dir, runs, note]}")
+    eval_source = p_skills_eval.add_mutually_exclusive_group(required=True)
+    eval_source.add_argument("--agent", choices=sorted(_SKILLS_EVAL_PRESETS),
+                             help="run a preset headless agent command")
+    eval_source.add_argument("--agent-cmd", default="", metavar="TEMPLATE",
+                             help="custom agent command; placeholders: {prompt} (required), {workspace}, "
+                                  "{trace_dir}, {hooks_plugin_dir}, {claude_settings}")
+    eval_source.add_argument("--from-traces", default="", metavar="DIR",
+                             help="score recorded runs in DIR/<case_id>/<run>/ instead of running an agent")
+    p_skills_eval.add_argument("--runs", type=int, default=None,
+                               help=f"runs per case without its own 'runs' (default: {_SKILLS_EVAL_DEFAULT_RUNS})")
+    p_skills_eval.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                               help=f"per-run timeout (default: {_SKILLS_EVAL_DEFAULT_TIMEOUT:g})")
+    p_skills_eval.add_argument("--case", action="append", default=[], dest="case_ids", metavar="ID",
+                               help="run only this case id (repeatable)")
+    p_skills_eval.add_argument("--workspace", default="", metavar="PATH",
+                               help="with --from-traces: repo root for skill discovery when a run has no recorded cwd")
+    p_skills_eval.add_argument("--skills-dir", action="append", default=[], dest="skills_dirs",
+                               metavar="DIR", help="extra skill directory to scan (repeatable)")
+    p_skills_eval.add_argument("--save-traces", default=None, metavar="DIR",
+                               help="copy each run's trace store to DIR/<case_id>/run-<n>/ (new or empty dir)")
+    p_skills_eval.add_argument("--keep-workspaces", action="store_true",
+                               help="keep each run's temp workspace, traces, and agent logs")
+    p_skills_eval.add_argument("--format", choices=["text", "json"], default="text",
+                               help="output format (default: text)")
+    p_skills_eval.add_argument("--fail-on-miss", action="store_true",
+                               help="exit 1 if any should-trigger run missed or was unscored")
+    p_skills_eval.add_argument("--fail-on-false-trigger", action="store_true",
+                               help="exit 1 if any should-not-trigger run loaded the skill or was unscored")
 
     # compaction
     p_compaction = sub.add_parser(
@@ -1666,7 +2048,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--dry-run", action="store_true", dest="dry_run",
                          help="show planned changes without applying")
     p_apply.add_argument("--dir", metavar="DIR", default=None,
-                         help="trace store directory (default: .agent-traces)")
+                         help="trace store directory (default: the global --trace-dir)")
 
     # config-diff (IaC — show drift between config file and local store)
     p_cdiff = sub.add_parser("config-diff",
@@ -1674,7 +2056,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cdiff.add_argument("--config", metavar="FILE", default=".agent-strace.yaml",
                          help="config file (default: .agent-strace.yaml)")
     p_cdiff.add_argument("--dir", metavar="DIR", default=None,
-                         help="trace store directory (default: .agent-traces)")
+                         help="trace store directory (default: the global --trace-dir)")
 
     # compliance (compliance export)
     p_comp = sub.add_parser("compliance", help="export compliance reports (EU AI Act, SOC 2, HIPAA)")
@@ -2080,6 +2462,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_tenant_delete.add_argument("--confirm", action="store_true",
                                  help="confirm the irreversible deletion")
 
+    # backfill-meta
+    p_backfill = sub.add_parser(
+        "backfill-meta",
+        help="write missing meta.json for session dirs that only have events",
+    )
+    p_backfill.add_argument("--apply", action="store_true",
+                            help="write metadata (default: dry run that writes nothing)")
+    p_backfill.add_argument("--agent-name", default="", dest="agent_name", metavar="NAME",
+                            help="agent name when the events do not identify one "
+                                 "(default: agent-cli)")
+    p_backfill.add_argument("--format", choices=["text", "json"], default="text",
+                            help="output format (default: text)")
+
     # diff --semantic and --eval-config flags (extend existing diff parser)
     p_diff.add_argument("--semantic", action="store_true",
                         help="semantic outcome-level diff (files, cost, errors)")
@@ -2168,6 +2563,8 @@ def _telemetry_command_properties(args: argparse.Namespace) -> dict:
 
     if args.command == "setup":
         properties["integration"] = getattr(args, "cli", "claude") or "claude"
+        if getattr(args, "verify", False):
+            properties["subcommand"] = "verify"
     elif args.command == "auto":
         framework = getattr(args, "framework", "") or (
             "detect" if getattr(args, "detect", False) else ""
@@ -2179,6 +2576,8 @@ def _telemetry_command_properties(args: argparse.Namespace) -> dict:
         backend = getattr(args, "backend", "") or ""
         if backend:
             properties["backend"] = backend
+    elif args.command == "share" and getattr(args, "dry_run", False):
+        properties["subcommand"] = "dry_run"
     return properties
 
 
@@ -2192,12 +2591,25 @@ def _normalise_exit_code(value) -> int:
     return 1
 
 
+def _run_handler(args: argparse.Namespace, handler):
+    """Run a CLI handler, turning non-object event data into a one-line refusal.
+
+    Commands check event data before they print or write anything, so the
+    refusal matches ``share``: one ``Error:`` line on stderr and exit code 1.
+    """
+    try:
+        return handler(args)
+    except NonObjectEventDataError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+
 def _run_with_product_telemetry(args: argparse.Namespace, handler):
     """Run a CLI handler and emit one best-effort completion event."""
     started_at = time.monotonic()
     base = _telemetry_command_properties(args)
     try:
-        result = handler(args)
+        result = _run_handler(args, handler)
     except SystemExit as exc:
         exit_code = _normalise_exit_code(exc.code)
         _product_telemetry.capture(
@@ -2299,9 +2711,22 @@ def _normalise_eval_argv(argv: list[str]) -> list[str]:
     return normalised
 
 
+def _normalise_skills_argv(argv: list[str]) -> list[str]:
+    """Route ``skills eval ...`` to the ``skills-eval`` subparser.
+
+    ``skills`` takes an optional positional session id, so ``eval`` cannot be
+    a nested subparser without breaking ``skills <session-id>``.
+    """
+    normalised = list(argv)
+    command_index = _command_index(normalised)
+    if normalised[command_index:command_index + 2] == ["skills", "eval"]:
+        normalised[command_index:command_index + 2] = ["skills-eval"]
+    return normalised
+
+
 def main() -> None:
     parser = build_parser()
-    argv = _normalise_policy_argv(sys.argv[1:])
+    argv = _normalise_skills_argv(_normalise_policy_argv(sys.argv[1:]))
     args = parser.parse_args(_normalise_eval_argv(argv))
 
     if not args.command:
@@ -2336,11 +2761,14 @@ def main() -> None:
         "cost": cmd_cost,
         "cognitive-debt": cmd_cognitive_debt,
         "context-score": cmd_context_score,
+        "skills": cmd_skills,
+        "skills-eval": cmd_skills_eval,
         "compaction": cmd_compaction,
         "diff": cmd_diff,
         "why": cmd_why,
         "audit": cmd_audit,
         "verify": cmd_verify,
+        "health": cmd_health,
         "share": cmd_share,
         "score": cmd_score,
         "pr-comment": cmd_pr_comment,
@@ -2390,6 +2818,7 @@ def main() -> None:
         "lint": cmd_lint,
         "retention": cmd_retention,
         "tenant": cmd_tenant,
+        "backfill-meta": cmd_backfill_meta,
         "sample": cmd_sample,
         "server": cmd_server,
     }

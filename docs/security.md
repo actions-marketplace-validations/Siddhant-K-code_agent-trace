@@ -50,6 +50,8 @@ Detected patterns:
 
 Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. Events with redaction are marked with `"redacted": true`. See [ADR-0007](../ADRs/0007-heuristic-redaction.md) for design rationale.
 
+Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+
 ---
 
 ## PII masking
@@ -131,7 +133,8 @@ Use the purpose-built derived formats when raw trace content is not required:
 
 These formats have narrower disclosure boundaries than ordinary
 `agent-strace share` output, which can include replay data such as prompts,
-tool results, commands, and paths.
+tool results, commands, and paths. Run `agent-strace share <session-id> --dry-run`
+to see counts of that content, without values, before writing the HTML.
 
 ---
 

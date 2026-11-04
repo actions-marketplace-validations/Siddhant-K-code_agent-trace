@@ -39,9 +39,11 @@ current session without colliding with another workspace.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from contextvars import ContextVar
@@ -49,14 +51,22 @@ from pathlib import Path
 
 from .models import EventType, SessionMeta, TraceEvent
 from .attribution import collect_attribution
+from .evidence_health import is_continuation_source
 from .redact import redact_data, redact_data_with_status, redaction_enabled
-from .store import TraceStore
+from .store import (
+    DEFAULT_TRACE_DIR,
+    TRACE_DIR_ENV,
+    TraceStore,
+    _write_atomic,
+    validate_session_id,
+)
 from . import telemetry as _product_telemetry
 
 # Pending tool calls are tracked in a file so separate hook processes
 # can link PostToolUse back to PreToolUse for latency measurement.
 # The file is keyed by event_id (not tool name) so concurrent calls to
-# the same tool don't overwrite each other.
+# the same tool don't overwrite each other. It only exists while calls are
+# in flight and is removed when its session ends.
 _PENDING_FILE = ".pending-calls.json"
 
 # Each Claude Code session gets its own state files, derived from the
@@ -90,9 +100,10 @@ _PROVIDER_AGENT = {
 
 
 def _get_store_dir() -> str:
-    if "AGENT_TRACE_DIR" in os.environ:
-        return os.environ["AGENT_TRACE_DIR"]
-    return _HOOK_STORE_DIR.get() or ".agent-traces"
+    env_dir = os.environ.get(TRACE_DIR_ENV)
+    if env_dir:
+        return env_dir
+    return _HOOK_STORE_DIR.get() or DEFAULT_TRACE_DIR
 
 
 def _payload_store_dir(input_data: dict) -> str | None:
@@ -141,6 +152,23 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
         store.append_event(session_id, event)
 
 
+# Additive ``session_start`` data field: the secret-redaction mode this hook
+# process applied to its writes. Traces written before it existed lack it.
+REDACTION_MODE_KEY = "redaction"
+REDACTION_ON = "on"
+REDACTION_OFF = "off"
+
+
+def _redaction_mode(store: TraceStore) -> str:
+    """Return whether :func:`_write_event` redacts in this process.
+
+    Default hook commands redact in the store, not through ``_should_redact``,
+    so the store setting (or, for a remote endpoint, the environment) decides.
+    """
+    enabled = redaction_enabled() if _get_remote_endpoint() else store.redact
+    return REDACTION_ON if enabled else REDACTION_OFF
+
+
 def _write_session_meta(meta: SessionMeta) -> None:
     """Best-effort metadata propagation to a configured remote collector."""
     endpoint = _get_remote_endpoint()
@@ -148,6 +176,47 @@ def _write_session_meta(meta: SessionMeta) -> None:
         return
     from .server import send_session_meta_to_endpoint
     send_session_meta_to_endpoint(meta, endpoint)
+
+
+IMPLICIT_SESSION_SOURCE = "no session-start"
+
+
+def _ensure_session_meta(store: TraceStore, session_id: str, provider: str) -> None:
+    """Create metadata for a session whose first hook was not SessionStart.
+
+    GitHub Copilot CLI subagents (the ``task`` tool) fire prompt, tool and stop
+    hooks under their own session ID but never fire ``sessionStart``.  Without
+    ``meta.json`` those sessions are skipped by ``list``, ``skills`` and every
+    other reader.  No ``session_start`` event and no active-session marker are
+    written; a later SessionStart that begins a session replaces this metadata
+    (keeping any parent link recorded by the parent's subagent hooks), while a
+    resume or compact start keeps it.
+    """
+    if not session_id:
+        return
+    try:
+        if store.session_exists(session_id):
+            return
+        agent_name = _PROVIDER_AGENT.get(provider, "agent-cli")
+        meta = SessionMeta(
+            session_id=session_id,
+            agent_name=agent_name,
+            command=f"{agent_name} ({IMPLICIT_SESSION_SOURCE})",
+            attribution=collect_attribution().to_dict(),
+        )
+        if store.create_session(meta, if_missing=True) is not None:
+            _write_session_meta(meta)
+    except (OSError, ValueError):
+        # Invalid or erased sessions keep the previous behaviour: the event
+        # write below decides whether the hook can record anything.
+        return
+
+
+def _load_meta_or_none(store: TraceStore, session_id: str) -> SessionMeta | None:
+    try:
+        return store.load_meta(session_id)
+    except FileNotFoundError:
+        return None
 
 
 def _provider_env(provider: str = "claude") -> str:
@@ -178,10 +247,10 @@ def _canonical_active_session_path() -> Path:
     return _get_state_dir() / ".active-session"
 
 
-def _pending_calls_path(provider: str = "claude") -> Path:
+def _pending_calls_path(provider: str = "claude", state_dir: Path | None = None) -> Path:
     suffix = _state_suffix(provider)
     name = _PENDING_FILE.replace(".json", f"{suffix}.json")
-    return _get_state_dir() / name
+    return (_get_state_dir() if state_dir is None else state_dir) / name
 
 
 def _read_active_session(provider: str = "claude") -> str | None:
@@ -252,20 +321,95 @@ def _clear_active_session(provider: str = "claude") -> None:
         canonical.unlink()
 
 
-def _read_pending_calls(provider: str = "claude") -> dict:
-    path = _pending_calls_path(provider)
+def _read_pending_calls(provider: str = "claude", path: Path | None = None) -> dict:
+    if path is None:
+        path = _pending_calls_path(provider)
     if path.exists():
         try:
-            return json.loads(path.read_text())
+            calls = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError):
             return {}
+        return calls if isinstance(calls, dict) else {}
     return {}
 
 
-def _write_pending_calls(calls: dict, provider: str = "claude") -> None:
-    path = _pending_calls_path(provider)
+def _write_pending_calls(calls: dict, provider: str = "claude", path: Path | None = None) -> None:
+    if path is None:
+        path = _pending_calls_path(provider)
+    if not calls:
+        # A missing file reads as no pending calls; do not leave "{}" behind.
+        path.unlink(missing_ok=True)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(calls))
+
+
+# Code holding the store write lock must not construct a TraceStore (startup
+# journal recovery takes the same lock) or append events/metadata: flock is
+# not re-entrant across file descriptors, so either would deadlock. Pending
+# paths are therefore resolved from the caller's store before locking.
+@contextlib.contextmanager
+def _update_pending_calls(store: TraceStore, provider: str = "claude"):
+    """Yield this session's pending calls and save changes under the store lock.
+
+    Parallel tool hooks of one session read-modify-write the same file; the
+    lock keeps them from losing each other's entries or racing an unlink.
+    """
+    path = _pending_calls_path(provider, store.base_dir)
+    with store.write_lock():
+        pending = _read_pending_calls(provider, path=path)
+        original = dict(pending)
+        yield pending
+        if pending != original or not pending:
+            _write_pending_calls(pending, provider, path=path)
+
+
+def _clear_pending_calls(store: TraceStore, session_id: str, provider: str = "claude") -> None:
+    """Remove the ending session's pending calls.
+
+    Calls still pending are dropped: each entry only indexes a ``tool_call``
+    event already in ``events.ndjson``, where unpaired calls stay visible, and
+    the next SessionStart for this session would reset the map anyway.
+
+    The session's provider-scoped file is deleted. A SessionEnd payload
+    without a provider session ID was resolved through the canonical marker,
+    so this provider's scoped files for the same local session are deleted
+    instead. The unscoped legacy file can be shared, so only entries recorded
+    for this session are removed from it. Other sessions' and other
+    providers' files are never touched.
+    """
+    state_dir = store.base_dir
+    shared = state_dir / _PENDING_FILE
+    own: list[Path] = []
+    scoped = None
+    if _state_suffix(provider):
+        own.append(_pending_calls_path(provider, state_dir))
+    elif session_id:
+        provider_key = provider if provider in _PROVIDER_ENV else "claude"
+        local_hex = session_id.encode("utf-8").hex()
+        stem = _PENDING_FILE[: -len(".json")]
+        scoped = (
+            f"{stem}.v2.{provider_key}.{local_hex}.*.json",
+            re.compile(
+                rf"{re.escape(stem)}\.v2\.{re.escape(provider_key)}\.{local_hex}"
+                r"\.[0-9a-f]{64}\.json"
+            ),
+        )
+    with store.write_lock():
+        if scoped is not None:
+            pattern, name = scoped
+            own.extend(path for path in state_dir.glob(pattern) if name.fullmatch(path.name))
+        for path in own:
+            path.unlink(missing_ok=True)
+        if session_id and shared.exists():
+            pending = _read_pending_calls(provider, path=shared)
+            kept = {
+                event_id: info
+                for event_id, info in pending.items()
+                if not (isinstance(info, dict) and info.get("session_id") == session_id)
+            }
+            if kept != pending or not kept:
+                _write_pending_calls(kept, provider, path=shared)
 
 
 def _read_stdin() -> dict:
@@ -348,6 +492,11 @@ def _normalise_payload(input_data: dict, provider: str, event: str) -> dict:
         if event == "stop":
             data.setdefault("last_assistant_message", data.get("prompt_response", ""))
 
+    if event in {"subagent-start", "subagent-stop"}:
+        data.setdefault("agent_id", data.get("agentId") or "")
+        data.setdefault("agent_type", data.get("agentType") or "")
+        data.setdefault("agent_name", data.get("agentName") or "")
+
     if event == "stop" and data.get("last_assistant_message") is None:
         data["last_assistant_message"] = (
             data.get("assistant_message")
@@ -378,7 +527,9 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         meta.session_id = session_id[:16]
 
     source = input_data.get("source", "startup")
-    if source == "resume" and session_id:
+    # resume and compact continue the session already recorded under this ID:
+    # keep its metadata (started_at, counters) instead of overwriting it.
+    if is_continuation_source(source) and session_id:
         try:
             existing_meta = store.load_meta(meta.session_id)
         except FileNotFoundError:
@@ -386,16 +537,20 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         else:
             existing_meta.ended_at = None
             meta = existing_meta
-            store.update_meta(meta)
+            store.update_meta(meta, preserve_parent_link=True)
     else:
-        store.create_session(meta)
+        # A subagent's metadata may already carry the link recorded by its
+        # parent's subagent hooks; a real SessionStart must not drop it.
+        store.create_session(meta, preserve_parent_link=True)
     _write_session_meta(meta)
 
     if session_id:
         os.environ[_provider_env(provider)] = session_id
 
     _write_active_session(meta.session_id, provider=provider)
-    _write_pending_calls({}, provider=provider)
+    pending_path = _pending_calls_path(provider, store.base_dir)
+    with store.write_lock():
+        _write_pending_calls({}, provider, path=pending_path)
 
     event_data = {
         "mode": f"{agent_name}-hooks",
@@ -406,6 +561,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     for key in ("cwd", "transcript_path", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
+    event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
     if redact:
         event_data = redact_data(event_data)
 
@@ -426,7 +582,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     if not session_id:
         return
 
-    meta = store.load_meta(session_id)
+    meta = _load_meta_or_none(store, session_id)
     if meta:
         meta.ended_at = time.time()
         meta.total_duration_ms = (meta.ended_at - meta.started_at) * 1000
@@ -444,7 +600,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
                 data=event_data,
             ),
         )
-        store.update_meta(meta)
+        store.update_meta(meta, preserve_parent_link=True)
         _write_session_meta(meta)
         _product_telemetry.capture(
             _product_telemetry.SESSION_COMPLETED,
@@ -457,6 +613,7 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
         )
 
     _clear_active_session(provider=provider)
+    _clear_pending_calls(store, session_id, provider=provider)
 
 
 def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
@@ -477,6 +634,8 @@ def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
+    attribution = _subagent_attribution(input_data, provider)
+    event_data.update(attribution)
     if redact:
         event_data = redact_data(event_data)
 
@@ -485,24 +644,27 @@ def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
         session_id=session_id,
         data=event_data,
     )
+    _ensure_session_meta(store, session_id, provider)
     _write_event(store, session_id, event)
 
     # Update meta
-    meta = store.load_meta(session_id)
+    meta = _load_meta_or_none(store, session_id)
     if meta:
         meta.tool_calls += 1
-        store.update_meta(meta)
+        store.update_meta(meta, preserve_parent_link=True)
 
     # Track pending call for latency measurement.
     # Keyed by event_id (not tool_name) so concurrent calls to the same
     # tool don't overwrite each other.
-    pending = _read_pending_calls(provider=provider)
-    pending[event.event_id] = {
-        "tool_name": tool_name,
-        "tool_use_id": input_data.get("tool_use_id", ""),
-        "timestamp": event.timestamp,
-    }
-    _write_pending_calls(pending, provider=provider)
+    with _update_pending_calls(store, provider=provider) as pending:
+        pending[event.event_id] = {
+            "session_id": session_id,
+            "tool_name": tool_name,
+            "tool_use_id": input_data.get("tool_use_id", ""),
+            "timestamp": event.timestamp,
+        }
+        if attribution.get("agent_id"):
+            pending[event.event_id]["agent_id"] = attribution["agent_id"]
 
 
 def handle_user_prompt(input_data: dict, provider: str = "claude") -> None:
@@ -522,6 +684,7 @@ def handle_user_prompt(input_data: dict, provider: str = "claude") -> None:
     if redact:
         event_data = redact_data(event_data)
 
+    _ensure_session_meta(store, session_id, provider)
     _write_event(store, 
         session_id,
         TraceEvent(
@@ -565,11 +728,281 @@ def handle_stop(input_data: dict, provider: str = "claude") -> None:
     if redact:
         event_data = redact_data(event_data)
 
+    _ensure_session_meta(store, session_id, provider)
     _write_event(store, 
         session_id,
         TraceEvent(
             event_type=EventType.ASSISTANT_RESPONSE,
             session_id=session_id,
+            data=event_data,
+        ),
+    )
+
+
+# Providers whose subagent hooks name the child by the child's own hook
+# session ID. Verified for GitHub Copilot CLI (``subagentStop.agentId`` and,
+# since 1.0.103-0, ``subagentStart.agentId``).
+_SUBAGENT_SESSION_PROVIDERS = frozenset({"copilot"})
+_SUBAGENT_TOOL_NAMES = frozenset({"task"})
+_MAX_LINK_ANCESTRY = 64
+
+
+def _subagent_attribution(input_data: dict, provider: str) -> dict:
+    """Return the ``agent_id``/``agent_type`` of an in-session subagent.
+
+    Codex fires a subagent's tool hooks under the parent's ``session_id`` and
+    names the subagent with ``agent_id`` and ``agent_type``. Nothing is
+    returned without an ``agent_id``. Providers in
+    ``_SUBAGENT_SESSION_PROVIDERS`` record subagents as child sessions
+    instead, so their events are left unchanged.
+    """
+    if provider in _SUBAGENT_SESSION_PROVIDERS:
+        return {}
+    agent_id = input_data.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        return {}
+    attribution = {"agent_id": agent_id}
+    agent_type = input_data.get("agent_type")
+    if isinstance(agent_type, str) and agent_type:
+        attribution["agent_type"] = agent_type
+    return attribution
+
+
+def _subagent_child_session_id(input_data: dict, session_id: str, provider: str) -> str:
+    """Return the child's local session ID when the payload names one."""
+    if provider not in _SUBAGENT_SESSION_PROVIDERS:
+        return ""
+    raw = input_data.get("agent_id")
+    if not isinstance(raw, str) or not raw:
+        return ""
+    child_id = raw[:16]
+    try:
+        validate_session_id(child_id)
+    except ValueError:
+        return ""
+    return "" if child_id == session_id else child_id
+
+
+def _events_containing(store: TraceStore, session_id: str, marker: str):
+    """Yield the session's events whose JSON line contains marker, newest first.
+
+    Filtering on the raw line keeps the scan cheap on long sessions; nothing
+    is written.
+    """
+    try:
+        path = store._session_file(session_id, "events.ndjson", "event stream")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return
+    for line in reversed(text.splitlines()):
+        if marker not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def _pending_subagent_call(
+    store: TraceStore, session_id: str, input_data: dict, provider: str
+) -> str:
+    """Return the task tool_call that started this subagent, if unambiguous.
+
+    Tool hooks carry no call ID, so the call is identified only when exactly
+    one task call is pending (called, no result yet), it is recorded as a
+    ``tool_call`` in this session's trace, and its ``agent_type`` argument
+    does not contradict the payload.
+    """
+    pending_path = _pending_calls_path(provider, store.base_dir)
+    with store.write_lock():
+        pending = _read_pending_calls(provider=provider, path=pending_path)
+    calls = [
+        event_id
+        for event_id, info in pending.items()
+        if isinstance(info, dict)
+        and str(info.get("tool_name", "")).lower() in _SUBAGENT_TOOL_NAMES
+    ]
+    if len(calls) != 1:
+        return ""
+    call_id = calls[0]
+    agent_type = input_data.get("agent_type")
+    for record in _events_containing(store, session_id, f'"event_id":"{call_id}"'):
+        if record.get("event_id") != call_id:
+            continue
+        if record.get("event_type") != EventType.TOOL_CALL.value:
+            return ""
+        data = record.get("data")
+        arguments = data.get("arguments") if isinstance(data, dict) else None
+        expected = arguments.get("agent_type") if isinstance(arguments, dict) else None
+        if agent_type and expected and expected != agent_type:
+            return ""
+        return call_id
+    return ""
+
+
+def _subagent_start_call(store: TraceStore, session_id: str, child_id: str) -> str:
+    """Return the task call recorded by this child's subagent_start event."""
+    for record in _events_containing(
+        store, session_id, f'"{EventType.SUBAGENT_START.value}"'
+    ):
+        data = record.get("data")
+        if (
+            record.get("event_type") == EventType.SUBAGENT_START.value
+            and isinstance(data, dict)
+            and data.get("child_session_id") == child_id
+        ):
+            parent_id = record.get("parent_id")
+            return parent_id if isinstance(parent_id, str) else ""
+    return ""
+
+
+def _is_ancestor(store: TraceStore, candidate: str, meta: SessionMeta) -> bool:
+    current = meta
+    for _ in range(_MAX_LINK_ANCESTRY):
+        if not current.parent_session_id:
+            return False
+        if current.parent_session_id == candidate:
+            return True
+        try:
+            current = store.load_meta(current.parent_session_id)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return False
+    return True
+
+
+def _link_subagent_session(
+    store: TraceStore, parent_id: str, child_id: str, parent_event_id: str
+) -> str:
+    """Record ``parent_id`` as the parent of ``child_id`` in the child's meta.
+
+    Only ``meta.json`` is changed, atomically and under the store write lock;
+    the child's hash-chained ``events.ndjson`` is never touched, and a missing
+    child is never created. Erased, pending-deletion, pending-tag and
+    cross-tenant sessions are refused with the same checks as
+    ``backfill-meta``, and an existing link to a different parent is kept.
+    Returns ``"linked"``, ``"already_linked"`` or the reason nothing changed.
+    """
+    # backfill imports hooks at module level; import lazily to avoid a cycle.
+    from .backfill import _Skip, _check_erasure_audit, _pending_journal_sessions
+
+    linked: SessionMeta | None = None
+    try:
+        with store.write_lock():
+            try:
+                child_path = store._session_file(child_id, "meta.json", "session metadata")
+            except ValueError:
+                return "invalid_child"
+            if not child_path.exists():
+                return "missing_child"
+            _check_erasure_audit(store)
+            deleting, tagging = _pending_journal_sessions(store)
+            for session_id in (child_id, parent_id):
+                if store._session_was_erased(session_id):
+                    return "erased"
+                if session_id in deleting:
+                    return "pending_erasure"
+                if session_id in tagging:
+                    return "pending_tag"
+            try:
+                child = store.load_meta(child_id)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                return "unreadable_child"
+            try:
+                parent = store.load_meta(parent_id)
+            except FileNotFoundError:
+                return "missing_parent"
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                return "unreadable_parent"
+            if child.tenant_id != parent.tenant_id:
+                return "tenant_mismatch"
+            if child.parent_session_id and child.parent_session_id != parent_id:
+                return "different_parent"
+            if _is_ancestor(store, child_id, parent):
+                return "cycle"
+
+            depth = parent.depth + 1
+            already = child.parent_session_id == parent_id
+            changed = not already or child.depth != depth
+            child.parent_session_id = parent_id
+            child.depth = depth
+            if parent_event_id and not child.parent_event_id:
+                child.parent_event_id = parent_event_id
+                changed = True
+            if not changed:
+                return "already_linked"
+            _write_atomic(child_path, child.to_json())
+            linked = child
+    except _Skip as exc:
+        return exc.reason
+    except (OSError, ValueError):
+        return "link_failed"
+    if linked is not None:
+        _write_session_meta(linked)
+    return "already_linked" if already else "linked"
+
+
+def handle_subagent(input_data: dict, phase: str, provider: str = "claude") -> None:
+    """Handle subagentStart / subagentStop hooks fired in the parent session.
+
+    Records a ``subagent_start`` or ``subagent_stop`` event in the parent's
+    trace. When the payload names the child session, the event carries
+    ``child_session_id`` and the child's metadata is linked to the parent.
+
+    Other providers' subagents are not separate sessions: Codex fires a
+    subagent's hooks under the parent's ``session_id``. Their ``agent_id`` is
+    recorded as-is, and no child session is looked up, linked or created.
+    """
+    store = _get_store()
+    session_id = _resolve_session_id(input_data, provider=provider)
+    if not session_id:
+        return
+
+    redact = _should_redact()
+    child_id = _subagent_child_session_id(input_data, session_id, provider)
+    _ensure_session_meta(store, session_id, provider)
+
+    parent_event_id = ""
+    if provider in _SUBAGENT_SESSION_PROVIDERS:
+        if phase == "stop" and child_id:
+            parent_event_id = _subagent_start_call(store, session_id, child_id)
+        if not parent_event_id:
+            parent_event_id = _pending_subagent_call(store, session_id, input_data, provider)
+
+    event_data = {"hook_event": f"subagent_{phase}", "provider": provider}
+    if child_id:
+        event_data["child_session_id"] = child_id
+    keys = ["agent_type", "agent_name", "turn_id"]
+    if provider not in _SUBAGENT_SESSION_PROVIDERS:
+        keys.insert(0, "agent_id")
+    if phase == "stop":
+        keys.append("stop_reason")
+    for key in keys:
+        if input_data.get(key) not in (None, ""):
+            event_data[key] = input_data.get(key)
+    if phase == "stop" and provider not in _SUBAGENT_SESSION_PROVIDERS:
+        # What the subagent returned, recorded like the Stop hook's response.
+        # Unlike Stop, ``stop_hook_active`` does not suppress the event.
+        if input_data.get("last_assistant_message") not in (None, ""):
+            event_data["text"] = input_data.get("last_assistant_message")
+        if input_data.get("agent_transcript_path") not in (None, ""):
+            event_data["agent_transcript_path"] = input_data.get("agent_transcript_path")
+    if child_id:
+        event_data["child_link"] = _link_subagent_session(
+            store, session_id, child_id, parent_event_id
+        )
+    if redact:
+        event_data = redact_data(event_data)
+
+    event_type = EventType.SUBAGENT_START if phase == "start" else EventType.SUBAGENT_STOP
+    _write_event(
+        store,
+        session_id,
+        TraceEvent(
+            event_type=event_type,
+            session_id=session_id,
+            parent_id=parent_event_id,
             data=event_data,
         ),
     )
@@ -592,6 +1025,7 @@ def handle_file_write(input_data: dict, provider: str = "claude") -> None:
     if redact:
         data = redact_data(data)
 
+    _ensure_session_meta(store, session_id, provider)
     _write_event(
         store,
         session_id,
@@ -643,6 +1077,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     for key in ("tool_use_id", "turn_id", "permission_mode"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
+    attribution = _subagent_attribution(input_data, provider)
+    event_data.update(attribution)
 
     if redact:
         event_data = redact_data(event_data)
@@ -656,31 +1092,40 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     # Link to the earliest pending call for this tool name, then remove it.
     # Pending entries are keyed by event_id so concurrent same-tool calls
     # don't collide; we match by tool_name in the value and pick the oldest.
-    pending = _read_pending_calls(provider=provider)
-    match_id = None
-    match_ts = float("inf")
-    tool_use_id = input_data.get("tool_use_id", "")
-    for eid, info in pending.items():
-        if tool_use_id and info.get("tool_use_id") == tool_use_id:
-            match_id = eid
-            break
-        if not tool_use_id and info.get("tool_name") == tool_name and info["timestamp"] < match_ts:
-            match_id = eid
-            match_ts = info["timestamp"]
-    if match_id:
-        call_info = pending.pop(match_id)
-        event.parent_id = match_id
-        event.duration_ms = (event.timestamp - call_info["timestamp"]) * 1000
-        _write_pending_calls(pending, provider=provider)
+    # Without a tool_use_id, a pending call from the same agent (parent or
+    # subagent) is preferred, so a subagent's result does not pair with the
+    # parent's call to the same tool while its own call is pending.
+    with _update_pending_calls(store, provider=provider) as pending:
+        match_id = None
+        match_ts = float("inf")
+        match_same_agent = False
+        tool_use_id = input_data.get("tool_use_id", "")
+        agent_id = attribution.get("agent_id", "")
+        for eid, info in pending.items():
+            if tool_use_id and info.get("tool_use_id") == tool_use_id:
+                match_id = eid
+                break
+            if tool_use_id or info.get("tool_name") != tool_name:
+                continue
+            same_agent = info.get("agent_id", "") == agent_id
+            if (same_agent, -info["timestamp"]) > (match_same_agent, -match_ts):
+                match_id = eid
+                match_ts = info["timestamp"]
+                match_same_agent = same_agent
+        if match_id:
+            call_info = pending.pop(match_id)
+            event.parent_id = match_id
+            event.duration_ms = (event.timestamp - call_info["timestamp"]) * 1000
 
+    _ensure_session_meta(store, session_id, provider)
     _write_event(store, session_id, event)
 
     # Update meta on errors
     if failed:
-        meta = store.load_meta(session_id)
+        meta = _load_meta_or_none(store, session_id)
         if meta:
             meta.errors += 1
-            store.update_meta(meta)
+            store.update_meta(meta, preserve_parent_link=True)
 
 
 def hook_main(args: list[str]) -> None:
@@ -696,7 +1141,7 @@ def hook_main(args: list[str]) -> None:
 
     if not args:
         sys.stderr.write("Usage: agent-strace hook <event>\n")
-        sys.stderr.write("Events: session-start, session-end, pre-tool, post-tool, post-tool-failure, user-prompt, stop\n")
+        sys.stderr.write("Events: session-start, session-end, pre-tool, post-tool, post-tool-failure, user-prompt, stop, subagent-start, subagent-stop\n")
         sys.exit(1)
 
     if provider not in _PROVIDER_AGENT:
@@ -737,6 +1182,10 @@ def hook_main(args: list[str]) -> None:
         "AgentStop": "stop",
         "Stop": "stop",
         "agent-stop": "stop",
+        "subagentStart": "subagent-start",
+        "SubagentStart": "subagent-start",
+        "subagentStop": "subagent-stop",
+        "SubagentStop": "subagent-stop",
     }
     event = aliases.get(rest[0], rest[0])
     input_data = _normalise_payload(_read_stdin(), provider, event)
@@ -750,6 +1199,8 @@ def hook_main(args: list[str]) -> None:
         "user-prompt": lambda d: handle_user_prompt(d, provider=provider),
         "file-write": lambda d: handle_file_write(d, provider=provider),
         "stop": lambda d: handle_stop(d, provider=provider),
+        "subagent-start": lambda d: handle_subagent(d, "start", provider=provider),
+        "subagent-stop": lambda d: handle_subagent(d, "stop", provider=provider),
     }
 
     handler = handlers.get(event)

@@ -2,6 +2,7 @@
 
 Traces are stored as directories:
   .agent-traces/
+    .gitignore        # "*": keeps the whole store out of git
     <session-id>/
       meta.json       # session metadata
       events.ndjson   # newline-delimited JSON events
@@ -38,6 +39,28 @@ from .models import EventType, SessionMeta, TraceEvent
 from .redact import redact_data_with_status, redaction_enabled
 
 DEFAULT_TRACE_DIR = ".agent-traces"
+TRACE_DIR_ENV = "AGENT_TRACE_DIR"
+
+
+def default_trace_dir() -> str:
+    """Return the trace store used when no directory is given explicitly.
+
+    ``$AGENT_TRACE_DIR`` wins when it is set to a non-empty value; an empty
+    value is treated as unset. Relative values are returned unchanged, so
+    they resolve against the current working directory. Read on every call
+    so hook writers and CLI readers agree on the same store.
+    """
+    return os.environ.get(TRACE_DIR_ENV) or DEFAULT_TRACE_DIR
+
+
+def resolve_trace_dir(trace_dir: str | Path | None) -> str | Path:
+    """Return ``trace_dir`` when given, else :func:`default_trace_dir`.
+
+    Only ``None`` means "not given": any explicit value, including ``""``,
+    wins over ``$AGENT_TRACE_DIR``. The env is read at call time, not import.
+    """
+    return default_trace_dir() if trace_dir is None else trace_dir
+
 
 # Env var for workspace isolation — sessions are stored under
 # .agent-traces/workspaces/<workspace-id>/ when this is set.
@@ -121,6 +144,31 @@ def _validate_meta_ids(meta: SessionMeta, *, strict_session: bool = False) -> No
         )
 
 
+def _carry_parent_link(meta: SessionMeta, existing: SessionMeta) -> bool:
+    """Copy ``existing``'s parent link onto ``meta`` where ``meta`` lacks it.
+
+    Returns True when ``meta`` changed. A different parent already on ``meta``
+    is left alone so the caller's own checks still reject it.
+    """
+    if not existing.parent_session_id:
+        return False
+    if not meta.parent_session_id:
+        meta.parent_session_id = existing.parent_session_id
+        meta.parent_event_id = existing.parent_event_id
+        meta.depth = existing.depth
+        return True
+    if meta.parent_session_id != existing.parent_session_id:
+        return False
+    changed = False
+    if not meta.parent_event_id and existing.parent_event_id:
+        meta.parent_event_id = existing.parent_event_id
+        changed = True
+    if not meta.depth and existing.depth:
+        meta.depth = existing.depth
+        changed = True
+    return changed
+
+
 def _lock_file(file_obj) -> None:
     """Best-effort exclusive lock shared by event append and tenant tagging."""
     try:
@@ -138,10 +186,59 @@ def _unlock_file(file_obj) -> None:
         pass
 
 
+_GITIGNORE_NAME = ".gitignore"
+_GITIGNORE_CONTENT = (
+    "# Created by agent-strace: traces may contain prompts and tool output.\n"
+    "*\n"
+)
+
+
+def ensure_trace_dir_gitignore(directory: str | Path) -> None:
+    """Make an existing trace directory ignore itself in git.
+
+    Writes ``<directory>/.gitignore`` containing ``*`` (the same approach as
+    ``.pytest_cache``) unless a ``.gitignore`` already exists. The directory
+    is never created, an existing file is never modified, and filesystem
+    errors are swallowed so read-only stores keep working.
+    """
+    path = Path(directory)
+    target = path / _GITIGNORE_NAME
+    try:
+        if os.path.lexists(target):
+            return
+        if path.is_symlink() or not path.is_dir():
+            return
+        # A misconfigured trace dir that is a repository root, or the working
+        # directory or one of its parents, must not have its tree ignored.
+        if os.path.lexists(path / ".git"):
+            return
+        resolved = path.resolve()
+        cwd = Path.cwd().resolve()
+        if resolved == cwd or resolved in cwd.parents:
+            return
+        descriptor = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o644,
+        )
+    except OSError:
+        return
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as gitignore:
+            gitignore.write(_GITIGNORE_CONTENT)
+    except OSError:
+        # Do not leave an empty file that would block a later retry.
+        try:
+            target.unlink()
+        except OSError:
+            pass
+
+
 @contextlib.contextmanager
-def _store_write_lock(base_dir: Path):
+def _store_write_lock(base_dir: Path, storage_root: Path | None = None):
     """Serialise event append and atomic session retag operations."""
     base_dir.mkdir(parents=True, exist_ok=True)
+    ensure_trace_dir_gitignore(base_dir if storage_root is None else storage_root)
     lock_path = base_dir / ".store.lock"
     if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
         raise ValueError("unsafe trace store lock path")
@@ -246,6 +343,7 @@ class TraceStore:
         self.redact = redaction_enabled() if redact is None else redact
         self._erasure_audit_mtime_ns = -1
         self._erased_session_hashes: set[str] = set()
+        ensure_trace_dir_gitignore(self.storage_root)
         self._recover_tag_journals()
         self._recover_delete_journals()
 
@@ -417,7 +515,7 @@ class TraceStore:
 
     def write_lock(self):
         """Return the store-wide write lock context manager."""
-        return _store_write_lock(self.base_dir)
+        return _store_write_lock(self.base_dir, self.storage_root)
 
     def _session_was_erased(self, session_id: str) -> bool:
         """Return True when a tenant-erasure tombstone covers session_id."""
@@ -547,7 +645,7 @@ class TraceStore:
         journal_dir = self._journal_dir()
         if not journal_dir.exists() or journal_dir.is_symlink():
             return
-        with _store_write_lock(self.base_dir):
+        with _store_write_lock(self.base_dir, self.storage_root):
             for journal_path in sorted(journal_dir.glob("tag-*.json")):
                 if journal_path.is_symlink():
                     continue
@@ -810,7 +908,7 @@ class TraceStore:
         journal_dir = self._journal_dir()
         if not journal_dir.exists() or journal_dir.is_symlink():
             return
-        with _store_write_lock(self.base_dir):
+        with _store_write_lock(self.base_dir, self.storage_root):
             for journal_path in sorted(journal_dir.glob("delete-*.json")):
                 if journal_path.is_symlink():
                     continue
@@ -868,9 +966,22 @@ class TraceStore:
                     "tagging session would create a cross-tenant child link"
                 )
 
-    def create_session(self, meta: SessionMeta) -> Path:
+    def create_session(
+        self,
+        meta: SessionMeta,
+        *,
+        if_missing: bool = False,
+        preserve_parent_link: bool = False,
+    ) -> Path | None:
+        """Write session metadata and an empty event stream.
+
+        With ``if_missing=True`` an existing ``meta.json`` is left untouched and
+        ``None`` is returned; the existence check and the write share one lock.
+        With ``preserve_parent_link=True`` a parent link already stored for the
+        session is kept when ``meta`` carries none.
+        """
         # Stamp workspace_id onto meta so it's visible in exports/reports
-        with _store_write_lock(self.base_dir):
+        with _store_write_lock(self.base_dir, self.storage_root):
             _validate_meta_ids(meta, strict_session=True)
             if self._session_was_erased(meta.session_id):
                 raise ValueError(f"session {meta.session_id} was erased and cannot be recreated")
@@ -887,6 +998,8 @@ class TraceStore:
                 meta.session_id, "meta.json", "session metadata"
             )
             if existing_meta_path.exists():
+                if if_missing:
+                    return None
                 existing = SessionMeta.from_json(existing_meta_path.read_text())
                 if existing.tenant_id and not meta.tenant_id:
                     meta.tenant_id = existing.tenant_id
@@ -894,6 +1007,8 @@ class TraceStore:
                     raise ValueError(
                         f"session {meta.session_id} tenant cannot be changed during creation"
                     )
+                if preserve_parent_link and _carry_parent_link(meta, existing):
+                    self._enforce_parent_tenant(meta, inherit=False)
                 if existing.parent_session_id != meta.parent_session_id:
                     raise ValueError("use update_meta to change a session parent")
             d.mkdir(parents=True, exist_ok=True)
@@ -927,7 +1042,7 @@ class TraceStore:
             if not existing.tenant_id:
                 self.tag_session(session_id, event.tenant_id)
         f = self._session_file(session_id, "events.ndjson", "event stream")
-        with _store_write_lock(self.base_dir):
+        with _store_write_lock(self.base_dir, self.storage_root):
             if self._session_was_erased(session_id):
                 raise ValueError(f"session {session_id} was erased and cannot accept events")
             # Session metadata is authoritative.  This prevents a changed
@@ -960,9 +1075,16 @@ class TraceStore:
                 fh.write(event.to_json() + "\n")
                 fh.flush()
 
-    def update_meta(self, meta: SessionMeta) -> None:
+    def update_meta(
+        self, meta: SessionMeta, *, preserve_parent_link: bool = False
+    ) -> None:
+        """Atomically replace ``meta.json`` for an existing session.
+
+        With ``preserve_parent_link=True`` a parent link stored by another
+        writer since ``meta`` was loaded is kept rather than dropped.
+        """
         _validate_meta_ids(meta)
-        with _store_write_lock(self.base_dir):
+        with _store_write_lock(self.base_dir, self.storage_root):
             f = self._session_file(
                 meta.session_id, "meta.json", "session metadata"
             )
@@ -977,6 +1099,8 @@ class TraceStore:
                 raise ValueError("session tenant cannot be cleared or changed")
             if meta.tenant_id:
                 meta.tenant_id = validate_tenant_id(meta.tenant_id)
+            if preserve_parent_link:
+                _carry_parent_link(meta, existing)
             self._enforce_parent_tenant(meta, inherit=False)
             self._redact_meta(meta)
             _write_atomic(f, meta.to_json())
@@ -1157,7 +1281,7 @@ class TraceStore:
         tenant_id = validate_tenant_id(tenant_id)
         path = self._session_file(session_id, "events.ndjson", "event stream")
         meta_path = self._session_file(session_id, "meta.json", "session metadata")
-        with _store_write_lock(self.base_dir):
+        with _store_write_lock(self.base_dir, self.storage_root):
             meta = self.load_meta(session_id)
             self._store_file("tenant-audit.ndjson", "tenant audit")
             if meta.tenant_id and meta.tenant_id != tenant_id:

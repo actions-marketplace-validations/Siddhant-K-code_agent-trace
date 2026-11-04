@@ -41,13 +41,26 @@ uvx agent-strace replay
 
 **Zero dependencies.** Python 3.10+ standard library only.
 
+## Start here: local review
+
+The v1 product direction is a focused local evidence-review path: configure one
+capture adapter, record a session, check what evidence was actually captured,
+review it locally, then inspect disclosure before sharing or exporting.
+
+See **[the canonical v1 local review workflow](docs/v1-workflow.md)** for the
+supported/candidate/experimental surface split and the current release gates.
+The larger command inventory below remains available, but it is not all part of
+the v1 compatibility promise.
+
 ## Quick start
 
 **Option 1: CLI hooks** — captures prompts, responses, and hook-visible tool calls
 
 ```bash
 agent-strace setup             # Claude Code hooks for ~/.claude/settings.json
+agent-strace setup --cli claude --verify # check Claude Code hooks + CLI, not live capture
 agent-strace setup --cli codex # OpenAI Codex hooks in ~/.codex/hooks.json
+agent-strace setup --cli codex --verify # check Codex user hooks + CLI, not live capture
 agent-strace setup --cli gemini # Gemini CLI extension under ~/.gemini/extensions
 agent-strace setup --cli cursor # Cursor project hooks in .cursor/hooks.json
 agent-strace setup --cli copilot # GitHub Copilot CLI hooks in ~/.copilot/hooks
@@ -56,6 +69,8 @@ agent-strace replay            # replay the latest
 ```
 
 Full config and JSON: [docs/setup.md](docs/setup.md)
+
+Provider coverage and known gaps: [docs/capture-matrix.md](docs/capture-matrix.md)
 
 ### GitHub Copilot CLI plugin
 
@@ -95,6 +110,8 @@ def search_codebase(query: str) -> str:
 end_session()
 ```
 
+Sessions go to `$AGENT_TRACE_DIR` when set, else `.agent-traces`; an explicit `start_session(trace_dir=...)` wins.
+
 Full setup guide: [docs/setup.md](docs/setup.md)
 
 ## What you can do
@@ -105,6 +122,7 @@ Full setup guide: [docs/setup.md](docs/setup.md)
 |---|---|
 | [`agent-strace replay <id>`](docs/commands.md#replay) | Replay a session in the terminal or as HTML |
 | [`agent-strace replay <id-a> --diff <id-b>`](docs/commands.md#replay) | Side-by-side session comparison with tool args and output delta |
+| [`agent-strace health <id>`](docs/commands.md#health) | Evidence health with observed gaps and capture-matrix provider limitations |
 | [`agent-strace explain <id>`](docs/commands.md#explain) | Plain-English phase summary, no LLM required |
 | [`agent-strace timeline <id>`](docs/commands.md#timeline) | Phase-by-phase view with costs and retries |
 | [`agent-strace why <id> <event>`](docs/commands.md#why) | Causal chain for a specific decision |
@@ -142,8 +160,11 @@ Full setup guide: [docs/setup.md](docs/setup.md)
 | [`agent-strace compliance-report`](docs/compliance-report.md) | Privacy-minimized framework evidence crosswalk |
 | [`agent-strace cost --breakdown provider`](docs/commands.md#cost) | Offline spend by provider and model |
 | [`agent-strace tenant report`](docs/tenancy.md) | Per-customer cost, export, and erasure workflows |
+| [`agent-strace backfill-meta`](docs/commands.md#backfill-meta) | Write missing metadata for older subagent session dirs (dry run by default) |
 | [`agent-strace cognitive-debt`](docs/commands.md#cognitive-debt) | Unreviewed agent-written code by session |
-| [`agent-strace context-score`](docs/commands.md#context-score) | Score AGENTS.md and CLAUDE.md from session outcomes |
+| [`agent-strace context-score`](docs/commands.md#context-score) | Compare efficiency stats (cost, tool calls, lint, scope) across AGENTS.md/CLAUDE.md versions. Not an outcome score |
+| [`agent-strace skills`](docs/skills.md) | Skill adoption: available → loaded → followed → outcome (no score) |
+| [`agent-strace skills eval`](docs/skills-eval.md) | Experimental: run should/shouldn't-trigger tasks and count skill loads |
 | [`agent-strace lint <id>`](docs/commands.md#lint) | Flag bad behaviour patterns (loops, spirals, waste) |
 | [`agent-strace drift`](docs/commands.md#drift) | Detect behavioural drift over time |
 | [`agent-strace fingerprint`](docs/commands.md#fingerprint) | Baseline an agent's behavioural profile |

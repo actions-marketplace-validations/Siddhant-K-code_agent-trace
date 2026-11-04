@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
 
+from .event_data import require_object_event_data
 from .models import EventType, TraceEvent, SessionMeta
 from .store import TraceStore
+from .subagent import _returned_preview, _event_agent_id, subagent_label
 
 
 # ANSI colors
@@ -44,6 +47,8 @@ EVENT_COLORS = {
     EventType.ERROR: C.RED,
     EventType.USER_PROMPT: C.GREEN,
     EventType.ASSISTANT_RESPONSE: C.MAGENTA,
+    EventType.SUBAGENT_START: C.CYAN,
+    EventType.SUBAGENT_STOP: C.CYAN,
 }
 
 EVENT_ICONS = {
@@ -59,6 +64,8 @@ EVENT_ICONS = {
     EventType.ERROR: "✗",
     EventType.USER_PROMPT: "👤",
     EventType.ASSISTANT_RESPONSE: "🤖",
+    EventType.SUBAGENT_START: "⤷",
+    EventType.SUBAGENT_STOP: "⤶",
 }
 
 
@@ -188,6 +195,7 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         name = event.data.get("tool_name", "?")
         args = event.data.get("arguments", {})
         parts.append(f"{color}{C.BOLD}tool_call{C.RESET} {C.WHITE}{name}{C.RESET}")
+        _append_subagent_tag(parts, event)
         # Show the most useful argument value inline
         detail = _tool_call_detail(name, args)
         if detail:
@@ -202,6 +210,7 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         parts.append(f"{color}tool_result{C.RESET}")
         if name:
             parts.append(f"{C.DIM}{name}{C.RESET}")
+        _append_subagent_tag(parts, event)
         if type_str:
             parts.append(f"{C.DIM}[{type_str}]{C.RESET}")
         parts.append(f"{duration}")
@@ -244,6 +253,7 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         parts.append(f"{color}{C.BOLD}error{C.RESET}")
         if name:
             parts.append(f"{C.RED}{name}{C.RESET}")
+        _append_subagent_tag(parts, event)
         if code:
             parts.append(f"{C.DIM}(code: {code}){C.RESET}")
         if msg:
@@ -290,7 +300,32 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         if preview:
             parts.append(f"\n{C.GRAY}{'':>14}  \"{preview}\"{C.RESET}")
 
+    elif event.event_type in (EventType.SUBAGENT_START, EventType.SUBAGENT_STOP):
+        parts.append(f"{color}{C.BOLD}{event.event_type.value}{C.RESET}")
+        agent = event.data.get("agent_type") or event.data.get("agent_name") or ""
+        if agent:
+            parts.append(f"{C.WHITE}{agent}{C.RESET}")
+        child = event.data.get("child_session_id", "")
+        if child:
+            parts.append(f"{C.DIM}child={child}{C.RESET}")
+        agent_id = _event_agent_id(event.data)
+        if agent_id:
+            parts.append(f"{C.DIM}agent={agent_id}{C.RESET}")
+        stop_reason = event.data.get("stop_reason", "")
+        if stop_reason:
+            parts.append(f"{C.DIM}({stop_reason}){C.RESET}")
+        returned = _returned_preview(event, limit=200)
+        if returned:
+            parts.append(f"\n{C.GRAY}{'':>14}  returned: \"{returned}\"{C.RESET}")
+
     return " ".join(parts)
+
+
+def _append_subagent_tag(parts: list[str], event: TraceEvent) -> None:
+    """Tag an event recorded inside an in-session subagent."""
+    label = subagent_label(event.data)
+    if label:
+        parts.append(f"{C.MAGENTA}[subagent {label}]{C.RESET}")
 
 
 def format_summary(meta: SessionMeta) -> str:
@@ -346,6 +381,7 @@ def replay_session(
     """
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
+    session_events = events
 
     if not events:
         out.write(f"No events found for session {session_id}\n")
@@ -363,6 +399,14 @@ def replay_session(
         truncated = total_before_limit - limit
     else:
         truncated = 0
+
+    # format_event reads the data of every event it shows. Refuse before any
+    # output; positions count from the start of the session.
+    shown = {id(event) for event in events}
+    require_object_event_data(
+        session_events,
+        indexes=[i for i, event in enumerate(session_events) if id(event) in shown],
+    )
 
     base_ts = events[0].timestamp if events else None
 
@@ -633,6 +677,19 @@ scheduleNext();
 """
 
 
+def _dict_rejected_indexes(events: list[TraceEvent]) -> list[int]:
+    """Return the indexes of events whose data dict() cannot convert."""
+    indexes = []
+    for index, event in enumerate(events):
+        if isinstance(event.data, Mapping):
+            continue
+        try:
+            dict(event.data)
+        except (TypeError, ValueError):
+            indexes.append(index)
+    return indexes
+
+
 def replay_to_html(
     store: TraceStore,
     session_id: str,
@@ -650,6 +707,10 @@ def replay_to_html(
 
     if not events:
         return "<html><body>No events found.</body></html>"
+
+    # The loop below copies each event's data with dict(), which accepts an
+    # empty array or an array of pairs, so only refuse what dict() rejects.
+    require_object_event_data(events, indexes=_dict_rejected_indexes(events))
 
     base_ts = events[0].timestamp
     duration_s = events[-1].timestamp - base_ts
@@ -794,6 +855,9 @@ def replay_to_html_diff(
 
     events_a = store.load_events(session_a)
     events_b = store.load_events(session_b)
+    # _event_key reads the data of every event in both sessions.
+    require_object_event_data(events_a, session_id=session_a)
+    require_object_event_data(events_b, session_id=session_b)
 
     def _build_event_data(events: list) -> list[dict]:
         base_ts = events[0].timestamp if events else 0.0
