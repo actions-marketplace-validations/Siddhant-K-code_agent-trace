@@ -1,7 +1,8 @@
 """Commands on sessions whose stored event data is not a JSON object.
 
-``agent-strace server`` stores array, string, number and boolean ``data`` as it
-arrives, so these sessions exist without hand edits. A command that would read
+Older ``agent-strace server`` versions stored array, string, number and boolean
+``data`` as it arrived, so these sessions exist without hand edits. The current
+collector refuses such events (see test_server). A command that would read
 such data as an object refuses up front, as ``share`` does: one ``Error:`` line
 on stderr, exit code 1, and nothing printed, written, sent or opened. Commands
 that never read the data keep their output and exit code.
@@ -37,7 +38,7 @@ import agent_trace
 from agent_trace.cli import main
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
-from agent_trace.watch import StreamConfig, WatcherConfig, watch_session
+from agent_trace.watch import NannyRule, StreamConfig, WatcherConfig, watch_session
 
 GOOD = "a1b2c3d4e5f60001"
 BAD = "b2c3d4e5f6a70002"
@@ -377,6 +378,8 @@ def _isolated_env(home: Path):
             if key.startswith(_ENV_PREFIXES):
                 del os.environ[key]
         os.environ.update({"HOME": str(home), "DO_NOT_TRACK": "1", "AGENT_STRACE_TELEMETRY": "0"})
+        # Deprecated commands warn on stderr; test_cli tests that line.
+        os.environ["AGENT_STRACE_NO_DEPRECATION"] = "1"
         yield
 
 
@@ -545,6 +548,9 @@ BAD_SESSION_REFUSALS = [
     _row("postmortem", BAD, event_type="error"),
     _row("postmortem", "--list", event_type="session_end", named=True),
     _row("pr-comment", BAD, "--dry-run", event_type="subagent_stop", named=True),
+    _row("pr-comment", BAD, "--dry-run", "--review", event_type="user_prompt", named=True),
+    _row("review", BAD, event_type="tool_call", named=True),
+    _row("review", BAD, "--format", "markdown", event_type="file_write", named=True),
     _row("replay", BAD, event_type="session_start"),
     _row("replay", BAD, "--format", "html", "--output", "out.html", event_type="tool_result"),
     _row("replay", BAD, "--format", "html", event_type="decision"),
@@ -553,7 +559,7 @@ BAD_SESSION_REFUSALS = [
     _row("replay", BAD, "--expand-subagents", event_type="subagent_start", named=True),
     _row("replay", BAD, "--filter", "tool_call,error", event_type="error"),
     _row("replay", BAD, "--limit", "5", event_type="llm_response"),
-    _row("sample", "--strategy", "worst", "--n", "2", event_type="llm_response", named=True),
+    _row("sample", "--strategy", "worst", "--n", "2", event_type="file_write", named=True),
     _row("sample", "--strategy", "diverse", "--n", "2", event_type="file_write", named=True),
     _row("sample", "--strategy", "random", "--n", "2", "--seed", "1",
          event_type="tool_call", named=True),
@@ -870,6 +876,29 @@ class TestWatchSkipsLiveNonObjectEvents(unittest.TestCase):
                 ])
                 self.assertEqual(self._skipped("llm_request", "string") in output, skipped)
                 self.assertIn(f"[watch] Session ended ({len(before) + 2} events,", output)
+
+    def test_file_read_is_skipped_only_while_a_path_rule_can_fire(self):
+        env = 'file_path matches "**/production.env"'
+        cases = [
+            ("no rules", None, False),
+            ("file_path rule", [NannyRule(name="env", condition=env, action="alert")], True),
+            (
+                "file_path rule that already fired",
+                [NannyRule(name="env", condition=env, action="alert", fired=True)],
+                False,
+            ),
+            ("metric rule", [NannyRule(name="n", condition="files_modified > 0", action="alert")], False),
+        ]
+        for label, rules, skipped in cases:
+            with self.subTest(case=label):
+                with mock.patch("agent_trace.watch._dispatch_alert") as alert:
+                    output = self._watch([
+                        _live_event(EventType.FILE_READ, "plain text data"),
+                        _live_event(EventType.SESSION_END, {"exit_code": 0}, ts=3.0),
+                    ], nanny_rules=rules)
+                self.assertEqual(self._skipped("file_read", "string") in output, skipped)
+                self.assertIn("[watch] Session ended (2 events,", output)
+                alert.assert_not_called()
 
     def test_events_that_no_check_reads_are_not_skipped(self):
         for event_type in (EventType.USER_PROMPT, EventType.ERROR, EventType.SESSION_END):

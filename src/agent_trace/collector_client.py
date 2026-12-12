@@ -16,7 +16,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .models import SessionMeta, TraceEvent
+from .fileutil import split_lf_lines
+from .models import SessionMeta, TraceEvent, usable_number
 from .store import validate_stored_id
 
 
@@ -31,6 +32,7 @@ MAX_JSON_DEPTH = 64
 _META_STRING_FIELDS = {
     "agent_name", "command", "parent_session_id", "parent_event_id", "team",
     "workspace_id", "trace_id", "parent_span_id", "trace_flags", "tenant_id",
+    "conversation_id",
 }
 _META_COUNT_FIELDS = {
     "tool_calls", "llm_requests", "errors", "total_tokens", "depth",
@@ -90,13 +92,10 @@ def _strict_json_loads(text: str):  # noqa: ANN201
 def _finite_number(value, field: str, *, optional: bool = False) -> float | None:  # noqa: ANN001
     if optional and value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field} must be a number")
-    try:
-        number = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{field} must be a finite non-negative number") from exc
-    if not math.isfinite(number) or number < 0:
+    number = usable_number(value)
+    if number is None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{field} must be a number")
         raise ValueError(f"{field} must be a finite non-negative number")
     return number
 
@@ -131,6 +130,16 @@ def _validate_meta_item(item: object) -> SessionMeta:
     meta = SessionMeta.from_json(json.dumps(item, allow_nan=False))
     meta.session_id = validate_stored_id(meta.session_id, "collector session ID")
     return meta
+
+
+def check_session_meta(meta: SessionMeta) -> None:
+    """Raise ValueError if ``CollectorClient.list_sessions`` would refuse ``meta``.
+
+    GET /sessions serves each meta inside a JSON array, so the check wraps
+    it in one too: the array counts toward the nesting limit.
+    """
+    items = _strict_json_loads("[" + meta.to_json() + "]")
+    _validate_meta_item(items[0])
 
 
 def _validate_event_item(item: object, meta: SessionMeta) -> TraceEvent:
@@ -402,7 +411,7 @@ class CollectorClient:
             raise CollectorClientError("collector returned non-UTF-8 event data") from exc
         events: list[TraceEvent] = []
         stream_tenant = ""
-        for line in text.splitlines():
+        for line in split_lf_lines(text):
             if not line.strip():
                 continue
             if len(line.encode("utf-8")) > self.max_event_line_bytes:
@@ -447,10 +456,11 @@ class CollectorTraceStore:
         tenant_id: str | None = None,
         *,
         validate_events: bool = True,
+        strict_event_tenants: bool = True,
     ) -> list[SessionMeta]:
         # Metadata is already strictly validated. Event loading remains lazy so
         # org-report can apply its UTC month and team filters first.
-        del validate_events
+        del validate_events, strict_event_tenants
         metas = list(self._metas.values())
         if tenant_id is not None:
             metas = [meta for meta in metas if meta.tenant_id == tenant_id]

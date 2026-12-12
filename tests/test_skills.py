@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import os
@@ -12,6 +13,16 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+try:
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
+try:
+    import _escapes
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _escapes
+
 from agent_trace.cli import _codex_config_dir, build_parser
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.review import is_test_command
@@ -20,6 +31,7 @@ from agent_trace.skills import (
     _codex_skill_root,
     aggregate_reports,
     analyze_session,
+    build_session_report,
     cmd_skills,
     command_signatures,
     discover_skills,
@@ -27,6 +39,7 @@ from agent_trace.skills import (
     extract_skill_commands,
     format_aggregate_text,
     format_session_text,
+    load_claude_history,
 )
 from agent_trace.store import TraceStore
 
@@ -365,6 +378,19 @@ class TestLoads(SkillsTestBase):
                 self.assertEqual(load["method"], "skill_tool")
                 self.assertIsNone(load["load_succeeded"])
 
+    def test_claude_transcript_command_name_tag_is_user_load(self):
+        ev = _Events(str(self.repo))
+        ev.prompt("<command-name>/deploy-check</command-name>\n<command-message>deploy-check</command-message>\n"
+                  "<command-args>now</command-args>")
+        ev.prompt("<command-message>model</command-message>\n<command-name>/model</command-name>")
+
+        report = self.analyze(ev.events)
+        entry = self.loaded(report, "deploy-check")
+
+        self.assertEqual(len(report["loaded"]), 1)
+        self.assertEqual([(load["method"], load["detail"]) for load in entry["loads"]],
+                         [("user_prompt", "slash_command")])
+
     def test_claude_slash_prompt_is_user_load(self):
         ev = _Events(str(self.repo))
         ev.prompt("/deploy-check please")
@@ -421,6 +447,33 @@ class TestLoads(SkillsTestBase):
 
         self.assertEqual(self.analyze(ev.events)["loaded"], [])
 
+    def test_unresolved_skill_md_paths_are_not_loads(self):
+        ev = _Events(str(self.repo))
+        ev.bash('for d in .github/skills/*; do cat $d/SKILL.md; done')
+        ev.bash("cat */SKILL.md")
+
+        self.assertEqual(self.analyze(ev.events)["loaded"], [])
+
+    def test_bare_skill_md_read_names_the_working_directory(self):
+        ev = _Events(str(self.deploy_dir))
+        ev.bash("cat SKILL.md")
+
+        self.loaded(self.analyze(ev.events), "deploy-check")
+
+    def test_recorded_list_counts_only_listed_skill_md_reads(self):
+        other = _write_skill(self.tmp / "authoring" / "skills", "writing-style", "body\n")
+        ev = _Events()
+        ev.add(EventType.SESSION_START, cwd=str(self.repo), availability="recorded",
+               available_skills=[{"name": "deploy-check", "listed": True},
+                                 {"name": "unfound", "listed": True}])
+        ev.tool("view", {"path": str(other / "SKILL.md")})
+        ev.tool("view", {"path": ".github/skills/deploy-check/SKILL.md"})
+        ev.tool("view", {"path": str(self.tmp / "elsewhere" / "unfound" / "SKILL.md")})
+
+        report = self.analyze(ev.events)
+
+        self.assertEqual(sorted(entry["name"] for entry in report["loaded"]), ["deploy-check", "unfound"])
+
     def test_multiline_shell_reads_are_loads(self):
         for command in ("git status\n\ncat .github/skills/deploy-check/SKILL.md",
                         "git status &&\ncat .github/skills/deploy-check/SKILL.md",
@@ -468,6 +521,40 @@ class TestLoads(SkillsTestBase):
         ev.tool("skill", {"skill": "deploy-check"})
         load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
         self.assertIsNone(load["loaded_before_first_edit"])
+
+    def test_resume_resets_load_timing(self):
+        ev = _Events(str(self.repo))
+        ev.t += 100
+        ev.add(EventType.SESSION_START, source="resume", cwd=str(self.repo))
+        ev.tool("skill", {"skill": "deploy-check"})
+
+        load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
+
+        self.assertAlmostEqual(load["seconds_since_start"], 1.0)
+
+    def test_compact_does_not_reset_load_timing(self):
+        ev = _Events(str(self.repo))
+        ev.t += 100
+        ev.add(EventType.SESSION_START, source="compact", cwd=str(self.repo))
+        ev.tool("skill", {"skill": "deploy-check"})
+
+        load = self.loaded(self.analyze(ev.events), "deploy-check")["loads"][0]
+
+        self.assertAlmostEqual(load["seconds_since_start"], 102.0)
+
+    def test_load_timing_uses_latest_resume_before_load(self):
+        ev = _Events(str(self.repo))
+        ev.t += 49
+        ev.tool("skill", {"skill": "deploy-check"})
+        ev.t += 48
+        ev.add(EventType.SESSION_START, source="resume", cwd=str(self.repo))
+        ev.t += 99
+        ev.add(EventType.SESSION_START, source="resume", cwd=str(self.repo))
+        ev.tool("skill", {"skill": "deploy-check"})
+
+        loads = self.loaded(self.analyze(ev.events), "deploy-check")["loads"]
+
+        self.assertEqual([load["seconds_since_start"] for load in loads], [50.0, 1.0])
 
     def test_workspace_fallback_without_session_start(self):
         ev = _Events()
@@ -557,6 +644,28 @@ class TestFollowSignals(SkillsTestBase):
 
 
 class TestRobustness(SkillsTestBase):
+    def test_build_session_report_counts_malformed_events(self):
+        store = TraceStore(self.tmp / ".agent-traces")
+        meta = SessionMeta(session_id="malformed-report", agent_name="claude-code", started_at=T0)
+        store.create_session(meta)
+        store.append_event(
+            meta.session_id,
+            TraceEvent(
+                event_type=EventType.SESSION_START,
+                timestamp=str(T0),
+                data={"cwd": str(self.repo)},
+            ),
+        )
+        store.append_event(
+            meta.session_id,
+            TraceEvent(event_type=EventType.TOOL_CALL, timestamp="not a time", data={}),
+        )
+
+        report = build_session_report(store, meta.session_id, user_dirs=())
+
+        self.assertEqual(report["events_skipped_malformed"], 1)
+        self.assertEqual(report["workspace_source"], "session_start")
+
     def test_malformed_event_fields_do_not_crash(self):
         events = [
             TraceEvent(event_type=EventType.SESSION_START, timestamp="1700000000", data={"cwd": str(self.repo)}),
@@ -606,7 +715,8 @@ class TestOutcome(SkillsTestBase):
         self.assertEqual(outcome["last_test"]["linked_result"], "tool_result")
         self.assertEqual(outcome["last_test"]["exit_code"], 1)
         self.assertIs(outcome["last_test"]["success"], False)
-        self.assertEqual(outcome["errors"], 1)
+        # The failed pytest result and the error event.
+        self.assertEqual(outcome["errors"], 2)
         self.assertTrue(outcome["session_end_recorded"])
         self.assertTrue(report["session_facts"]["tests_run"])
 
@@ -620,6 +730,23 @@ class TestOutcome(SkillsTestBase):
         self.assertIsNone(outcome["last_test"]["exit_code"])
         self.assertEqual(outcome["errors"], 1)
         self.assertFalse(outcome["session_end_recorded"])
+
+    def test_last_test_reports_runner_summary_when_exit_code_is_masked(self):
+        ev = _Events(str(self.repo))
+        ev.tool("skill", {"skill": "deploy-check"})
+        ev.bash("pytest -q", result={"exit_code": 0})
+        ev.bash("python3 -m unittest 2>&1 | tail -5",
+                result={"result": "..\n" + "-" * 70 + "\nRan 2 tests in 0.000s\n\nOK\n"})
+        ev.add(EventType.SESSION_END)
+
+        report = self.analyze(ev.events)
+        last_test = self.loaded(report, "deploy-check")["outcome_after_load"]["last_test"]
+        self.assertEqual(last_test["runner_summary"], {"unittest": "passed"})
+        self.assertIsNone(last_test["exit_code"])
+        out = io.StringIO()
+        format_session_text(report, out)
+        self.assertIn("(last: unittest summary passed)", out.getvalue())
+        self.assertNotIn("Ran 2 tests", out.getvalue())
 
     def test_is_test_command_is_public(self):
         self.assertTrue(is_test_command("python -m pytest -q"))
@@ -663,6 +790,23 @@ class TestAggregate(SkillsTestBase):
         self.assertEqual(deploy["median_seconds_to_load"], 1.0)
         self.assertNotIn("score", json.dumps(report))
         self.assertNotIn("grade", json.dumps(report))
+
+    def test_counts_malformed_events_across_sessions(self):
+        reports = []
+        for index, malformed in enumerate((1, 2)):
+            events = _Events(str(self.repo)).events
+            events.extend(
+                TraceEvent(event_type=EventType.TOOL_CALL, timestamp="not a time", data={})
+                for _ in range(malformed)
+            )
+            reports.append(analyze_session(events, session_id=f"s{index}", user_dirs=()))
+
+        report = aggregate_reports(reports, min_sessions=1)
+        out = io.StringIO()
+        format_aggregate_text(report, out)
+
+        self.assertEqual(report["events_skipped_malformed"], 3)
+        self.assertIn("Skipped 3 malformed event(s).", out.getvalue())
 
     def test_never_loaded_respects_min_sessions(self):
         report = aggregate_reports(self._reports(0, 3), min_sessions=5)
@@ -1076,6 +1220,24 @@ class TestCli(SkillsTestBase):
         self.assertEqual(entry["follow"]["signals"]["command_match"]["signatures"], ["make deploy-check"])
         self.assertTrue(all(not item["load_observable"] for item in report["context_files"]))
 
+    def test_session_json_counts_malformed_events(self):
+        events = [
+            TraceEvent(
+                event_type=EventType.SESSION_START,
+                timestamp=str(T0),
+                data={"cwd": str(self.repo)},
+            ),
+            TraceEvent(event_type=EventType.TOOL_CALL, timestamp="not a time", data={}),
+        ]
+        sid = self._session("malformed-cli", events, T0)
+
+        code, output = self._run(sid, "--format", "json")
+
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual(report["events_skipped_malformed"], 1)
+        self.assertEqual(report["workspace_source"], "session_start")
+
     def test_aggregate_json_smoke(self):
         self._seed()
         code, output = self._run("--since", "1d", "--min-sessions", "1", "--format", "json")
@@ -1085,6 +1247,25 @@ class TestCli(SkillsTestBase):
         self.assertEqual(report["mode"], "aggregate")
         self.assertEqual(report["sessions"], 1)
         self.assertEqual(report["min_sessions"], 1)
+
+    def test_aggregate_counts_malformed_events(self):
+        now = time.time()
+        events = [
+            TraceEvent(
+                event_type=EventType.SESSION_START,
+                timestamp=str(now),
+                data={"cwd": str(self.repo)},
+            ),
+            TraceEvent(event_type=EventType.TOOL_CALL, timestamp="not a time", data={}),
+        ]
+        self._session("malformed-aggregate", events, now)
+
+        json_code, json_output = self._run("--since", "1d", "--min-sessions", "1", "--format", "json")
+        text_code, text_output = self._run("--since", "1d", "--min-sessions", "1")
+
+        self.assertEqual((json_code, text_code), (0, 0))
+        self.assertEqual(json.loads(json_output)["events_skipped_malformed"], 1)
+        self.assertIn("Skipped 1 malformed event(s).", text_output)
 
     def test_unknown_session_and_bad_min_sessions(self):
         code, _ = self._run("doesnotexist")
@@ -1097,7 +1278,7 @@ class TestCli(SkillsTestBase):
         bad = self._session("bad00001", _Events(str(self.repo)).events, time.time() - 30)
         events_file = next(self.trace_dir.rglob(f"*{bad}*/events.ndjson"))
         with events_file.open("a") as handle:
-            handle.write('{"event_type": "tool_call", "unexpected_field": 1}\n')
+            handle.write('{"event_type": "not_an_event_type"}\n')
 
         code, output = self._run("--since", "1d", "--min-sessions", "1", "--format", "json")
 
@@ -1121,6 +1302,286 @@ class TestCli(SkillsTestBase):
             self.assertNotIn("prose that must never be printed", output)
             self.assertNotIn(str(self.deploy_dir), output)
 
+    def _run_both(self, *argv):
+        args = build_parser().parse_args(["--trace-dir", str(self.trace_dir), "skills", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cmd_skills(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_empty_store_prints_setup_hint_instead_of_report(self):
+        code, out, err = self._run_both()
+
+        self.assertEqual(code, 0)
+        self.assertIn("No sessions recorded", out)
+        self.assertIn("agent-strace skills --from-claude", out)
+        self.assertIn("agent-strace setup --cli", out)
+        self.assertNotIn("Skills across", out)
+        self.assertEqual(err, "")
+
+    def test_empty_store_json_keeps_stdout_parseable(self):
+        code, out, err = self._run_both("--format", "json")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["sessions"], 0)
+        self.assertIn("agent-strace skills --from-claude", err)
+
+    def test_sessions_outside_window_suggest_wider_since(self):
+        ev = _Events(str(self.repo))
+        self._session("old00001", ev.events, time.time() - 90 * 86400)
+
+        code, out, _ = self._run_both("--since", "1d")
+
+        self.assertEqual(code, 0)
+        self.assertIn("No sessions in the window", out)
+        self.assertNotIn("No sessions recorded", out)
+
+    def test_aggregate_header_counts_excluded_sessions_by_reason(self):
+        self._seed()
+        self._session("old00001", _Events(str(self.repo)).events, time.time() - 90 * 86400)
+        self._session("old00002", _Events(str(self.repo)).events, time.time() - 60 * 86400)
+        bad = self._session("bad00001", _Events(str(self.repo)).events, time.time() - 30)
+        events_file = next(self.trace_dir.rglob(f"*{bad}*/events.ndjson"))
+        with events_file.open("a") as handle:
+            handle.write('{"event_type": "not_an_event_type"}\n')
+
+        _, out = self._run("--since", "1d", "--min-sessions", "1")
+        _, output = self._run("--since", "1d", "--min-sessions", "1", "--format", "json")
+
+        header = out.splitlines()[0]
+        self.assertRegex(
+            header,
+            r"^Skills across 1 of 4 sessions since \d{4}-\d{2}-\d{2} "
+            r"\(2 started before the window, 1 unreadable or malformed\)\. ",
+        )
+        self.assertNotIn("Skipped", out)
+        report = json.loads(output)
+        self.assertEqual(report["sessions_total"], 4)
+        self.assertEqual(report["sessions_excluded"], {"before_window": 2, "unreadable": 1})
+
+    def test_aggregate_header_without_exclusions_is_unchanged(self):
+        self._seed()
+
+        _, out = self._run("--since", "1d", "--min-sessions", "1")
+
+        self.assertRegex(out.splitlines()[0], r"^Skills across 1 sessions since \d{4}-\d{2}-\d{2}\. Availability")
+
+    def _claude_transcript(self, claude_dir: Path) -> Path:
+        project = claude_dir / "projects" / "-tmp-repo"
+        project.mkdir(parents=True)
+        now = time.time()
+
+        def ts(offset):
+            return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - 60 + offset))
+
+        base = {"sessionId": "c1a0de00-0000-4000-8000-000000000001", "cwd": str(self.repo),
+                "version": "2.1.0", "gitBranch": "main"}
+        lines = [
+            {**base, "type": "user", "uuid": "u1", "timestamp": ts(0),
+             "message": {"role": "user", "content": f"<command-name>/deploy-check</command-name>\n"
+                                                    f"<command-args>{PROMPT_SENTINEL}</command-args>"}},
+            {**base, "type": "assistant", "uuid": "a1", "parentUuid": "u1", "timestamp": ts(1),
+             "message": {"role": "assistant", "model": "claude", "content": [
+                 {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "deploy-check"}}]}},
+            {**base, "type": "assistant", "uuid": "a2", "parentUuid": "a1", "timestamp": ts(2),
+             "message": {"role": "assistant", "model": "claude", "content": [
+                 {"type": "tool_use", "id": "t2", "name": "Bash",
+                  "input": {"command": f"make deploy-check --target {BODY_SENTINEL}"}}]}},
+        ]
+        path = project / f"{base['sessionId']}.jsonl"
+        path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+        return path
+
+    def test_from_claude_reads_transcripts_without_writing_store(self):
+        claude_dir = self.tmp / "claude"
+        self._claude_transcript(claude_dir)
+
+        code, out, err = self._run_both("--from-claude", "--claude-dir", str(claude_dir),
+                                        "--min-sessions", "1", "--format", "json")
+
+        self.assertEqual(code, 0)
+        self.assertIn("Read 1 Claude Code session(s)", err)
+        report = json.loads(out)
+        self.assertEqual(report["sessions"], 1)
+        skill = next(item for item in report["skills"] if item["name"] == "deploy-check")
+        self.assertEqual(skill["sessions_available"], 1)
+        self.assertEqual(skill["sessions_loaded"], 1)
+        self.assertEqual(skill["invocations"], {"user": 1, "model": 1})
+        self.assertFalse(self.trace_dir.exists() and any(self.trace_dir.iterdir()))
+        self.assertNotIn(PROMPT_SENTINEL, out + err)
+        self.assertNotIn(BODY_SENTINEL, out + err)
+
+    def test_from_claude_session_mode_uses_transcript_cwd(self):
+        claude_dir = self.tmp / "claude"
+        self._claude_transcript(claude_dir)
+
+        code, out, _ = self._run_both("c1a0de00", "--from-claude", "--claude-dir", str(claude_dir),
+                                      "--format", "json")
+
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual(report["workspace_source"], "session_start")
+        entry = report["loaded"][0]
+        self.assertEqual(entry["name"], "deploy-check")
+        self.assertEqual(sorted(load["method"] for load in entry["loads"]), ["skill_tool", "user_prompt"])
+
+    def test_from_claude_reports_window_exclusions_and_merged_transcripts(self):
+        claude_dir = self.tmp / "claude"
+        path = self._claude_transcript(claude_dir)
+        (path.parent / "resumed.jsonl").write_text(path.read_text())
+        old = json.loads(path.read_text().splitlines()[0])
+        old.update(sessionId="c1a0de00-0000-4000-8000-000000000002", timestamp="2020-01-01T00:00:00.000Z")
+        (path.parent / f"{old['sessionId']}.jsonl").write_text(json.dumps(old) + "\n")
+
+        code, out, err = self._run_both("--from-claude", "--claude-dir", str(claude_dir), "--min-sessions", "1")
+
+        self.assertEqual(code, 0)
+        self.assertIn("Read 3 Claude Code session(s)", err)
+        self.assertIn("; 1 shared a session ID with another file and were merged into it.", err)
+        self.assertIn("Skills across 1 of 2 sessions since ", out)
+        self.assertIn(" (1 started before the window). ", out)
+
+    def test_from_claude_leaves_out_skills_eval_runs(self):
+        claude_dir = self.tmp / "claude"
+        path = self._claude_transcript(claude_dir)
+        workspace = self.tmp / "agent-strace-skills-eval-deploy-k3x9_q2a" / "workspace"
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        for line in lines:
+            line.update(sessionId="c1a0de00-0000-4000-8000-000000000003", cwd=str(workspace))
+        (path.parent / "c1a0de00-0000-4000-8000-000000000003.jsonl").write_text(
+            "\n".join(json.dumps(line) for line in lines) + "\n")
+
+        code, out, err = self._run_both("--from-claude", "--claude-dir", str(claude_dir),
+                                        "--min-sessions", "1", "--format", "json")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("Excluded 1 session(s) that agent-strace skills eval ran", err)
+        report = json.loads(out)
+        self.assertEqual((report["sessions"], report["sessions_excluded"]["skills_eval"]), (1, 1))
+        skill = next(item for item in report["skills"] if item["name"] == "deploy-check")
+        self.assertEqual(skill["invocations"], {"user": 1, "model": 1})
+
+    def test_from_claude_defaults_to_claude_config_dir(self):
+        claude_dir = self.tmp / "custom-claude"
+        self._claude_transcript(claude_dir)
+
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}):
+            code, out, _ = self._run_both("--from-claude", "--min-sessions", "1", "--format", "json")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["sessions"], 1)
+
+    def test_from_claude_redacts_events_in_temporary_store(self):
+        claude_dir = self.tmp / "claude"
+        path = self._claude_transcript(claude_dir)
+        secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl"
+        path.write_text(path.read_text().replace(BODY_SENTINEL, secret))
+
+        with mock.patch.dict(os.environ, {"AGENT_TRACE_NO_REDACT": "", "AGENT_STRACE_NO_REDACT": ""}):
+            store, imported, failed = load_claude_history(str(claude_dir), str(self.tmp / "imported"))
+
+        self.assertEqual((imported, failed), (1, 0))
+        session_id = store.list_sessions()[0].session_id
+        dumped = json.dumps([event.data for event in store.load_events(session_id)])
+        self.assertNotIn(secret, dumped)
+        self.assertIn("[REDACTED:", dumped)
+
+    def test_from_claude_counts_malformed_transcript_as_skipped(self):
+        claude_dir = self.tmp / "claude"
+        self._claude_transcript(claude_dir)
+        (claude_dir / "projects" / "-tmp-repo" / "no id.jsonl").write_bytes(b"[1]\n\xff\xfe\n")
+
+        code, out, err = self._run_both("--from-claude", "--claude-dir", str(claude_dir),
+                                        "--min-sessions", "1", "--format", "json")
+
+        self.assertEqual(code, 0)
+        self.assertIn("Read 1 Claude Code session(s)", err)
+        self.assertIn("skipped 1 unreadable", err)
+        self.assertEqual(json.loads(out)["sessions"], 1)
+
+    def test_from_claude_skips_logs_without_claude_records(self):
+        claude_dir = self.tmp / "claude"
+        self._claude_transcript(claude_dir)
+        project = claude_dir / "projects" / "-tmp-repo"
+        (project / "empty1.jsonl").write_bytes(b"")
+        (project / "rollout1.jsonl").write_text(json.dumps(
+            {"type": "session_meta", "payload": {"id": "r1", "cwd": str(self.repo)}}) + "\n")
+
+        code, out, err = self._run_both("--from-claude", "--claude-dir", str(claude_dir),
+                                        "--min-sessions", "1", "--format", "json")
+
+        self.assertEqual(code, 0)
+        self.assertIn("Read 1 Claude Code session(s)", err)
+        self.assertIn("skipped 2 unreadable", err)
+        self.assertEqual(json.loads(out)["sessions"], 1)
+
+    def test_from_claude_reads_transcript_with_a_line_it_cannot_use(self):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 30))
+
+        def line(sid, **over):
+            entry = {"type": "user", "sessionId": sid, "uuid": "u1", "timestamp": stamp,
+                     "cwd": str(self.repo), "message": {"role": "user", "content": "hello"}}
+            entry.update(over)
+            return json.dumps(entry).encode() + b"\n"
+
+        # json.loads raises RecursionError on this on every CI Python (see test_optimize.py).
+        too_deep = b"[" * 1_000_000 + b"]" * 1_000_000
+        # json.loads parses this, but the store cannot redact it.
+        deep_input = b'{"k":' * 600 + b'"x"' + b"}" * 600
+        tool_use = {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": "@"}]}
+        transcripts = {
+            "stdout": line("kx1", message={"role": "user", "content": [{"type": "text", "text": "x"}]},
+                           toolUseResult={"stdout": {"a": 1}}),
+            "cut": line("cut2") + b'{"type":"user","message":{"content":"caf\xc3',
+            "deep": line("deep2") + too_deep + b"\n",
+            "input": line("deepin1") + line("deepin1", type="assistant", uuid="a1",
+                                            message=tool_use).replace(b'"@"', deep_input),
+        }
+        for name, data in transcripts.items():
+            with self.subTest(name=name):
+                claude_dir = self.tmp / f"claude-{name}"
+                self._claude_transcript(claude_dir)
+                (claude_dir / "projects" / "-tmp-repo" / f"{name}.jsonl").write_bytes(data)
+
+                code, out, err = self._run_both("--from-claude", "--claude-dir", str(claude_dir),
+                                                "--min-sessions", "1", "--format", "json")
+
+                self.assertEqual(code, 0)
+                self.assertIn("Read 2 Claude Code session(s)", err)
+                self.assertNotIn("skipped", err)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_from_claude_does_not_count_entries_that_are_not_files(self):
+        claude_dir = self.tmp / "claude"
+        self._claude_transcript(claude_dir)
+        project = claude_dir / "projects" / "-tmp-repo"
+        os.symlink(self.tmp / "nowhere.jsonl", project / "dangle.jsonl")
+        (project / "dir.jsonl").mkdir()
+
+        code, out, err = self._run_both("--from-claude", "--claude-dir", str(claude_dir),
+                                        "--min-sessions", "1", "--format", "json")
+
+        self.assertEqual(code, 0)
+        self.assertIn("Read 1 Claude Code session(s)", err)
+        self.assertNotIn("skipped", err)
+
+    def test_from_claude_does_not_swallow_unexpected_errors(self):
+        claude_dir = self.tmp / "claude"
+        self._claude_transcript(claude_dir)
+
+        with mock.patch("agent_trace.jsonl_import.import_jsonl", side_effect=RuntimeError("bug")):
+            with self.assertRaises(RuntimeError):
+                load_claude_history(str(claude_dir), str(self.tmp / "imported"))
+
+    def test_from_claude_missing_dir_fails_with_hint(self):
+        code, out, err = self._run_both("--from-claude", "--claude-dir", str(self.tmp / "nope"))
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("No Claude Code sessions found", err)
+        self.assertIn("--claude-dir", err)
+
     def test_text_formatter_mentions_limits(self):
         ev = _Events(str(self.repo))
         ev.tool("skill", {"skill": "app-bundled"})
@@ -1131,6 +1592,226 @@ class TestCli(SkillsTestBase):
         self.assertIn("not found in scanned directories", text)
         self.assertIn("Not measurable here", text)
         self.assertNotIn("score", text.lower())
+
+
+def _skills_reports():
+    """Return a session report and an aggregate report that show every value
+    the text prints: hints, loads, follow signals, a test result and a
+    comparison."""
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        repo = tmp / "repo"
+        repo.mkdir()
+        root = repo / ".github" / "skills"
+        deploy_dir = _write_skill(root, "deploy-check", DEPLOY_BODY,
+                                  resources={"reference.md": "ref", "scripts/check.sh": "#!/bin/sh\n"})
+        _write_skill(root, "deploy-alias", "Use the deploy-check skill.\n")
+        _write_skill(root, "never-used", "```sh\nmake never\n```\n")
+        reports = []
+        for index in range(3):
+            ev = _Events(str(repo))
+            if index < 2:
+                ev.tool("skill", {"skill": "deploy-check"})
+                ev.tool("Read", {"file_path": str(deploy_dir / "reference.md")}, key="tool_input")
+                ev.bash("make deploy-check")
+                ev.bash("pytest -q", result={"exit_code": 0})
+            ev.add(EventType.SESSION_END)
+            reports.append(analyze_session(ev.events, session_id=f"s{index}", user_dirs=()))
+        return reports[0], aggregate_reports(reports, min_sessions=1)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _built(base, cases):
+    """Turn each (label, kind or cut, set_value) into (label, kind or cut, build).
+    build(value) returns a copy of base with value set where the label says."""
+    def build(set_value):
+        def make(value):
+            report = copy.deepcopy(base)
+            set_value(report, value)
+            return report
+        return make
+    return [(label, second, build(set_value)) for label, second, set_value in cases]
+
+
+def _named(entries, name):
+    return next(entry for entry in entries if entry["name"] == name)
+
+
+def _hint_to(target):
+    return {"kind": "forwarder", "target": target, "target_loaded": False}
+
+
+def _user_only(name, target):
+    return {"name": name, "sessions_available": 3, "hints": [_hint_to(target)]}
+
+
+def _session_hint(report):
+    return _named(report["available"], "deploy-alias")["hints"][0]
+
+
+def _session_load(report):
+    return report["loaded"][0]["loads"][0]
+
+
+def _session_follow(report):
+    return report["loaded"][0]["follow"]
+
+
+def _aggregate_hint(report):
+    return _named(report["never_loaded"], "deploy-alias")["hints"][0]
+
+
+def _render_session(report):
+    out = io.StringIO()
+    format_session_text(report, out)
+    return out.getvalue()
+
+
+def _render_aggregate(report):
+    out = io.StringIO()
+    format_aggregate_text(report, out)
+    return out.getvalue()
+
+
+# (label, kind, set_value): set_value(report, value) puts value in the place
+# the label names. The kinds are in tests/_escapes.py.
+SESSION_CASES = [
+    ("workspace", "text", lambda r, v: r.update(workspace=v)),
+    ("workspace source", "text", lambda r, v: r.update(workspace_source=v)),
+    ("context file path", "text", lambda r, v: r["context_files"][0].update(path=v)),
+    ("available skill name", "text", lambda r, v: _named(r["available"], "never-used").update(name=v)),
+    ("available skill directory", "text", lambda r, v: _named(r["available"], "never-used").update(dir=v)),
+    ("hint kind", "text", lambda r, v: _session_hint(r).update(kind=v)),
+    ("hint phrase", "free", lambda r, v: _session_hint(r).update(kind=v)),
+    ("hint target", "text", lambda r, v: _session_hint(r).update(target=v)),
+    ("loaded skill name", "text", lambda r, v: r["loaded"][0].update(name=v)),
+    ("load method", "text", lambda r, v: _session_load(r).update(method=v)),
+    ("load invoker", "text", lambda r, v: _session_load(r).update(invoked_by=v)),
+    ("load detail", "text", lambda r, v: _session_load(r).update(detail=v)),
+    ("follow status", "text", lambda r, v: _session_follow(r).update(status=v)),
+    ("follow reason", "free", lambda r, v: _session_follow(r).update(reason=v)),
+    ("resource path", "text", lambda r, v: _session_follow(r)["signals"]["resource_read"].update(paths=[v])),
+    ("script path", "text",
+     lambda r, v: _session_follow(r)["signals"]["script_run"].update(count=1, paths=[v])),
+    ("command signature", "text",
+     lambda r, v: _session_follow(r)["signals"]["command_match"].update(by_signature={v: 1})),
+    ("test result", "free",
+     lambda r, v: r["loaded"][0]["outcome_after_load"]["last_test"].update(runner_summary={v: "passed"})),
+    ("available but not loaded", "text", lambda r, v: r.update(available_not_loaded=[v])),
+]
+
+AGGREGATE_CASES = [
+    ("skill name in the table", "text", lambda r, v: _named(r["skills"], "never-used").update(name=v)),
+    ("skill name in follow kinds and comparison", "text",
+     lambda r, v: _named(r["skills"], "deploy-check").update(name=v)),
+    ("never loaded skill name", "text", lambda r, v: _named(r["never_loaded"], "never-used").update(name=v)),
+    ("user-only skill name", "text", lambda r, v: r.update(user_only_not_invoked=[_user_only(v, "t")])),
+    ("skill name with hints", "text",
+     lambda r, v: _named(r["skills"], "never-used").update(name=v, hints=[_hint_to("t")])),
+    ("hint kind", "text", lambda r, v: _aggregate_hint(r).update(kind=v)),
+    ("hint phrase", "free", lambda r, v: _aggregate_hint(r).update(kind=v)),
+    ("hint target, never loaded", "text", lambda r, v: _aggregate_hint(r).update(target=v)),
+    ("hint target, user-only", "text", lambda r, v: r.update(user_only_not_invoked=[_user_only("u", v)])),
+    ("hint target, other hints", "text",
+     lambda r, v: _named(r["skills"], "deploy-check").update(hints=[_hint_to(v)])),
+]
+
+# (label, cut, set_value): the table cuts a skill name to the column width,
+# at most 48 characters, with no marker.
+AGGREGATE_CUTS = [
+    ("skill name in the table", 48, lambda r, v: _named(r["skills"], "never-used").update(name=v)),
+]
+
+
+class TestTraceTextShowsAsText(SkillsTestBase):
+    """Skill names, paths, hints and load details come from skill files and
+    the trace, and can hold escape codes and line breaks. The text reports show
+    them as text. The JSON keeps the raw text."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session, cls.aggregate = _skills_reports()
+
+    def setUp(self):
+        super().setUp()
+        home = self.tmp / "home"
+        home.mkdir()
+        patcher = mock.patch.dict(os.environ, {"HOME": str(home), "AGENT_STRACE_TELEMETRY": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.trace_dir = self.tmp / ".agent-traces"
+
+    def test_base_reports_show_each_section(self):
+        session = _render_session(self.session)
+        aggregate = _render_aggregate(self.aggregate)
+        self.assertIn("hint (forwarder)", session)
+        self.assertIn("command_match in", session)
+        self.assertIn("Follow signal kinds", aggregate)
+        self.assertIn("  deploy-check: loaded n=2, not loaded n=1", aggregate)
+
+    def test_each_value_shows_escapes_as_text(self):
+        _escapes.check_each_value(self, _built(self.session, SESSION_CASES), _render_session)
+        _escapes.check_each_value(self, _built(self.aggregate, AGGREGATE_CASES), _render_aggregate)
+
+    def test_plain_text_prints_unchanged(self):
+        _escapes.check_plain_text_unchanged(self, _built(self.session, SESSION_CASES), _render_session)
+        _escapes.check_plain_text_unchanged(self, _built(self.aggregate, AGGREGATE_CASES), _render_aggregate)
+
+    def test_whitespace_in_free_text_shows_as_one_space(self):
+        _escapes.check_whitespace_in_free_text(self, _built(self.session, SESSION_CASES), _render_session)
+        _escapes.check_whitespace_in_free_text(self, _built(self.aggregate, AGGREGATE_CASES), _render_aggregate)
+
+    def test_cut_counts_characters_not_escapes(self):
+        _escapes.check_each_cut(self, _built(self.aggregate, AGGREGATE_CUTS), _render_aggregate)
+
+    def test_sgr_code_shows_as_text(self):
+        session = copy.deepcopy(self.session)
+        session["loaded"][0]["name"] = "a\x1b[8mhidden"
+        aggregate = copy.deepcopy(self.aggregate)
+        _named(aggregate["skills"], "never-used")["name"] = "a\x1b[8mhidden"
+        for output in (_render_session(session), _render_aggregate(aggregate)):
+            self.assertIn(r"a\x1b[8mhidden", output)
+            self.assertNotIn("\x1b", output)
+
+    def _run(self, *argv):
+        args = build_parser().parse_args(["--trace-dir", str(self.trace_dir), "skills", *argv])
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            cmd_skills(args)
+        return out.getvalue()
+
+    def _seed(self, skill):
+        now = time.time()
+        ev = _Events(str(self.repo))
+        for event in ev.events:
+            event.timestamp = now - 60
+        ev.t = now - 50
+        ev.tool("skill", {"skill": skill})
+        meta = SessionMeta(agent_name="claude-code")
+        meta.session_id = "esc00001"
+        meta.started_at = now - 60
+        store = TraceStore(self.trace_dir)
+        store.create_session(meta)
+        for event in ev.events:
+            store.append_event(meta.session_id, event)
+        return meta.session_id
+
+    def test_skill_name_in_trace_shows_as_text(self):
+        sid = self._seed(_escapes.PAYLOAD)
+        for argv in ((sid,), ("--since", "1d", "--min-sessions", "1")):
+            with self.subTest(argv=argv):
+                output = self._run(*argv)
+                self.assertIn(_escapes.PAYLOAD_TEXT, output)
+                for line in output.split("\n"):
+                    self.assertTrue(line.isprintable(), ascii(line))
+
+    def test_json_keeps_the_raw_skill_name(self):
+        sid = self._seed(_escapes.PAYLOAD)
+        report = json.loads(self._run(sid, "--format", "json"))
+        self.assertEqual(report["loaded"][0]["name"], _escapes.PAYLOAD)
+        report = json.loads(self._run("--since", "1d", "--min-sessions", "1", "--format", "json"))
+        self.assertIn(_escapes.PAYLOAD, [skill["name"] for skill in report["skills"]])
 
 
 if __name__ == "__main__":

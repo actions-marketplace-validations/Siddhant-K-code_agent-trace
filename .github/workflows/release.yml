@@ -5,20 +5,35 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   release:
-    runs-on: namespace-profile-siddhant-khare
+    runs-on: ubuntu-latest
+    # contents: write creates the release; actions: write dispatches publish.yml.
+    permissions:
+      contents: write
+      actions: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # enable-cache defaults to auto, which turns the cache on only on
+      # GitHub-hosted runners. Keep it off on every runner.
       - name: Set up uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Validate plugin package metadata
+        run: uv run python -m unittest tests.test_plugin tests.test_claude_plugin -v
 
       - name: Read current version
         id: version
@@ -36,21 +51,141 @@ jobs:
           TAG="v${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release $TAG already exists — skipping."
+            echo "Release $TAG already exists, skipping."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Verify release version parity
+        if: steps.check.outputs.exists == 'false'
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          PYTHONPATH=src python - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          from agent_trace.cli import _gemini_extension_manifest
+
+          expected = os.environ["RELEASE_VERSION"]
+          plugin = json.loads(Path("plugin.json").read_text())
+          marketplace = json.loads(
+              Path(".github/plugin/marketplace.json").read_text()
+          )
+          agent_plugin = json.loads(
+              Path("plugins/agent-strace/plugin.json").read_text()
+          )
+          claude_plugin = json.loads(
+              Path(".claude-plugin/plugin.json").read_text()
+          )
+          claude_marketplace = json.loads(
+              Path(".claude-plugin/marketplace.json").read_text()
+          )
+          codex_plugin = json.loads(
+              Path("plugins/agent-strace-codex/.codex-plugin/plugin.json").read_text()
+          )
+          server = json.loads(Path("server.json").read_text())
+          gemini_extension = _gemini_extension_manifest()
+          component = re.search(
+              r'^    version:\n      default: "([^"]*)"$',
+              Path("templates/agent-review.yml").read_text(),
+              re.M,
+          )
+
+          versions = {
+              "plugin.json": plugin["version"],
+              ".github/plugin/marketplace.json metadata": (
+                  marketplace["metadata"]["version"]
+              ),
+              ".github/plugin/marketplace.json plugin": (
+                  marketplace["plugins"][0]["version"]
+              ),
+              "plugins/agent-strace/plugin.json": agent_plugin["version"],
+              ".claude-plugin/plugin.json": claude_plugin["version"],
+              ".claude-plugin/marketplace.json plugin": (
+                  claude_marketplace["plugins"][0]["version"]
+              ),
+              "plugins/agent-strace-codex/.codex-plugin/plugin.json": (
+                  codex_plugin["version"]
+              ),
+              "server.json": server["version"],
+              "server.json PyPI package": server["packages"][0]["version"],
+              "generated Gemini extension": gemini_extension["version"],
+              "templates/agent-review.yml GitLab component version": (
+                  component.group(1) if component else "missing"
+              ),
+          }
+          action_pin = re.compile(
+              r"Siddhant-K-code/agent-trace(@|/)v(\d+\.\d+\.\d+)"
+          )
+          pinned = [Path("README.md"), *Path("docs").rglob("*"), *Path("examples").rglob("*")]
+          for path in sorted(p for p in pinned if p.is_file()):
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for number, line in enumerate(text.splitlines(), 1):
+                  for match in action_pin.finditer(line):
+                      kind = "Action pin" if match.group(1) == "@" else "GitLab component URL"
+                      versions[f"{path}:{number} {kind}"] = match.group(2)
+          mismatches = [
+              f"{source}: expected {expected}, found {version}"
+              for source, version in versions.items()
+              if version != expected
+          ]
+          if mismatches:
+              raise SystemExit(
+                  "Release version parity check failed:\n- "
+                  + "\n- ".join(mismatches)
+              )
+          PY
+
       - name: Build changelog
         if: steps.check.outputs.exists == 'false'
         run: |
-          LAST_TAG=$(git describe --tags --abbrev=0 --exclude="${{ steps.check.outputs.tag }}" 2>/dev/null || echo "")
+          LAST_TAG=$(git describe --tags --abbrev=0 \
+            --exclude="${{ steps.check.outputs.tag }}" \
+            --exclude="vscode-v*" 2>/dev/null || echo "")
           if [ -z "$LAST_TAG" ]; then
             git log --pretty=format:"- %s" HEAD | head -20 > /tmp/changelog.txt
           else
             git log "${LAST_TAG}..HEAD" --pretty=format:"- %s" > /tmp/changelog.txt
           fi
+
+      - name: Build interoperability release asset
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+          root = Path.cwd()
+          output = root / "dist" / "agent-strace-interoperability-v1.zip"
+          output.parent.mkdir(parents=True, exist_ok=True)
+          sources = [
+              (root / "src/agent_trace/schemas/trace/v1", Path("schemas/trace/v1")),
+              (root / "src/agent_trace/corpus/v1", Path("corpus/v1")),
+          ]
+          documents = [
+              root / "docs/trace-schema.md",
+              root / "docs/agent-evidence-corpus.md",
+              root / "LICENSE",
+          ]
+          with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+              for source, prefix in sources:
+                  for path in sorted(item for item in source.rglob("*") if item.is_file()):
+                      info = ZipInfo((prefix / path.relative_to(source)).as_posix())
+                      info.date_time = (1980, 1, 1, 0, 0, 0)
+                      info.compress_type = ZIP_DEFLATED
+                      info.external_attr = 0o644 << 16
+                      archive.writestr(info, path.read_bytes())
+              for path in documents:
+                  info = ZipInfo(path.relative_to(root).as_posix())
+                  info.date_time = (1980, 1, 1, 0, 0, 0)
+                  info.compress_type = ZIP_DEFLATED
+                  info.external_attr = 0o644 << 16
+                  archive.writestr(info, path.read_bytes())
+          PY
 
       - name: Create GitHub Release
         if: steps.check.outputs.exists == 'false'
@@ -61,7 +196,8 @@ jobs:
           gh release create "$TAG" \
             --title "$TAG" \
             --notes-file /tmp/changelog.txt \
-            --target "${{ github.sha }}"
+            --target "${{ github.sha }}" \
+            "dist/agent-strace-interoperability-v1.zip#agent-trace interoperability schemas and Agent Evidence Corpus"
 
       # Releases created with GITHUB_TOKEN don't fire `release: published`,
       # but GITHUB_TOKEN can trigger workflow_dispatch.
@@ -71,4 +207,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.check.outputs.tag }}"
-          gh workflow run publish.yml --ref main -f tag="$TAG"
+          gh workflow run publish.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$TAG" \
+            -f tag="$TAG"

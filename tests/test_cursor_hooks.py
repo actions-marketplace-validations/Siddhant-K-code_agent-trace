@@ -137,6 +137,21 @@ class TestCursorHooks(unittest.TestCase):
         self.assertEqual(writes[0].data["path"], "src/parser.py")
         self.assertIn("Refactor", responses[0].data["text"])
 
+    def test_cursor_file_edit_keeps_its_edits(self):
+        handle_session_start({"session_id": "cursoredits12345", "source": "startup"}, provider="cursor")
+        session_id = _read_active_session(provider="cursor")
+        edits = [{"old_string": "a", "new_string": "a\nb"}]
+
+        handle_file_write({
+            "session_id": "cursoredits12345",
+            "file_path": "src/parser.py",
+            "edits": edits,
+        }, provider="cursor")
+
+        events = TraceStore(self.tmpdir).load_events(session_id)
+        writes = [event for event in events if event.event_type == EventType.FILE_WRITE]
+        self.assertEqual(writes[0].data["edits"], edits)
+
     def test_hook_main_accepts_cursor_aliases(self):
         conversation_id = "cursoralias123456789"
         start_payload = json.dumps({
@@ -264,6 +279,28 @@ class TestCursorSetup(unittest.TestCase):
         self.assertTrue((Path(self.copilot_home) / "hooks" / "agent-strace.json").exists())
         self.assertIn("agent-strace hook --provider codex user-prompt", out.getvalue())
         self.assertIn("Cursor hooks config", err.getvalue())
+        self.assertIn("For Cursor, MCP proxy tracing", err.getvalue())
+
+    def test_setup_prints_only_its_own_provider_notes(self):
+        products = {
+            "claude": "Claude Code",
+            "codex": "Codex",
+            "gemini": "Gemini",
+            "cursor": "Cursor",
+            "copilot": "Copilot",
+        }
+        for cli in products:
+            with self.subTest(cli=cli):
+                args = argparse.Namespace(redact=False, no_redact=False, global_config=False, cli=cli)
+                err = io.StringIO()
+                with patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", err):
+                    cmd_setup(args)
+                text = err.getvalue()
+                self.assertIn(products[cli], text)
+                for other, name in products.items():
+                    if other != cli:
+                        self.assertNotIn(name, text)
+                self.assertEqual("For Cursor, MCP proxy tracing" in text, cli == "cursor")
 
 
 if __name__ == "__main__":

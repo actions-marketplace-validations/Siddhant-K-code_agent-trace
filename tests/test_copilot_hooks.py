@@ -4,15 +4,24 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:  # keeps product telemetry off in this process and its children
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
 from agent_trace.cli import cmd_setup
 from agent_trace.hooks import _read_active_session, hook_main
 from agent_trace.models import EventType
+from agent_trace.setup_verify import _copilot_disabled_plugins
 from agent_trace.store import TraceStore
 
 
@@ -151,6 +160,47 @@ class TestCopilotHooks(unittest.TestCase):
         errors = [event for event in events if event.event_type == EventType.ERROR]
 
         self.assertEqual(errors[0].data["error"], "Command exited with status 1")
+
+    def test_copilot_tool_call_id_pairs_results_out_of_order(self):
+        # Copilot CLI 1.0.107 sends toolCallId on pre, post and failure hooks.
+        def send(event, payload):
+            payload = {"sessionId": "copilotcallid1234", **payload}
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                hook_main(["--provider", "copilot", event])
+
+        send("session-start", {"source": "new"})
+        for call_id, path in (("toolu_first", "a.txt"), ("toolu_second", "b.txt")):
+            send("pre-tool", {
+                "toolCallId": call_id,
+                "toolName": "view",
+                "toolArgs": {"path": path},
+            })
+        send("post-tool-failure", {
+            "toolCallId": "toolu_second",
+            "toolName": "view",
+            "toolArgs": {"path": "b.txt"},
+            "error": "Path does not exist",
+        })
+        send("post-tool", {
+            "toolCallId": "toolu_first",
+            "toolName": "view",
+            "toolArgs": {"path": "a.txt"},
+            "toolResult": {"resultType": "success", "textResultForLlm": "a"},
+        })
+
+        session_id = _read_active_session(provider="copilot")
+        events = TraceStore(self.tmpdir).load_events(session_id)
+        calls = {
+            e.data["tool_use_id"]: e for e in events if e.event_type == EventType.TOOL_CALL
+        }
+        (error,) = [e for e in events if e.event_type == EventType.ERROR]
+        (result,) = [e for e in events if e.event_type == EventType.TOOL_RESULT]
+
+        self.assertEqual(set(calls), {"toolu_first", "toolu_second"})
+        self.assertEqual(error.data["tool_use_id"], "toolu_second")
+        self.assertEqual(error.parent_id, calls["toolu_second"].event_id)
+        self.assertEqual(result.data["tool_use_id"], "toolu_first")
+        self.assertEqual(result.parent_id, calls["toolu_first"].event_id)
 
     def test_copilot_resume_preserves_existing_session_metadata(self):
         session_payload = {
@@ -407,6 +457,196 @@ class TestCopilotSetup(unittest.TestCase):
             "agent-strace hook --provider copilot subagent-stop",
         )
         self.assertIn("GitHub Copilot hooks config", err.getvalue())
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COPILOT_PLUGIN_HOOK = {"type": "command", "command": "agent-strace hook --provider copilot session-start"}
+
+
+class TestCopilotSetupWithPlugin(unittest.TestCase):
+    """setup --cli copilot must not register hooks that an installed plugin already registers."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "copilot-home"
+        self.home.mkdir()
+        env = patch.dict(os.environ, {"COPILOT_HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.user_hooks = self.home / "hooks" / "agent-strace.json"
+
+    def _install_plugin(self, marketplace="agent-trace", name="agent-strace", source=REPO_ROOT):
+        plugin = self.home / "installed-plugins" / marketplace / name
+        plugin.mkdir(parents=True)
+        for relative in ("plugin.json", "hooks.json"):
+            (plugin / relative).write_text((source / relative).read_text(encoding="utf-8"))
+        return plugin
+
+    def _setup(self, cli="copilot", redact=False, no_redact=False):
+        args = argparse.Namespace(redact=redact, no_redact=no_redact, global_config=False, cli=cli)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            status = cmd_setup(args)
+        return status, out.getvalue(), err.getvalue()
+
+    def test_installed_plugin_skips_user_hooks(self):
+        plugin = self._install_plugin()
+        status, out, err = self._setup()
+        self.assertIn(status, (0, None))
+        self.assertFalse(self.user_hooks.exists())
+        self.assertEqual(out, "")
+        self.assertIn(f"agent-trace Copilot CLI plugin at {plugin}", err)
+        self.assertIn(f"Did not write {self.user_hooks}", err)
+        self.assertIn("copilot plugin uninstall agent-strace", err)
+        self.assertNotIn("Wrote GitHub Copilot hooks config", err)
+
+    def test_installed_plugin_says_it_skips_a_redaction_flag(self):
+        self._install_plugin()
+        dirs = {name: Path(tempfile.mkdtemp()) for name in ("codex", "cursor", "gemini")}
+        for path in dirs.values():
+            self.addCleanup(shutil.rmtree, path, True)
+        env = patch.dict(os.environ, {
+            "CODEX_HOME": str(dirs["codex"]),
+            "CURSOR_CONFIG_DIR": str(dirs["cursor"]),
+            "GEMINI_CLI_HOME": str(dirs["gemini"]),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        for cli in ("copilot", "all"):
+            for flag in ("--redact", "--no-redact", None):
+                with self.subTest(cli=cli, flag=flag):
+                    status, _, err = self._setup(
+                        cli=cli, redact=flag == "--redact", no_redact=flag == "--no-redact"
+                    )
+                    note = (
+                        f"Did not apply {flag} to Copilot CLI. The plugin hooks use the "
+                        "default, which redacts secrets.\n"
+                        if flag else ""
+                    )
+                    rerun = "agent-strace setup --cli copilot" + (f" {flag}" if flag else "")
+                    self.assertIn(status, (0, None))
+                    self.assertFalse(self.user_hooks.exists())
+                    self.assertIn(
+                        f"Did not write {self.user_hooks}: Copilot CLI would run both and "
+                        f"record every event twice.\n{note}To use user-level hooks instead, "
+                        "run `copilot plugin uninstall agent-strace`, "
+                        f"then run `{rerun}` again.\n",
+                        err,
+                    )
+                    self.assertEqual(err.count("Did not apply"), 1 if flag else 0)
+
+    def test_installed_plugin_flags_existing_user_hooks(self):
+        self._install_plugin()
+        self.user_hooks.parent.mkdir()
+        self.user_hooks.write_text("{}")
+        _, _, err = self._setup()
+        self.assertIn(f"{self.user_hooks} already exists and duplicates the plugin hooks", err)
+        self.assertTrue(self.user_hooks.exists(), "setup must not delete user files")
+
+    def test_agent_plugins_layout_is_detected(self):
+        source = REPO_ROOT / "plugins" / "agent-strace"
+        plugin = self.home / "installed-plugins" / "_direct" / "agent-strace"
+        (plugin / "com.github.copilot" / "hooks").mkdir(parents=True)
+        (plugin / "plugin.json").write_text((source / "plugin.json").read_text(encoding="utf-8"))
+        (plugin / "com.github.copilot" / "hooks" / "hooks.json").write_text(
+            (source / "com.github.copilot" / "hooks" / "hooks.json").read_text(encoding="utf-8")
+        )
+        _, _, err = self._setup()
+        self.assertFalse(self.user_hooks.exists())
+        self.assertIn(str(plugin), err)
+
+    def test_disabled_plugin_still_writes_user_hooks(self):
+        for settings, config in (
+            ({"enabledPlugins": {"agent-strace@agent-trace": False}}, None),
+            (None, "// comment\n" + json.dumps({"installedPlugins": [
+                {"name": "agent-strace", "marketplace": "agent-trace", "enabled": False},
+            ]})),
+        ):
+            with self.subTest(settings=settings, config=config):
+                plugin = self._install_plugin()
+                (self.home / "settings.json").write_text(json.dumps(settings or {}))
+                (self.home / "config.json").write_text(config or "{}")
+                _, out, err = self._setup()
+                self.assertTrue(self.user_hooks.exists())
+                self.assertIn("Wrote GitHub Copilot hooks config", err)
+                self.assertEqual(json.loads(out)["hooks"]["sessionStart"][0]["command"],
+                                 COPILOT_PLUGIN_HOOK["command"])
+                self.user_hooks.unlink()
+                shutil.rmtree(plugin.parent.parent)
+
+    def test_disabled_plugin_is_found_next_to_a_raw_line_separator(self):
+        # JSON.stringify leaves U+2028 raw inside a string.
+        disabled = {"name": "agent-strace", "marketplace": "agent-trace", "enabled": False}
+        for settings, config in (
+            ({"note": "a\u2028b", "enabledPlugins": {"agent-strace@agent-trace": False}}, {}),
+            ({}, {"note": "a\u2028b", "installedPlugins": [disabled]}),
+        ):
+            with self.subTest(settings=settings, config=config):
+                for name, data in (("settings.json", settings), ("config.json", config)):
+                    (self.home / name).write_text(
+                        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+                    )
+                self.assertEqual(
+                    _copilot_disabled_plugins(self.home)[0], {"agent-strace@agent-trace"}
+                )
+
+    def test_unrelated_plugin_does_not_block_setup(self):
+        plugin = self.home / "installed-plugins" / "other" / "linter"
+        plugin.mkdir(parents=True)
+        (plugin / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {"preToolUse": [
+            {"type": "command", "command": "lint-hook"}
+        ]}}))
+        self._setup()
+        self.assertTrue(self.user_hooks.exists())
+
+    def test_cli_all_skips_only_copilot(self):
+        self._install_plugin()
+        dirs = {name: Path(tempfile.mkdtemp()) for name in ("codex", "cursor", "gemini")}
+        for path in dirs.values():
+            self.addCleanup(shutil.rmtree, path, True)
+        with patch.dict(os.environ, {
+            "CODEX_HOME": str(dirs["codex"]),
+            "CURSOR_CONFIG_DIR": str(dirs["cursor"]),
+            "GEMINI_CLI_HOME": str(dirs["gemini"]),
+        }):
+            _, out, err = self._setup(cli="all")
+        self.assertTrue((dirs["codex"] / "hooks.json").exists())
+        self.assertTrue((dirs["cursor"] / "hooks.json").exists())
+        self.assertFalse(self.user_hooks.exists())
+        self.assertIn("Did not write", err)
+        self.assertIn("agent-strace hook --provider codex", out)
+
+
+class TestCopilotConversationId(unittest.TestCase):
+    """Copilot CLI's sessionId is its gen_ai.conversation.id."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, {"AGENT_TRACE_DIR": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AGENT_TRACE_COPILOT_SESSION_ID", None)
+        os.environ.pop("AGENT_TRACE_REDACT", None)
+        self.store = TraceStore(tmp.name)
+
+    def _dispatch(self, event, payload):
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+            hook_main(["--provider", "copilot", event])
+
+    def test_session_start_stores_camel_case_session_id(self):
+        sid = "8d6f3a52-41c7-4b0e-a9d2-7e1f0c3b5a64"
+        self._dispatch("sessionStart", {"sessionId": sid, "source": "new"})
+        meta = self.store.load_meta(sid[:16])
+        self.assertEqual(meta.conversation_id, sid)
+
+    def test_subagent_without_session_start_stores_session_id(self):
+        sid = "subagent-0000-1111-2222"
+        self._dispatch("userPromptSubmitted", {"sessionId": sid, "prompt": "go"})
+        meta = self.store.load_meta(sid[:16])
+        self.assertEqual(meta.command, "github-copilot (no session-start)")
+        self.assertEqual(meta.conversation_id, sid)
 
 
 if __name__ == "__main__":

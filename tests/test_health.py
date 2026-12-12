@@ -12,8 +12,15 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+try:  # keeps product telemetry off in this process and its children
+    import _no_telemetry  # noqa: F401
+    from test_store import NOT_UTF8_LINE, OTHER_SESSION, event_line, write_session_lines
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+    from tests.test_store import NOT_UTF8_LINE, OTHER_SESSION, event_line, write_session_lines
+
 from agent_trace import health
-from agent_trace.cli import _telemetry_command_properties, build_parser, main
+from agent_trace.cli import _run_handler, _telemetry_command_properties, build_parser, main
 from agent_trace.disclosure import build_disclosure_preview
 from agent_trace.evidence_health import EvidenceHealthStatus
 from agent_trace.health import (
@@ -21,6 +28,8 @@ from agent_trace.health import (
     assess_session,
     blind_spots_for,
     cmd_health,
+    DeclaredCapture,
+    declared_capture,
     detect_provider,
     format_health_text,
     load_capture_matrix,
@@ -640,6 +649,57 @@ class TestDetectProvider(unittest.TestCase):
                 self.assertEqual(self.detect(agent_name=agent_name, command=command).provider, "")
 
 
+class TestDeclaredCapture(unittest.TestCase):
+    def declared(self, events=(), agent_name=""):
+        return declared_capture(SessionMeta(agent_name=agent_name), list(events))
+
+    def test_codex_declares_llm_responses(self):
+        start = event(EventType.SESSION_START, 0, {"mode": "openai-codex-hooks"})
+        self.assertEqual(
+            self.declared([start]),
+            DeclaredCapture(events_before_start=(), results_without_requests=("llm_response",)),
+        )
+
+    def test_copilot_declares_prompts_before_start(self):
+        start = event(EventType.SESSION_START, 0, {"mode": "github-copilot-hooks"})
+        self.assertEqual(
+            self.declared([start]),
+            DeclaredCapture(events_before_start=("user_prompt",), results_without_requests=()),
+        )
+
+    def test_sessions_without_hook_evidence_declare_nothing(self):
+        self.assertEqual(self.declared(agent_name="openai-codex"), DeclaredCapture())
+        self.assertEqual(
+            self.declared([event(EventType.LLM_RESPONSE, 0, {"provider": "codex"})]),
+            DeclaredCapture(),
+        )
+
+    def test_other_hook_providers_declare_nothing(self):
+        start = event(EventType.SESSION_START, 0, {"mode": "claude-code-hooks"})
+        self.assertEqual(self.declared([start]), DeclaredCapture())
+
+    def test_data_that_is_not_an_object_is_ignored(self):
+        start = TraceEvent(event_type=EventType.SESSION_START, timestamp=0, data=["openai-codex-hooks"])
+        self.assertEqual(self.declared([start]), DeclaredCapture())
+
+    def test_matrix_load_failure_declares_nothing(self):
+        start = event(EventType.SESSION_START, 0, {"mode": "openai-codex-hooks"})
+        for error in (OSError("unreadable"), ValueError("malformed")):
+            with self.subTest(error=type(error).__name__):
+                with patch("agent_trace.health.load_capture_matrix", side_effect=error):
+                    self.assertEqual(self.declared([start]), DeclaredCapture())
+
+    def test_provider_without_an_entry_declares_nothing(self):
+        matrix = load_capture_matrix()
+        without_codex = replace(
+            matrix,
+            providers=tuple(entry for entry in matrix.providers if entry["id"] != "codex"),
+        )
+        start = event(EventType.SESSION_START, 0, {"mode": "openai-codex-hooks"})
+        with patch("agent_trace.health.load_capture_matrix", return_value=without_codex):
+            self.assertEqual(self.declared([start]), DeclaredCapture())
+
+
 class TestBlindSpots(unittest.TestCase):
     def test_known_gaps_then_unavailable_coverage_in_order(self):
         entry = {
@@ -718,6 +778,10 @@ class TestCaptureMatrixLoader(unittest.TestCase):
             b' "coverage": {}, "known_gaps": [], "events_before_start": "user_prompt"}]}',
             b'{"schema_version": 1, "providers": [{"id": "x", "capture_method": "m",'
             b' "coverage": {}, "known_gaps": [], "events_before_start": ["not_an_event"]}]}',
+            b'{"schema_version": 1, "providers": [{"id": "x", "capture_method": "m",'
+            b' "coverage": {}, "known_gaps": [], "results_without_requests": "llm_response"}]}',
+            b'{"schema_version": 1, "providers": [{"id": "x", "capture_method": "m",'
+            b' "coverage": {}, "known_gaps": [], "results_without_requests": ["nope"]}]}',
         ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 self.load(raw)
@@ -850,7 +914,7 @@ class TestEventTypesAndRedaction(_HealthBase):
             "Events:    6\n"
             "Types:     session_start 1, session_end 1, tool_call 1, tool_result 1, "
             "user_prompt 1, assistant_response 1\n"
-            "Redaction: on (recorded by the session start hook)\n"
+            "Redaction: on (recorded at session start)\n"
             "Redacted:  0 of 6 events\n",
             out,
         )
@@ -889,7 +953,7 @@ class TestEventTypesAndRedaction(_HealthBase):
         })
         _, out, _ = self.run_health("claudered0000003")
         self.assertIn(
-            "Redaction: off (recorded by the session start hook)\nRedacted:  0 of 6 events\n",
+            "Redaction: off (recorded at session start)\nRedacted:  0 of 6 events\n",
             out,
         )
 
@@ -1194,16 +1258,53 @@ class TestSessionResolution(_HealthBase):
 
     def test_missing_and_invalid_sessions_fail_cleanly(self):
         write_session(self.trace_dir, "a0a0a0a0a0a0a0a1", [event(EventType.SESSION_START, 0)])
-        for requested in ("zzzz", "../x"):
+        for requested, message in (
+            ("zzzz", "Session not found: zzzz"),
+            ("../x", "Error: invalid session ID or prefix: '../x'"),
+        ):
             with self.subTest(requested=requested):
-                code, out, err = self.run_health(requested)
-                self.assertEqual(code, 1)
-                self.assertEqual(out, "")
-                self.assertEqual(err, f"Session not found: {requested}\n")
+                args = build_parser().parse_args(["--trace-dir", self.trace_dir, "health", requested])
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = _run_handler(args, cmd_health)
+                self.assertEqual(
+                    (code, out.getvalue(), err.getvalue()), (1, "", message + "\n")
+                )
+
+    def test_an_ambiguous_prefix_is_refused_not_reported_missing(self):
+        write_session(self.trace_dir, "a0a0a0a0a0a0a0a1", [event(EventType.SESSION_START, 0)])
+        write_session(self.trace_dir, "a0a0a0a0a0a0a0a2", [event(EventType.SESSION_START, 0)])
+        args = build_parser().parse_args(["--trace-dir", self.trace_dir, "health", "a0a0"])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = _run_handler(args, cmd_health)
+        self.assertEqual(
+            (code, out.getvalue(), err.getvalue()),
+            (1, "", "Error: session ID prefix a0a0 matches 2 sessions: "
+                    "a0a0a0a0a0a0a0a1, a0a0a0a0a0a0a0a2\n"),
+        )
 
     def test_empty_store_fails(self):
         code, out, err = self.run_health()
         self.assertEqual((code, out, err), (1, "", "No sessions found.\n"))
+
+    def test_a_refused_session_is_named_once(self):
+        store = TraceStore(self.trace_dir)
+        for name, lines, reason in (
+            ("unknown event_type", [event_line(event_type="made_up")],
+             "line 1 of events.ndjson has an unknown event_type"),
+            ("event session", [event_line(session_id=OTHER_SESSION)],
+             "event session ID does not match its directory"),
+            ("not UTF-8", [event_line(), NOT_UTF8_LINE],
+             "line 2 of events.ndjson is not valid UTF-8"),
+        ):
+            with self.subTest(name):
+                session_id = write_session_lines(store, lines)
+                code, out, err = self.run_health(session_id)
+                self.assertEqual(
+                    (code, out, err),
+                    (1, "", f"Error: cannot read session {session_id}: {reason}\n"),
+                )
 
     def test_matrix_load_failure_fails(self):
         write_session(self.trace_dir, "a0a0a0a0a0a0a0a1", [event(EventType.SESSION_START, 0)])

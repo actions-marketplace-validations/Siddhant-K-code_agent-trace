@@ -7,15 +7,25 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, TextIO
 
+from ..event_data import UnusableTimestampError, require_usable_timestamps
 from ..store import TraceStore
 from .config import EvalConfig, EvalCriterionConfig, load_config, load_gate_config
-from .scorers import MetricError, MetricValue, ScoreResult, measure_metric, run_scorer
+from .results import _finite, save_eval_results
+from .scorers import (
+    MetricError,
+    MetricValue,
+    ScoreResult,
+    duration_reads_event_times,
+    measure_metric,
+    run_scorer,
+)
 
 
 @dataclass
@@ -57,6 +67,16 @@ def run_eval(
     config: EvalConfig,
 ) -> EvalReport:
     events = store.load_events(session_id)
+    scorer_types = {scorer.type for scorer in config.scorers}
+    # cost_under prices the session with estimate_cost, which reads event
+    # times, so it checks every event, as agent-strace cost does.
+    # duration_under subtracts the first event's time from the last one's.
+    if "cost_under" in scorer_types:
+        require_usable_timestamps(events, session_id=session_id)
+    elif len(events) > 1 and "duration_under" in scorer_types:
+        require_usable_timestamps(
+            events, indexes={0, len(events) - 1}, session_id=session_id,
+        )
     results: list[ScoreResult] = []
 
     for scorer_cfg in config.scorers:
@@ -70,9 +90,6 @@ def run_eval(
             session_id=session_id,
         )
         results.append(result)
-
-    passed = sum(1 for r in results if r.passed)
-    failed = len(results) - passed
 
     return EvalReport(
         session_id=session_id,
@@ -179,6 +196,8 @@ def _numeric(value: object, label: str) -> float:
         number = float(value)
     except (TypeError, ValueError) as exc:
         raise MetricError(f"{label} must be numeric") from exc
+    except OverflowError as exc:  # an int too large for a float
+        raise MetricError(f"{label} is too large") from exc
     if number != number or number in (float("inf"), float("-inf")):
         raise MetricError(f"{label} must be finite")
     return number
@@ -239,6 +258,17 @@ def run_eval_gate(
     if tolerance < 0:
         raise ValueError("tolerance must be non-negative")
     events = store.load_events(session_id)
+    metrics = {criterion.scorer for criterion in config.evals}
+    # Check here, because the loop below turns any error into a failed eval.
+    # cost_usd prices the session with estimate_cost, which reads event
+    # times, so it checks every event, as agent-strace cost does.
+    # duration_seconds reads every event's time when the metadata holds no
+    # usable duration.
+    if "cost_usd" in metrics or (
+        "duration_seconds" in metrics
+        and duration_reads_event_times(events, store.load_meta(session_id))
+    ):
+        require_usable_timestamps(events, session_id=session_id)
     results: list[CriterionResult] = []
     baseline = baseline or {}
 
@@ -358,21 +388,31 @@ def save_gate_baseline(path: str | Path, report: GateReport) -> None:
         "session_id": report.session_id,
         "scores": {result.name: result.score for result in report.results},
     }
-    baseline_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    baseline_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
-def load_gate_baseline(path: str | Path) -> dict[str, MetricValue]:
-    """Load a named baseline, accepting both versioned and flat mappings."""
+def _read_baseline_object(path: str | Path) -> dict[str, Any]:
+    """Read a baseline file's JSON object, or raise ValueError saying why not."""
 
     baseline_path = Path(path)
     try:
         data = json.loads(baseline_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ValueError(f"baseline not found: {baseline_path}") from None
-    except (OSError, json.JSONDecodeError) as exc:
+    # ValueError covers bad JSON, text that is not UTF-8 and an int too long
+    # to read. RecursionError is JSON nested too deeply.
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"could not read baseline {baseline_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"baseline {baseline_path} must be a JSON object")
+    return data
+
+
+def load_gate_baseline(path: str | Path) -> dict[str, MetricValue]:
+    """Load a named baseline, accepting both versioned and flat mappings."""
+
+    baseline_path = Path(path)
+    data = _read_baseline_object(baseline_path)
     raw_scores = data.get("scores", data)
     if not isinstance(raw_scores, dict):
         raise ValueError(f"baseline {baseline_path} has invalid scores")
@@ -382,8 +422,26 @@ def load_gate_baseline(path: str | Path) -> dict[str, MetricValue]:
         value = raw_value.get("score") if isinstance(raw_value, dict) else raw_value
         if not isinstance(value, (int, float, str, bool)) or value is None:
             raise ValueError(f"baseline score for {name!r} has an unsupported value")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"baseline score for {name!r} must be finite")
         scores[str(name)] = value
     return scores
+
+
+def _check_gate_baseline(config: EvalConfig, baseline: dict[str, MetricValue]) -> None:
+    """Raise ValueError for a baseline score an ordered criterion cannot compare.
+
+    run_eval_gate would fail that criterion and drop its measured score.
+    """
+
+    for criterion in config.evals:
+        if criterion.name in baseline and criterion.fail_on in {
+            "above",
+            "at_or_above",
+            "below",
+            "at_or_below",
+        }:
+            _numeric(baseline[criterion.name], f"baseline score for {criterion.name!r}")
 
 
 def _markdown_cell(value: object) -> str:
@@ -429,7 +487,7 @@ def write_gate_github_summary(
     overall = "PASS" if report.overall_passed else "FAIL"
     lines.extend(("", f"**Overall: {overall}** — {report.failed}/{len(report.results)} evals failed.", ""))
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("a", encoding="utf-8") as summary:
+    with destination.open("a", encoding="utf-8", newline="\n") as summary:
         summary.write("\n".join(lines))
     return destination
 
@@ -485,13 +543,23 @@ def _resolve_session(store: TraceStore, session_id: str | None) -> str | None:
     return found
 
 
+def _session_or_report(store: TraceStore, requested: str | None) -> str | None:
+    """Return the session to evaluate, or None after saying why on stderr."""
+    session_id = _resolve_session(store, requested)
+    if not session_id:
+        if requested:
+            sys.stderr.write(f"Session not found: {requested}\n")
+        else:
+            sys.stderr.write("No sessions found.\n")
+    return session_id
+
+
 def cmd_eval_run(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
     config = load_config(getattr(args, "config", ".agent-evals.yaml"))
 
-    session_id = _resolve_session(store, getattr(args, "session_id", None))
+    session_id = _session_or_report(store, getattr(args, "session_id", None))
     if not session_id:
-        sys.stderr.write("No sessions found.\n")
         return 1
 
     report = run_eval(store, session_id, config)
@@ -500,6 +568,7 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
         format_report_json(report)
     else:
         format_report_table(report)
+    save_eval_results(store, report, "eval run")
 
     return 0 if report.overall_passed else 1
 
@@ -525,14 +594,17 @@ def cmd_eval_compare(args: argparse.Namespace) -> int:
 
 
 def _load_baseline(path: str) -> dict[str, float]:
-    """Load a saved baseline: {scorer_name: score}."""
-    p = Path(path)
-    if not p.exists():
-        return {}
-    try:
-        return json.loads(p.read_text())
-    except Exception:
-        return {}
+    """Load a baseline that `eval ci --save-baseline` saved: {scorer: score}.
+
+    Raises ValueError when the file is missing or cannot be read, is not a
+    JSON object, or holds a score that is not a finite number.
+    """
+    scores: dict[str, float] = {}
+    for name, value in _read_baseline_object(path).items():
+        if not _finite(value):
+            raise ValueError(f"baseline score for {name!r} must be a finite number")
+        scores[name] = float(value)
+    return scores
 
 
 def _save_baseline(path: str, report: "EvalReport") -> None:
@@ -540,7 +612,7 @@ def _save_baseline(path: str, report: "EvalReport") -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     data = {r.scorer: r.score for r in report.results}
-    p.write_text(json.dumps(data, indent=2))
+    p.write_text(json.dumps(data, indent=2), newline="\n")
 
 
 def _write_github_summary(report: "EvalReport", baseline: dict[str, float], tolerance: float) -> None:
@@ -584,13 +656,13 @@ def _write_github_summary(report: "EvalReport", baseline: dict[str, float], tole
     # Write to $GITHUB_STEP_SUMMARY when running inside GitHub Actions
     gha_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
     if gha_summary:
-        with open(gha_summary, "a", encoding="utf-8") as f:
+        with open(gha_summary, "a", encoding="utf-8", newline="\n") as f:
             f.write(content)
         sys.stderr.write(f"GitHub Actions step summary written to {gha_summary}\n")
     else:
         summary_path = Path(".agent-traces/eval-summary.md")
         summary_path.parent.mkdir(parents=True, exist_ok=True)
-        summary_path.write_text(content)
+        summary_path.write_text(content, encoding="utf-8", newline="\n")
         sys.stderr.write(f"GitHub summary written to {summary_path}\n")
 
 
@@ -604,13 +676,13 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
     config = load_config(getattr(args, "config", ".agent-evals.yaml"))
 
-    session_id = _resolve_session(store, getattr(args, "session_id", None))
+    session_id = _session_or_report(store, getattr(args, "session_id", None))
     if not session_id:
-        sys.stderr.write("No sessions found.\n")
         return 1
 
     report = run_eval(store, session_id, config)
     format_report_table(report, out=sys.stderr)
+    save_eval_results(store, report, "eval ci")
 
     # Save baseline if requested
     save_baseline_path = getattr(args, "save_baseline", None)
@@ -623,7 +695,11 @@ def cmd_eval_ci(args: argparse.Namespace) -> int:
     baseline_path = getattr(args, "baseline", None)
     baseline: dict[str, float] = {}
     if baseline_path:
-        baseline = _load_baseline(baseline_path)
+        try:
+            baseline = _load_baseline(baseline_path)
+        except ValueError as exc:
+            sys.stderr.write(f"Baseline error: {exc}\n")
+            return 1
 
     tolerance = float(getattr(args, "tolerance", 0.0) or 0.0)
 
@@ -663,13 +739,8 @@ def cmd_eval_gate(args: argparse.Namespace) -> int:
         return 1
 
     store = TraceStore(args.trace_dir)
-    session_id = _resolve_session(store, getattr(args, "session_id", None))
+    session_id = _session_or_report(store, getattr(args, "session_id", None))
     if not session_id:
-        requested = getattr(args, "session_id", None)
-        if requested:
-            sys.stderr.write(f"Session not found: {requested}\n")
-        else:
-            sys.stderr.write("No sessions found.\n")
         return 1
 
     baseline: dict[str, MetricValue] = {}
@@ -677,6 +748,7 @@ def cmd_eval_gate(args: argparse.Namespace) -> int:
     if baseline_path:
         try:
             baseline = load_gate_baseline(baseline_path)
+            _check_gate_baseline(config, baseline)
         except ValueError as exc:
             sys.stderr.write(f"Baseline error: {exc}\n")
             return 1
@@ -684,6 +756,8 @@ def cmd_eval_gate(args: argparse.Namespace) -> int:
     try:
         tolerance = float(getattr(args, "tolerance", 0.0) or 0.0)
         report = run_eval_gate(store, session_id, config, baseline, tolerance)
+    except UnusableTimestampError:
+        raise
     except (OSError, TypeError, ValueError) as exc:
         sys.stderr.write(f"Eval error: {exc}\n")
         return 1

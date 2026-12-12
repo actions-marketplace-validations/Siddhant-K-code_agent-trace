@@ -19,12 +19,13 @@ Usage:
     agent-strace server --auth-key ast_<key>            # enforce auth
     AGENT_STRACE_AUTH_KEY=ast_<key> agent-strace server # via env var
 
-Agents point to it via environment variable:
-    AGENT_STRACE_ENDPOINT=http://collector:4317 python my_agent.py
+Agents point to it via environment variable. Only the ``agent-strace hook``
+commands and the Python integrations in ``agent_trace.integrations`` read it:
+    export AGENT_STRACE_ENDPOINT=http://collector:4317
 
     # With auth key on the client side
-    AGENT_STRACE_ENDPOINT=https://collector.example.com
-    AGENT_STRACE_AUTH_KEY=ast_<key>
+    export AGENT_STRACE_ENDPOINT=https://collector.example.com
+    export AGENT_STRACE_AUTH_KEY=ast_<key>
 
 Without --auth-key / AGENT_STRACE_AUTH_KEY the server runs unauthenticated
 (original behaviour, unchanged for local use).
@@ -35,25 +36,64 @@ See ADR-0012 for architecture decisions.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import ipaddress
 import json
 import os
+import re
 import secrets
 import sys
 import threading
-import time
+from collections.abc import Iterable, Mapping
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-from .models import SessionMeta, TraceEvent
+from .collector_client import check_session_meta
+from .event_data import (
+    NonObjectEventDataError,
+    UnusableTenantError,
+    UnusableTimestampError,
+    refused_event_warning,
+    refused_timestamp_warning,
+)
+from .fileutil import split_lf_lines
+from .models import SessionMeta, TraceEvent, finite_json_dumps, usable_time
 from .store import (
+    AmbiguousSessionPrefixError,
+    CorruptSessionMetaError,
     TraceStore,
     DEFAULT_TRACE_DIR,
+    RefusedSessionError,
+    validate_optional_tenant_id,
     validate_session_id,
     validate_stored_id,
 )
 from . import web_dashboard as _wd
+
+
+# POST /sessions on an existing session sets only these keys. tenant_id goes
+# through tag_session, and anything else, such as a method name or the
+# _unknown_fields attribute, is ignored.
+_UPDATABLE_META_FIELDS = frozenset(
+    field.name for field in dataclasses.fields(SessionMeta)
+) - {"session_id", "tenant_id"}
+
+
+def _check_session_times(meta: SessionMeta) -> None:
+    """Raise ValueError if started_at, or ended_at when set, is not a usable time.
+
+    check_session_meta lets through a time the client can read but
+    usable_time refuses, such as a time after 9999-12-30T00:00:00Z. A time
+    sent in milliseconds is one. list and stats show such a time as missing,
+    and the tenant commands refuse a whole store that holds such a
+    started_at.
+    """
+    if usable_time(meta.started_at) is None:
+        raise ValueError("started_at must be a Unix time in seconds")
+    if meta.ended_at is not None and usable_time(meta.ended_at) is None:
+        raise ValueError("ended_at must be a Unix time in seconds")
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +108,37 @@ def _decode_read_session_id(segment: str) -> str:
     return validate_stored_id(
         unquote(segment, encoding="utf-8", errors="strict"), "stored session ID"
     )
+
+
+def _attachment_stem(session_id: str) -> str:
+    """Return a short ASCII filename component for a stored session ID."""
+    value = "".join(
+        character if character.isascii() and character.isalnum() else "-"
+        for character in session_id[:32]
+    ).strip("-")
+    return value or "session"
+
+
+def resolve_server_host(
+    host: str | None,
+    *,
+    dashboard: bool,
+    auth_key: str,
+) -> str:
+    """Choose a safe bind host and enforce dashboard authentication."""
+    resolved = host or ("127.0.0.1" if dashboard else "0.0.0.0")
+    if not dashboard or auth_key or resolved == "localhost":
+        return resolved
+    try:
+        loopback = ipaddress.ip_address(resolved).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise ValueError(
+            "unauthenticated dashboard access is limited to loopback; "
+            "use --auth-key for a non-loopback --host"
+        )
+    return resolved
 
 
 def generate_api_key() -> str:
@@ -99,15 +170,19 @@ def send_event_to_endpoint(event: TraceEvent, endpoint: str) -> bool:
     import urllib.request
     import urllib.error
 
+    from .http_post import no_redirect_opener, post_error_detail
+
     url = endpoint.rstrip("/") + "/events"
     body = (event.to_json() + "\n").encode("utf-8")
     headers = {"Content-Type": "application/x-ndjson", **_auth_headers()}
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with no_redirect_opener().open(req, timeout=5) as resp:
             return resp.status in (200, 202)
     except Exception as exc:
-        sys.stderr.write(f"[agent-strace] remote send failed: {exc}\n")
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        sys.stderr.write(f"[agent-strace] remote send failed: {post_error_detail(exc)}\n")
         return False
 
 
@@ -120,16 +195,99 @@ def send_session_meta_to_endpoint(meta: SessionMeta, endpoint: str) -> bool:
     import urllib.request
     import urllib.error
 
+    from .http_post import no_redirect_opener, post_error_detail
+
     url = endpoint.rstrip("/") + "/sessions"
     body = meta.to_json().encode("utf-8")
     headers = {"Content-Type": "application/json", **_auth_headers()}
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with no_redirect_opener().open(req, timeout=5) as resp:
             return resp.status in (200, 202)
     except Exception as exc:
-        sys.stderr.write(f"[agent-strace] remote session meta send failed: {exc}\n")
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        sys.stderr.write(
+            f"[agent-strace] remote session meta send failed: {post_error_detail(exc)}\n"
+        )
         return False
+
+
+# ---------------------------------------------------------------------------
+# Requests from web pages
+# ---------------------------------------------------------------------------
+
+# Any web page can POST to the collector without a CORS preflight. After DNS
+# rebinding, a page can also read a loopback collector under its own name.
+# Browsers send Origin on every POST and the page's name as the Host, so the
+# handler refuses both. The replies never echo a header value.
+_HOST_REFUSED = {
+    "error": (
+        "Host not allowed: use localhost or an IP address, "
+        "or start the server with --allow-host NAME or --auth-key"
+    )
+}
+_ORIGIN_REFUSED = {
+    "error": "POST with an Origin header refused: browser requests are not accepted"
+}
+
+# A Host value: a bracketed IPv6 literal with no brackets inside, or a name
+# without brackets or colons, then an optional port of digits.
+_HOST_VALUE = re.compile(r"(\[[^\[\]]*\]|[^\[\]:]*)(?::[0-9]+)?")
+_HOST_LABEL = re.compile(r"[A-Za-z0-9-]+")
+
+
+def allowed_host_name(value: str) -> str:
+    """Check one ``--allow-host`` value: a bare host name."""
+    if not all(_HOST_LABEL.fullmatch(label) for label in value.split(".")):
+        raise argparse.ArgumentTypeError(
+            f"invalid host name {value!r}: give a bare name such as "
+            "dash.example.test, with no scheme, port or path"
+        )
+    return value
+
+
+def _host_header_name(value: str) -> str | None:
+    """Return the lower-case name in a Host value, or None if it is malformed."""
+    match = _HOST_VALUE.fullmatch(value.strip(" \t"))
+    return match.group(1).lower() if match else None
+
+
+def _is_ip_literal(name: str) -> bool:
+    """Return True for an IPv4 address or a bracketed IPv6 address."""
+    try:
+        if name.startswith("[") and name.endswith("]"):
+            ipaddress.IPv6Address(name[1:-1])
+        else:
+            ipaddress.IPv4Address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def _accept_names_html(values: Iterable[str]) -> bool:
+    """Return True when an Accept range is text/html with a q above 0.
+
+    *values* holds every Accept header of the request. The type is compared
+    in any case. ``*/*``, ``text/*`` and other types do not count. A q that
+    is not a number reads as 0, and NaN does not count. The other ranges do
+    not matter, so this is not full content negotiation.
+    """
+    for media_range in ",".join(values).split(","):
+        parts = media_range.split(";")
+        if parts[0].strip().lower() != "text/html":
+            continue
+        q = 1.0
+        for param in parts[1:]:
+            name, _, value = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -144,23 +302,62 @@ class CollectorHandler(BaseHTTPRequestHandler):
     _lock: threading.Lock
     _auth_key: str  # empty string = no auth required
     _dashboard: bool = False  # serve web dashboard UI
+    _allowed_hosts: frozenset[str] = frozenset()  # --allow-host names, lower case
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Suppress default access log; write to stderr with our prefix
         sys.stderr.write(f"[server] {fmt % args}\n")
 
+    def _bound_to_loopback(self) -> bool:
+        return ipaddress.ip_address(self.server.server_address[0]).is_loopback
+
+    def _host_allowed(self) -> bool:
+        """Return False for a GET that a DNS rebinding page could send.
+
+        Only a server on a loopback bind without a key checks the Host. A key
+        already stops rebinding, and other binds are reached by any name.
+        """
+        if self._auth_key or not self._bound_to_loopback():
+            return True
+        values = self.headers.get_all("Host") or []
+        if not values:
+            return True
+        if len(values) > 1:
+            return False
+        name = _host_header_name(values[0])
+        if not name:
+            return False
+        return (
+            name == "localhost"
+            or name in self._allowed_hosts
+            or _is_ip_literal(name)
+        )
+
     def _check_auth(self) -> bool:
-        """Return True if the request is authorised (or auth is disabled)."""
+        """Return True if the request is authorised (or auth is disabled).
+
+        The header is compared with the key in constant time. compare_digest
+        refuses a str with non-ASCII characters, and http.server decodes
+        header values as latin-1, so both sides are compared as bytes.
+        UTF-8 with surrogatepass gives distinct strings distinct bytes, so
+        the result matches str equality for every header and key.
+        """
         if not self._auth_key:
             return True
         auth = self.headers.get("Authorization", "")
-        return auth == f"Bearer {self._auth_key}"
+        expected = f"Bearer {self._auth_key}"
+        return secrets.compare_digest(
+            auth.encode("utf-8", "surrogatepass"),
+            expected.encode("utf-8", "surrogatepass"),
+        )
 
-    def _send_json(self, status: int, data: dict) -> None:
-        body = json.dumps(data).encode("utf-8")
+    def _send_json(self, status: int, data: dict, *, vary: str | None = None) -> None:
+        body = finite_json_dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if vary:
+            self.send_header("Vary", vary)
         self.end_headers()
         self.wfile.write(body)
 
@@ -182,19 +379,41 @@ class CollectorHandler(BaseHTTPRequestHandler):
     # GET
     # ------------------------------------------------------------------
 
-    def _send_html(self, status: int, html: str) -> None:
+    def _send_html(self, status: int, html: str, *, vary: str | None = None) -> None:
         body = html.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if vary:
+            self.send_header("Vary", vary)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_attachment(
+        self,
+        status: int,
+        content: str,
+        *,
+        content_type: str,
+        filename: str,
+    ) -> None:
+        body = content.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self) -> None:
+        if not self._host_allowed():
+            self._send_json(403, _HOST_REFUSED)
+            return
         if not self._check_auth():
             self._send_json(401, {"error": "Unauthorized"})
             return
-        path = urlparse(self.path).path.rstrip("/")
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path.rstrip("/")
 
         # ------------------------------------------------------------------
         # Dashboard UI routes (only when --dashboard is enabled)
@@ -209,8 +428,14 @@ class CollectorHandler(BaseHTTPRequestHandler):
             if path == "/violations":
                 self._send_html(200, _wd.render_violations_page())
                 return
-            if path == "/health":
-                self._send_html(200, _wd.render_health_page())
+            # The page's script, curl, scripts and uptime checks read the JSON
+            # body that the /health route below sends. Only a request whose
+            # Accept names text/html, as a browser navigation's does, gets
+            # the page.
+            if path == "/health" and _accept_names_html(
+                self.headers.get_all("Accept") or []
+            ):
+                self._send_html(200, _wd.render_health_page(), vary="Accept")
                 return
             parts = path.split("/")
             if len(parts) == 3 and parts[1] == "session":
@@ -236,7 +461,15 @@ class CollectorHandler(BaseHTTPRequestHandler):
                 except (UnicodeDecodeError, ValueError) as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
-                result = _wd.api_session_events(self.store, session_id)
+                try:
+                    result = _wd.api_session_events(self.store, session_id)
+                except (
+                    CorruptSessionMetaError,
+                    AmbiguousSessionPrefixError,
+                    RefusedSessionError,
+                ) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
                 if result is None:
                     self._send_json(404, {"error": f"session not found: {parts[3]}"})
                     return
@@ -247,9 +480,138 @@ class CollectorHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "review":
+                try:
+                    session_id = _decode_read_session_id(parts[3])
+                except (UnicodeDecodeError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                try:
+                    result = _wd.api_session_review(self.store, session_id)
+                except (
+                    NonObjectEventDataError,
+                    UnusableTimestampError,
+                    CorruptSessionMetaError,
+                    AmbiguousSessionPrefixError,
+                    RefusedSessionError,
+                ) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if result is None:
+                    self._send_json(404, {"error": f"session not found: {parts[3]}"})
+                    return
+                body = result.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "compare":
+                try:
+                    session_id = _decode_read_session_id(parts[3])
+                    other_values = parse_qs(parsed_url.query).get("other", [])
+                    if len(other_values) != 1:
+                        raise ValueError("compare requires one other session ID")
+                    other_id = validate_stored_id(other_values[0], "stored session ID")
+                except (UnicodeDecodeError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                try:
+                    result = _wd.api_session_compare(self.store, session_id, other_id)
+                except (
+                    NonObjectEventDataError,
+                    UnusableTimestampError,
+                    CorruptSessionMetaError,
+                    AmbiguousSessionPrefixError,
+                    RefusedSessionError,
+                ) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    self._send_json(400, {"error": f"comparison failed: {exc}"})
+                    return
+                if result is None:
+                    self._send_json(404, {"error": "one or both sessions were not found"})
+                    return
+                body = result.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "share":
+                try:
+                    session_id = _decode_read_session_id(parts[3])
+                except (UnicodeDecodeError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                modes = parse_qs(parsed_url.query).get("mode", [])
+                if modes != ["minimized"]:
+                    self._send_json(400, {"error": "only mode=minimized is supported"})
+                    return
+                try:
+                    result = _wd.api_minimized_review_share(self.store, session_id)
+                except (
+                    NonObjectEventDataError,
+                    UnusableTimestampError,
+                    CorruptSessionMetaError,
+                    AmbiguousSessionPrefixError,
+                    RefusedSessionError,
+                ) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if result is None:
+                    self._send_json(404, {"error": f"session not found: {parts[3]}"})
+                    return
+                self._send_attachment(
+                    200,
+                    result,
+                    content_type="text/html; charset=utf-8",
+                    filename=f"review-{_attachment_stem(session_id)}-minimized.html",
+                )
+                return
+            if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "otlp":
+                try:
+                    session_id = _decode_read_session_id(parts[3])
+                except (UnicodeDecodeError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                try:
+                    result = _wd.api_session_otlp(self.store, session_id)
+                except (
+                    NonObjectEventDataError,
+                    UnusableTimestampError,
+                    UnusableTenantError,
+                    CorruptSessionMetaError,
+                    AmbiguousSessionPrefixError,
+                    RefusedSessionError,
+                ) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    self._send_json(400, {"error": f"OTLP export failed: {exc}"})
+                    return
+                if result is None:
+                    self._send_json(404, {"error": f"session not found: {parts[3]}"})
+                    return
+                self._send_attachment(
+                    200,
+                    result,
+                    content_type="application/json",
+                    filename=f"trace-{_attachment_stem(session_id)}-otlp.json",
+                )
+                return
 
         if path == "/health":
-            self._send_json(200, {"status": "ok", "sessions": len(self.store.list_sessions())})
+            # With the dashboard on, Accept picks the page or this body, so a
+            # browser cache must not reuse one response for the other.
+            self._send_json(
+                200,
+                {"status": "ok", "sessions": len(self.store.list_sessions())},
+                vary="Accept" if self._dashboard else None,
+            )
             return
 
         if path == "/sessions":
@@ -266,14 +628,21 @@ class CollectorHandler(BaseHTTPRequestHandler):
             except (UnicodeDecodeError, ValueError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            if not self.store.session_exists(session_id):
-                found = self.store.find_session(session_id)
-                if found:
+            try:
+                if not self.store.session_exists(session_id):
+                    found = self.store.find_session(session_id)
+                    if not found:
+                        self._send_json(404, {"error": f"session not found: {session_id}"})
+                        return
                     session_id = found
-                else:
-                    self._send_json(404, {"error": f"session not found: {session_id}"})
-                    return
-            events = self.store.load_events(session_id)
+                events = self.store.load_events(session_id)
+            except (
+                CorruptSessionMetaError,
+                AmbiguousSessionPrefixError,
+                RefusedSessionError,
+            ) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             self._send_ndjson(200, [e.to_json() for e in events])
             return
 
@@ -284,14 +653,17 @@ class CollectorHandler(BaseHTTPRequestHandler):
             except (UnicodeDecodeError, ValueError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            if not self.store.session_exists(session_id):
-                found = self.store.find_session(session_id)
-                if found:
+            try:
+                if not self.store.session_exists(session_id):
+                    found = self.store.find_session(session_id)
+                    if not found:
+                        self._send_json(404, {"error": f"session not found: {session_id}"})
+                        return
                     session_id = found
-                else:
-                    self._send_json(404, {"error": f"session not found: {session_id}"})
-                    return
-            meta = self.store.load_meta(session_id)
+                meta = self.store.load_meta(session_id)
+            except (CorruptSessionMetaError, AmbiguousSessionPrefixError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             self._send_json(200, json.loads(meta.to_json()))
             return
 
@@ -302,6 +674,12 @@ class CollectorHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def do_POST(self) -> None:
+        # Browsers send Origin on every POST and the clients we ship never do.
+        # Checked before the key, so a proxy that adds the bearer to browser
+        # requests does not let web pages write.
+        if "Origin" in self.headers:
+            self._send_json(403, _ORIGIN_REFUSED)
+            return
         if not self._check_auth():
             self._send_json(401, {"error": "Unauthorized"})
             return
@@ -319,22 +697,41 @@ class CollectorHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def _handle_post_events(self, body: bytes) -> None:
-        """Accept a batch of NDJSON events."""
+        """Accept a batch of NDJSON events.
+
+        Each line is stored or refused on its own. A line that does not parse,
+        has an invalid session ID, has ``data`` that is present but not a
+        JSON object, or has a ``timestamp`` that is not a Unix time in seconds
+        is not stored and counts in ``errors``. An event without ``data`` is
+        stored with an empty object. An event without ``timestamp`` is stored
+        with the current time.
+        """
         accepted = 0
         errors = 0
-        for line in body.decode("utf-8", errors="replace").splitlines():
+        for line in split_lf_lines(body.decode("utf-8", errors="replace")):
             line = line.strip()
             if not line:
                 continue
             try:
                 event = TraceEvent.from_json(line)
+                # Checked before the session is auto-created, so a batch of
+                # refused events leaves no session behind.
+                if not isinstance(event.data, Mapping):
+                    sys.stderr.write(refused_event_warning("server", event))
+                    errors += 1
+                    continue
+                if usable_time(event.timestamp) is None:
+                    sys.stderr.write(refused_timestamp_warning("server", event))
+                    errors += 1
+                    continue
                 session_id = validate_session_id(event.session_id)
                 if not session_id:
                     errors += 1
                     continue
                 with self._lock:
-                    # Auto-create session if it doesn't exist
-                    if not self.store.session_exists(session_id):
+                    # Auto-create session if it doesn't exist. _meta_exists
+                    # raises for a session the store refuses.
+                    if not self.store._meta_exists(session_id):
                         meta = SessionMeta(tenant_id=event.tenant_id)
                         meta.session_id = session_id
                         self.store.create_session(meta)
@@ -358,23 +755,42 @@ class CollectorHandler(BaseHTTPRequestHandler):
             session_id = validate_session_id(session_id)
 
             with self._lock:
-                if self.store.session_exists(session_id):
+                # _meta_exists raises for a session the store refuses.
+                if self.store._meta_exists(session_id):
                     # Update existing meta
                     meta = self.store.load_meta(session_id)
-                    incoming_tenant = str(data.get("tenant_id", "") or "").strip()
+                    meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+                    new_tenant = ""
                     if "tenant_id" in data:
+                        incoming_tenant = validate_optional_tenant_id(
+                            data["tenant_id"]
+                        )
                         if meta.tenant_id and incoming_tenant != meta.tenant_id:
                             self._send_json(409, {"error": "session tenant cannot be cleared or changed"})
                             return
                         if not meta.tenant_id and incoming_tenant:
-                            self.store.tag_session(session_id, incoming_tenant)
-                            meta = self.store.load_meta(session_id)
+                            new_tenant = incoming_tenant
                     for k, v in data.items():
-                        if k not in {"session_id", "tenant_id"} and hasattr(meta, k):
+                        if k in _UPDATABLE_META_FIELDS:
                             setattr(meta, k, v)
+                    if new_tenant:
+                        meta.tenant_id = new_tenant
+                    # Check the merged meta before the tag, which rewrites
+                    # the events, so a refused update changes nothing.
+                    check_session_meta(meta)
+                    _check_session_times(meta)
+                    if new_tenant:
+                        self.store.tag_session(session_id, new_tenant)
                     self.store.update_meta(meta)
                 else:
+                    if "_unknown_fields" in data:
+                        self._send_json(400, {"error": "_unknown_fields is a reserved key"})
+                        return
                     meta = SessionMeta.from_json(body.decode("utf-8"))
+                    # create_session stores the ID as this validated string.
+                    meta.session_id = session_id
+                    check_session_meta(meta)
+                    _check_session_times(meta)
                     self.store.create_session(meta)
 
             self._send_json(200, {"session_id": session_id, "status": "ok"})
@@ -387,14 +803,16 @@ def _make_handler(
     lock: threading.Lock,
     auth_key: str = "",
     dashboard: bool = False,
+    allowed_hosts: Iterable[str] = (),
 ) -> type:
-    """Return a CollectorHandler subclass with store, lock, auth key, and dashboard flag injected."""
+    """Return a CollectorHandler subclass with store, lock, auth key, dashboard flag and allowed Host names injected."""
     class Handler(CollectorHandler):
         pass
     Handler.store = store
     Handler._lock = lock
     Handler._auth_key = auth_key
     Handler._dashboard = dashboard
+    Handler._allowed_hosts = frozenset(name.lower() for name in allowed_hosts)
     return Handler
 
 
@@ -405,19 +823,29 @@ def _make_handler(
 def run_server(
     port: int,
     storage_dir: str,
-    host: str = "0.0.0.0",
+    host: str | None = None,
     auth_key: str = "",
     dashboard: bool = False,
+    allowed_hosts: Iterable[str] = (),
 ) -> None:
     """Start the collector server and block until interrupted.
 
     When *auth_key* is non-empty, all requests must include
     ``Authorization: Bearer <auth_key>`` or receive 401.
     When *dashboard* is True, the server also serves a browser-based UI at ``/``.
+    *allowed_hosts* are the extra Host names a loopback server without a key
+    accepts on a GET.
     """
+    host = resolve_server_host(host, dashboard=dashboard, auth_key=auth_key)
     store = TraceStore(storage_dir)
     lock = threading.Lock()
-    handler_class = _make_handler(store, lock, auth_key=auth_key, dashboard=dashboard)
+    handler_class = _make_handler(
+        store,
+        lock,
+        auth_key=auth_key,
+        dashboard=dashboard,
+        allowed_hosts=allowed_hosts,
+    )
 
     server = HTTPServer((host, port), handler_class)
     auth_note = " (auth enabled)" if auth_key else " (no auth)"
@@ -453,15 +881,53 @@ def cmd_server(args: argparse.Namespace) -> int:
         sys.stdout.write(generate_api_key() + "\n")
         return 0
 
+    # The server has no SSO, so starting with these flags would serve without
+    # the authentication they ask for. A flag counts when given, even with an
+    # empty value. Name the flags only: --oidc-client-secret holds a secret.
+    sso_flags = []
+    for dest, flag in (
+        ("auth", "--auth"),
+        ("oidc_issuer", "--oidc-issuer"),
+        ("oidc_client_id", "--oidc-client-id"),
+        ("oidc_client_secret", "--oidc-client-secret"),
+        ("enforce_sso", "--enforce-sso"),
+    ):
+        value = getattr(args, dest, None)
+        if value is not None and value is not False:
+            sso_flags.append(flag)
+    if sso_flags:
+        sys.stderr.write(
+            "Error: agent-strace server has no SSO, so it refuses to start with "
+            f"{', '.join(sso_flags)}; to require authentication, "
+            "use --auth-key instead\n"
+        )
+        return 1
+
     port = getattr(args, "port", 4317)
     storage = getattr(args, "storage", None) or os.environ.get(
         "AGENT_STRACE_STORAGE", DEFAULT_TRACE_DIR
     )
-    host = getattr(args, "host", "0.0.0.0")
+    requested_host = getattr(args, "host", None)
     auth_key = (
         getattr(args, "auth_key", None)
         or os.environ.get("AGENT_STRACE_AUTH_KEY", "")
     ).strip()
     dashboard = getattr(args, "dashboard", False)
-    run_server(port=port, storage_dir=storage, host=host, auth_key=auth_key, dashboard=dashboard)
+    try:
+        host = resolve_server_host(
+            requested_host,
+            dashboard=dashboard,
+            auth_key=auth_key,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+    run_server(
+        port=port,
+        storage_dir=storage,
+        host=host,
+        auth_key=auth_key,
+        dashboard=dashboard,
+        allowed_hosts=getattr(args, "allow_host", None) or (),
+    )
     return 0

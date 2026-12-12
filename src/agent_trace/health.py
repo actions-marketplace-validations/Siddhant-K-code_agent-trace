@@ -12,17 +12,26 @@ import hashlib
 import json
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import resources
 from typing import Any, Sequence, TextIO
 
+from .agent_transcript_import import TRANSCRIPT_START_MODES
 from .backfill import hook_agent_names
 from .disclosure import count_redacted_events
+from .entire_checkpoint import ENTIRE_MODE, ENTIRE_PROVIDER
 from .evidence_health import (
     EvidenceHealthReasonKind,
     EvidenceHealthResult,
     EvidenceHealthStatus,
     assess_evidence_health,
+)
+from .external_evidence import (
+    NOT_GRADED,
+    ExternalEvidence,
+    ExternalEvidenceError,
+    external_from_args,
+    signal_lines,
 )
 from .hooks import (
     IMPLICIT_SESSION_SOURCE,
@@ -31,8 +40,14 @@ from .hooks import (
     REDACTION_ON,
     _PROVIDER_AGENT,
 )
-from .models import EventType, SessionMeta, TraceEvent
-from .store import TraceStore
+from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
+from .store import (
+    AmbiguousSessionPrefixError,
+    CorruptSessionMetaError,
+    InvalidSessionIDError,
+    RefusedSessionError,
+    TraceStore,
+)
 
 CAPTURE_MATRIX_RESOURCE = "capture_matrix.json"
 CAPTURE_MATRIX_SCHEMA_VERSION = 1
@@ -40,9 +55,11 @@ CAPTURE_MATRIX_SCHEMA_VERSION = 1
 REDACTION_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
+# Importer session_start modes that record the redaction mode they applied.
+_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE}
 _REDACTION_LABELS = {
-    REDACTION_ON: "on (recorded by the session start hook)",
-    REDACTION_OFF: "off (recorded by the session start hook)",
+    REDACTION_ON: "on (recorded at session start)",
+    REDACTION_OFF: "off (recorded at session start)",
     REDACTION_NOT_RECORDED: "not recorded (this trace does not show whether redaction was on)",
 }
 
@@ -57,7 +74,11 @@ _ENTRY_FIELDS = (
     "last_verified",
     "coverage",
 )
-_SOURCE_LABELS = {"hook_events": "hook events", "hook_metadata": "hook metadata"}
+_SOURCE_LABELS = {
+    "hook_events": "hook events",
+    "hook_metadata": "hook metadata",
+    "checkpoint_import": "Entire checkpoint import",
+}
 _FINALIZED_LABELS = {
     True: "yes",
     False: "no (active-session marker present)",
@@ -102,6 +123,7 @@ def load_capture_matrix() -> CaptureMatrix:
             and isinstance(entry.get("known_gaps"), list)
             and all(isinstance(gap, str) for gap in entry["known_gaps"])
             and _valid_event_types(entry.get("events_before_start", []))
+            and _valid_event_types(entry.get("results_without_requests", []))
         ):
             raise ValueError("capture matrix provider entry is malformed")
     return CaptureMatrix(
@@ -174,6 +196,10 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
     Sessions whose first hook was not SessionStart fall back to the metadata
     the hooks write for them. A name chosen with ``record --name``, the SDK or
     an importer is never used, because it does not identify a hook surface.
+
+    A session with no hook provider whose ``session_start`` was written by the
+    Entire checkpoint reader gets the ``entire`` entry. Its known gaps make
+    the session ``partial`` at best, so the marker can only lower a status.
     """
     providers = sorted({_AGENT_PROVIDER[name] for name in hook_agent_names(list(events))})
     if len(providers) > 1:
@@ -182,13 +208,59 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
         return ProviderEvidence(providers[0], "hook_events")
     if _implicit_hook_session(meta):
         return ProviderEvidence(_AGENT_PROVIDER[meta.agent_name], "hook_metadata")
+    if any(_is_entire_start(event) for event in events):
+        return ProviderEvidence(ENTIRE_PROVIDER, "checkpoint_import")
     return ProviderEvidence()
+
+
+def _is_entire_start(event: TraceEvent) -> bool:
+    return (
+        event.event_type == EventType.SESSION_START
+        and isinstance(event.data, dict)
+        and event.data.get("mode") == ENTIRE_MODE
+    )
+
+
+@dataclass(frozen=True)
+class DeclaredCapture:
+    """Capture-matrix declarations passed to evidence health."""
+
+    events_before_start: tuple[str, ...] = ()
+    results_without_requests: tuple[str, ...] = ()
+
+
+def declared_capture(
+    meta: SessionMeta,
+    events: Sequence[TraceEvent],
+) -> DeclaredCapture:
+    """Return what the hook provider's capture matrix entry declares.
+
+    The provider comes from hook-written evidence only, as in
+    :func:`detect_provider`. Only ``events_before_start`` and
+    ``results_without_requests`` are read from its entry. A trace with no
+    hook provider, a provider with no entry, and a matrix that cannot be
+    loaded all declare nothing.
+    """
+    provider = detect_provider(meta, events).provider
+    if not provider:
+        return DeclaredCapture()
+    try:
+        entry = load_capture_matrix().entry(provider)
+    except (OSError, ValueError):
+        return DeclaredCapture()
+    if entry is None:
+        return DeclaredCapture()
+    return DeclaredCapture(
+        events_before_start=tuple(entry.get("events_before_start", [])),
+        results_without_requests=tuple(entry.get("results_without_requests", [])),
+    )
 
 
 def _implicit_hook_session(meta: SessionMeta) -> bool:
     """Return True for metadata the hooks wrote because the first hook was not SessionStart."""
-    implicit_command = f"{meta.agent_name} ({IMPLICIT_SESSION_SOURCE})"
-    return meta.agent_name in _AGENT_PROVIDER and meta.command == implicit_command
+    agent_name = usable_text(meta.agent_name)
+    implicit_command = f"{agent_name} ({IMPLICIT_SESSION_SOURCE})"
+    return agent_name in _AGENT_PROVIDER and meta.command == implicit_command
 
 
 def _has_active_marker(store: TraceStore, session_id: str) -> bool:
@@ -216,11 +288,12 @@ def session_finalized_for(
 ) -> bool | None:
     """Return the ``session_finalized`` value passed to the core.
 
-    ``True`` when the metadata records an end time. ``False`` only when the
-    matrix says the provider captures ``session_end`` and a hook active-session
-    marker still names the session. Otherwise ``None`` (not known).
+    ``True`` when the metadata records a usable end time. ``False`` only when
+    the matrix says the provider captures ``session_end`` and a hook
+    active-session marker still names the session. Otherwise ``None`` (not
+    known).
     """
-    if meta.ended_at is not None:
+    if usable_time(meta.ended_at) is not None:
         return True
     if (
         entry is not None
@@ -284,7 +357,9 @@ class RedactionState:
 def _session_start_redaction(event: TraceEvent) -> str:
     data = event.data if isinstance(event.data, dict) else {}
     mode = data.get(REDACTION_MODE_KEY)
-    if mode in _RECORDED_REDACTION_MODES and hook_agent_names([event]):
+    if mode in _RECORDED_REDACTION_MODES and (
+        hook_agent_names([event]) or data.get("mode") in _RECORDING_IMPORT_MODES
+    ):
         return mode
     return REDACTION_NOT_RECORDED
 
@@ -292,11 +367,12 @@ def _session_start_redaction(event: TraceEvent) -> str:
 def redaction_state_for(meta: SessionMeta, events: Sequence[TraceEvent]) -> RedactionState:
     """Report redaction from what the trace records, without guessing the mode.
 
-    Only hooks record the mode, on each ``session_start`` they write. Older
-    traces and other capture paths read as ``not_recorded``. When the first
-    hook was not SessionStart and resume or compact kept that metadata, the
-    implicit start counts as ``not_recorded``. Zero redacted events does not
-    prove that redaction was on.
+    Hooks record the mode on each ``session_start`` they write, and so do
+    Copilot and Codex transcript imports, enrichment and the Entire checkpoint
+    reader. Older traces and other capture paths read as ``not_recorded``.
+    When the first hook was not SessionStart and resume or compact kept that
+    metadata, the implicit start counts as ``not_recorded``. Zero redacted
+    events does not prove that redaction was on.
     """
     starts = tuple(
         _session_start_redaction(event)
@@ -316,7 +392,7 @@ def redaction_state_for(meta: SessionMeta, events: Sequence[TraceEvent]) -> Reda
         mode=mode,
         session_start_modes=starts,
         redacted_event_count=count_redacted_events(events),
-        metadata_redacted=bool(meta.redacted),
+        metadata_redacted=meta.redacted is True,
     )
 
 
@@ -334,6 +410,7 @@ class HealthReport:
     note: str
     event_types: dict[str, int]
     redaction: RedactionState
+    external: ExternalEvidence | None = None
 
     @property
     def exit_code(self) -> int:
@@ -357,6 +434,8 @@ class HealthReport:
             "blind_spots": [spot.to_dict() for spot in self.blind_spots],
             "note": self.note or None,
         }
+        if self.external is not None:
+            payload["external"] = self.external.to_dict()
         return payload
 
 
@@ -381,6 +460,9 @@ def assess_session(
         session_finalized=finalized,
         allowed_pre_start_event_types=(
             entry.get("events_before_start", []) if entry is not None else ()
+        ),
+        allowed_unrequested_result_types=(
+            entry.get("results_without_requests", []) if entry is not None else ()
         ),
     )
     return HealthReport(
@@ -453,6 +535,16 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
         w("Capture matrix: no entry applied\n")
         w(f"Note: {report.note}\n")
     w(f"Matrix version: {report.matrix.version}\n")
+    if report.external is not None:
+        format_external_text(report.external, out)
+
+
+def format_external_text(external: ExternalEvidence, out: TextIO) -> None:
+    w = out.write
+    w(f"\nExternal evidence ({external.inputs()}):\n")
+    for line in signal_lines(external):
+        w(f"  - {line}\n")
+    w(f"  {NOT_GRADED}\n")
 
 
 def _resolve_session(store: TraceStore, requested: str | None) -> str | None:
@@ -462,6 +554,12 @@ def _resolve_session(store: TraceStore, requested: str | None) -> str | None:
         if store.session_exists(requested):
             return requested
         return store.find_session(requested)
+    except (
+        CorruptSessionMetaError,
+        AmbiguousSessionPrefixError,
+        InvalidSessionIDError,
+    ):
+        raise
     except ValueError:
         return None
 
@@ -487,11 +585,21 @@ def cmd_health(args: argparse.Namespace) -> int:
     try:
         meta = store.load_meta(session_id)
         events = store.load_events(session_id)
+    except (CorruptSessionMetaError, RefusedSessionError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
     except (OSError, ValueError, TypeError, KeyError) as exc:
         sys.stderr.write(f"Could not read session {session_id}: {exc}\n")
         return 1
 
     report = assess_session(store, session_id, meta, events, matrix)
+    try:
+        external = external_from_args(args)
+    except ExternalEvidenceError as exc:
+        sys.stderr.write(f"health: {exc}\n")
+        return 2
+    if external is not None:
+        report = replace(report, external=external)
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:

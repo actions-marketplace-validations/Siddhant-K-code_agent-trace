@@ -8,15 +8,15 @@ covers exactly the files read/written and commands run. The output is a valid
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from .event_data import require_object_event_data
-from .models import EventType, TraceEvent
+from .event_data import object_field, require_object_event_data, str_field
+from .inert import inert
+from .models import EventType
 from .store import TraceStore
 
 
@@ -138,8 +138,8 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
     for event in events:
         if event.event_type != EventType.TOOL_CALL:
             continue
-        name = event.data.get("tool_name", "").lower()
-        args = event.data.get("arguments", {}) or {}
+        name = str_field(event.data, "tool_name", "").lower()
+        args = object_field(event.data, "arguments", {}) or {}
 
         if name in ("read", "view", "grep", "glob"):
             path = str(
@@ -248,6 +248,11 @@ def format_suggestion(
     out: TextIO = sys.stdout,
     dry_run: bool = False,
 ) -> None:
+    """Write a human-readable policy suggestion to *out*.
+
+    Each pattern and host goes through inert(), so an escape code or a line
+    break from a trace shows as text. The dry-run JSON escapes them already.
+    """
     w = out.write
     n = len(suggestion.session_ids)
     w(f"\nPolicy suggestion from {n} session{'s' if n != 1 else ''}:\n\n")
@@ -255,25 +260,25 @@ def format_suggestion(
     if suggestion.file_read_patterns:
         w("  Files read (allow):\n")
         for p in suggestion.file_read_patterns:
-            w(f"    {p}\n")
+            w(f"    {inert(p)}\n")
         w("\n")
 
     if suggestion.file_write_patterns:
         w("  Files written (allow):\n")
         for p in suggestion.file_write_patterns:
-            w(f"    {p}\n")
+            w(f"    {inert(p)}\n")
         w("\n")
 
     if suggestion.cmd_patterns:
         w("  Commands (allow):\n")
         for p in suggestion.cmd_patterns:
-            w(f"    {p}\n")
+            w(f"    {inert(p)}\n")
         w("\n")
 
     if suggestion.network_hosts:
         w("  Network hosts (allow):\n")
         for h in sorted(set(suggestion.network_hosts)):
-            w(f"    {h}\n")
+            w(f"    {inert(h)}\n")
         w("\n")
 
     if dry_run:
@@ -322,6 +327,6 @@ def cmd_policy(args: argparse.Namespace) -> int:
 
     policy_dict = render_policy_json(suggestion)
     out_path = Path(output_path)
-    out_path.write_text(json.dumps(policy_dict, indent=2) + "\n")
+    out_path.write_text(json.dumps(policy_dict, indent=2) + "\n", newline="\n")
     sys.stdout.write(f"Policy written to {out_path}\n")
     return 0

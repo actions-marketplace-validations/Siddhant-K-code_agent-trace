@@ -1,56 +1,136 @@
 name: Publish VS Code Extension
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "vscode-v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Extension tag to publish (e.g. vscode-v0.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-vscode-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    runs-on: namespace-profile-siddhant-khare
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.target.outputs.commit }}
+    env:
+      PUBLISH_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     defaults:
       run:
         working-directory: vscode-extension
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PUBLISH_TAG }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            vscode-extension/package-lock.json
+            .github/vscode-publish-tools/package-lock.json
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Resize icon to 128x128
+      - name: Lint extension
+        run: npm run lint
+
+      - name: Compile and test extension
+        run: npm test
+
+      # vsce and ovsx come from a lockfile. --ignore-scripts skips the
+      # postinstall of @vscode/vsce-sign, which only installs the binary for
+      # the signing options; this workflow passes none of them.
+      - name: Install packaging tool
+        working-directory: .github/vscode-publish-tools
         run: |
-          npm install sharp
-          node -e "require('sharp')('../Agent trace.png').resize(128,128,{fit:'cover'}).png().toFile('icon.png').then(()=>console.log('done')).catch(e=>{console.error(e);process.exit(1);})"
+          npm ci --ignore-scripts
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
-      - name: Install vsce
-        run: npm install -g @vscode/vsce
+      - name: Verify publish target
+        id: target
+        run: |
+          COMMIT=$(git rev-parse HEAD)
+          test "$COMMIT" = "$(git rev-parse "${PUBLISH_TAG}^{commit}")"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          VERSION=$(node -p "require('./package.json').version")
+          LOCK_VERSION=$(node -p "require('./package-lock.json').version")
+          LOCK_ROOT_VERSION=$(node -p "require('./package-lock.json').packages[''].version")
+          test "$VERSION" = "$LOCK_VERSION"
+          test "$VERSION" = "$LOCK_ROOT_VERSION"
+          test "$PUBLISH_TAG" = "vscode-v$VERSION"
 
-      # vscode:prepublish runs `tsc` automatically before packaging
+      # vscode:prepublish runs `tsc` automatically before packaging.
       - name: Package extension
         run: vsce package --out agent-strace.vsix
 
       - name: Upload VSIX artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agent-strace-vsix
           path: vscode-extension/agent-strace.vsix
+          if-no-files-found: error
 
+  # Only this job can request OIDC tokens. It checks out nothing but the
+  # locked publishing tools, from the commit the build job verified, and never
+  # installs extension dependencies or runs install scripts. It publishes the
+  # VSIX built above.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: vscode-publish
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out publishing tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: .github/vscode-publish-tools
+          sparse-checkout-cone-mode: false
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-strace-vsix
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Install publishing tools
+        working-directory: .github/vscode-publish-tools
+        run: |
+          npm ci --ignore-scripts
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+
+      # Marketplace Trusted Publishing: exchanges the GitHub OIDC token for a
+      # Marketplace credential that expires within 15 minutes.
       - name: Publish to VS Code Marketplace
-        run: vsce publish --packagePath agent-strace.vsix --pat ${{ secrets.VSCE_PAT }}
-        continue-on-error: true
+        run: vsce publish --oidc --packagePath agent-strace.vsix --skip-duplicate
 
-      - name: Install ovsx
-        run: npm install -g ovsx
-
-      - name: Create Open VSX namespace
-        run: ovsx create-namespace Siddhant-K-code --pat ${{ secrets.OVSX_PAT }}
-        continue-on-error: true
-
+      # Open VSX Trusted Publishing. --trusted-publishing fails instead of
+      # falling back. A registry token in the environment would take
+      # precedence, so none is passed.
       - name: Publish to Open VSX Registry
-        run: ovsx publish agent-strace.vsix --pat ${{ secrets.OVSX_PAT }} --skip-duplicate
+        run: ovsx publish agent-strace.vsix --trusted-publishing --skip-duplicate

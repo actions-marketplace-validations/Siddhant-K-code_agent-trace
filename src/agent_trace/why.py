@@ -20,7 +20,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TextIO
 
-from .event_data import require_object_event_data
+from .event_data import (
+    event_id_of,
+    object_field,
+    parent_id_of,
+    require_object_event_data,
+    str_field,
+)
+from .inert import inert
 from .models import EventType, TraceEvent
 from .store import TraceStore
 
@@ -97,7 +104,7 @@ def build_causal_chain(events: list[TraceEvent], target_index: int) -> CausalCha
 
     # Index events by event_id for parent_id lookups
     by_id: dict[str, tuple[int, TraceEvent]] = {
-        e.event_id: (i, e) for i, e in enumerate(events)
+        event_id_of(e): (i, e) for i, e in enumerate(events)
     }
 
     visited: set[int] = set()
@@ -115,8 +122,9 @@ def build_causal_chain(events: list[TraceEvent], target_index: int) -> CausalCha
             return
 
         # 1. Follow parent_id link (tool_result → tool_call, llm_response → llm_request)
-        if event.parent_id and event.parent_id in by_id:
-            parent_idx, parent_event = by_id[event.parent_id]
+        parent_id = parent_id_of(event)
+        if parent_id and parent_id in by_id:
+            parent_idx, parent_event = by_id[parent_id]
             _walk(parent_idx, f"← parent of #{idx + 1}")
             return
 
@@ -139,11 +147,12 @@ def build_causal_chain(events: list[TraceEvent], target_index: int) -> CausalCha
                 if causing_idx >= 0 and events[causing_idx].event_type == EventType.TOOL_CALL:
                     causing = _data(events[causing_idx])
                     target = _data(event)
-                    same_tool = causing.get("tool_name", "") == target.get("tool_name", "")
+                    causing_tool = str_field(causing, "tool_name", "")
+                    same_tool = causing_tool == str_field(target, "tool_name", "")
                     # For Bash, also require the same command string
-                    causing_args = causing.get("arguments", {}) or {}
-                    target_args = target.get("arguments", {}) or {}
-                    if same_tool and causing.get("tool_name", "").lower() == "bash":
+                    causing_args = object_field(causing, "arguments", {}) or {}
+                    target_args = object_field(target, "arguments", {}) or {}
+                    if same_tool and causing_tool.lower() == "bash":
                         same_cmd = causing_args.get("command", "") == target_args.get("command", "")
                         if same_cmd:
                             _walk(prev_idx, f"retry after error at #{prev_idx + 1}")
@@ -170,7 +179,7 @@ def build_causal_chain(events: list[TraceEvent], target_index: int) -> CausalCha
             # Write tool calls (Write/Edit) via tool_call event type
             if (prev.event_type in (EventType.TOOL_CALL, EventType.FILE_READ)
                     and event.event_type == EventType.TOOL_CALL):
-                tool = _data(event).get("tool_name", "").lower()
+                tool = str_field(_data(event), "tool_name", "").lower()
                 if tool in ("write", "edit", "create"):
                     prev_paths = _event_paths(prev)
                     if target_paths & prev_paths:
@@ -202,6 +211,12 @@ def build_causal_chain(events: list[TraceEvent], target_index: int) -> CausalCha
 # ---------------------------------------------------------------------------
 
 def _event_summary(event: TraceEvent, index: int) -> str:
+    """Return one line that describes *event*.
+
+    Each value from the trace goes through inert(), so an escape code or a
+    line break in it shows as text. In free text, such as a prompt or a tool
+    result, each run of whitespace becomes one space first.
+    """
     etype = event.event_type.value
     data = event.data
 
@@ -211,30 +226,36 @@ def _event_summary(event: TraceEvent, index: int) -> str:
         detail = ""
         if isinstance(args, dict):
             if "command" in args:
-                detail = f"  $ {str(args['command'])[:60]}"
+                detail = f"  $ {inert(str(args['command'])[:60])}"
             elif "file_path" in args:
-                detail = f"  {args['file_path']}"
-        return f"#{index + 1:>3}  tool_call: {name}{detail}"
+                detail = f"  {inert(args['file_path'])}"
+        return f"#{index + 1:>3}  tool_call: {inert(name)}{detail}"
 
     if event.event_type == EventType.TOOL_RESULT:
-        preview = _result_text(data)[:60]
+        read_meta = data.get("read")
+        if isinstance(read_meta, dict):
+            from .read_context import format_read_summary
+
+            return f"#{index + 1:>3}  tool_result: {inert(format_read_summary(read_meta))}"
+        preview = inert(" ".join(_result_text(data).split())[:60])
         return f"#{index + 1:>3}  tool_result: {preview}"
 
     if event.event_type == EventType.ERROR:
-        msg = (data.get("message", "") or data.get("error", ""))[:60]
+        msg = str_field(data, "message", "") or str_field(data, "error", "")
+        msg = inert(" ".join(msg.split())[:60])
         return f"#{index + 1:>3}  error: {msg}"
 
     if event.event_type == EventType.USER_PROMPT:
-        prompt = data.get("prompt", "")[:60]
+        prompt = inert(" ".join(str_field(data, "prompt", "").split())[:60])
         return f"#{index + 1:>3}  user_prompt: \"{prompt}\""
 
     if event.event_type == EventType.ASSISTANT_RESPONSE:
-        text = data.get("text", "")[:60]
+        text = inert(" ".join(str_field(data, "text", "").split())[:60])
         return f"#{index + 1:>3}  assistant_response: \"{text}\""
 
     if event.event_type in (EventType.FILE_READ, EventType.FILE_WRITE):
         uri = data.get("uri", data.get("file_path", ""))
-        return f"#{index + 1:>3}  {etype}: {uri}"
+        return f"#{index + 1:>3}  {etype}: {inert(uri)}"
 
     return f"#{index + 1:>3}  {etype}"
 
@@ -269,7 +290,9 @@ def format_why(
     """Write the causal chain.
 
     Raises NonObjectEventDataError before writing anything when a summarized
-    event's data is not an object.
+    event's data is not an object. Each value from the trace and each link
+    reason goes through inert(), so an escape code or a line break in it
+    shows as text.
     """
     require_object_event_data(
         events,
@@ -295,7 +318,7 @@ def format_why(
         prefix = "  " + ("← " if i > 0 else "  ")
         w(f"{prefix}{_event_summary(link.event, link.event_index)}\n")
         if i < len(chain.links) - 1 and link.reason:
-            w(f"       ({link.reason})\n")
+            w(f"       ({inert(' '.join(link.reason.split()))})\n")
 
     w("\n")
 

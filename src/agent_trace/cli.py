@@ -2,7 +2,7 @@
 
 Usage:
     agent-strace record [--no-redact] -- <server-command> [args...]
-    agent-strace record-http [--no-redact] --url <remote-url> [--port <local-port>]
+    agent-strace record-http [--no-redact] --url <remote-url> [--port <local-port>] [--ca-file <file>] [--allow-host <name>]
     agent-strace setup [--no-redact] [--global]
     agent-strace hook <event>
     agent-strace replay [session-id]
@@ -16,38 +16,65 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import shlex
+import shutil
 import sys
 import time
 from pathlib import Path
+from typing import TextIO
 
 from . import __version__
 from .store import default_trace_dir
-from .setup_verify import verify_claude_setup, verify_codex_setup
-from .hooks import hook_main
+from .setup_verify import (
+    CodexPlugin,
+    codex_has_agenttrace_hooks,
+    codex_hooks_cleanup,
+    codex_plugin_remove_commands,
+    find_codex_plugins,
+    find_copilot_plugins,
+    verify_claude_managed,
+    verify_claude_setup,
+    verify_codex_setup,
+    verify_copilot_managed,
+)
+from .live_verify import (
+    LiveCaptureError,
+    format_live_capture_text,
+    inspect_live_capture,
+    live_capture_failure_diagnostic,
+)
+from .entry import HOOK_PROVIDERS
+from .hooks import METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
 from .mcp_server import cmd_mcp
 from .annotate import cmd_annotate
-from .approval import cmd_approval
+from .approval import APPROVAL_STATES, cmd_approval
 from .rbac import cmd_rbac
 from .iac import cmd_apply, cmd_config_diff
 from .sso import cmd_auth
-from .baseline import cmd_baseline
-from .compliance import cmd_audit_readiness, cmd_compliance, cmd_export_eu_ai_act, cmd_verify_export
+from .baseline import _mean, cmd_baseline
+from .compliance import (
+    _parse_time_bound,
+    cmd_audit_readiness,
+    cmd_compliance,
+    cmd_export_eu_ai_act,
+    cmd_verify_export,
+)
 from .compliance_report import cmd_compliance_report
 from .drift import cmd_drift, cmd_fingerprint
 from .identity import cmd_identity
 from .workspace import cmd_workspace
-from .langfuse_export import cmd_export_scores
+from .langfuse_export import SINCE_DAYS_FORM, cmd_export_scores, parse_since_days
 from .oncall import cmd_oncall
 from .optimize import cmd_optimize
 from .freshness import cmd_freshness
 from .standup import cmd_standup
 from .audit import cmd_audit, verify_chain
 from .cost import PRICING, cmd_cost
-from .cognitive_debt import cmd_cognitive_debt
+from .cognitive_debt import CognitiveDebtInputError, cmd_cognitive_debt
 from .context_score import cmd_context_score
 from .skills import cmd_skills
 from .skills_eval import DEFAULT_RUNS as _SKILLS_EVAL_DEFAULT_RUNS
@@ -69,14 +96,26 @@ from .policy_backtest import (
     cmd_policy_diff,
 )
 from .pr_comment import cmd_pr_comment
+from .disclosure_check import add_disclosure_arguments as add_review_disclosure_arguments
+from .reviewability import add_artifact_arguments as add_review_artifact_arguments
+from .reviewability import add_ci_arguments as add_review_ci_arguments
+from .reviewability import add_coverage_arguments as add_review_coverage_arguments
+from .reviewability import add_link_arguments as add_review_link_arguments
+from .reviewability import add_threshold_arguments as add_review_threshold_arguments
+from .reviewability import cmd_review
+from .review_gate import add_gate_arguments as add_review_gate_arguments
 from .postmortem import cmd_postmortem
-from .project_budget import enforce_new_session_budget, load_project_budget_config
+from .project_budget import (
+    ProjectBudgetConfigError,
+    enforce_new_session_budget,
+    load_project_budget_config,
+)
 from .share import cmd_share
 from .assignment import cmd_score
 from .token_budget import cmd_token_budget
 from . import telemetry as _product_telemetry
 from .anonymize import cmd_anonymize_export
-from .integrations import detect_and_instrument, _INTEGRATIONS
+from .integrations import _INTEGRATIONS
 from .budget_report import cmd_budget_report
 from .team_report import cmd_team_report
 from .org_report import cmd_org_report
@@ -91,15 +130,43 @@ from .mcp_scan import cmd_mcp_scan
 from .retention import cmd_retention
 from .backfill import cmd_backfill_meta
 from .health import cmd_health
+from .external_evidence import add_external_arguments
+from .review_note import NOTES_REF, add_note_arguments, cmd_verify_note
 from .sample import cmd_sample
-from .server import cmd_server
+from .server import allowed_host_name, cmd_server
+from .validation import cmd_validate
 from .watch import cmd_watch
 from .why import cmd_why
-from .event_data import NonObjectEventDataError, require_object_event_data
-from .models import EventType, SessionMeta, TraceEvent
+from .event_data import (
+    NonObjectEventDataError,
+    UnusableTenantError,
+    UnusableTimestampError,
+    duration_ms_of,
+    event_id_of,
+    parent_id_of,
+    require_object_event_data,
+    require_otlp_session_times,
+    require_otlp_timestamps,
+    require_usable_session_times,
+    require_usable_tenant,
+    require_usable_timestamps,
+    str_field,
+)
+from .failures import llm_failure, session_errors
+from .http_post import parse_header, url_problem
+from .inert import escape_surrogates, inert
+from .models import EventType, SessionMeta, TraceEvent, usable_count
+from .otlp_proto import PROTOCOL_JSON, resolve_protocol
 from .proxy import MCPProxy
 from .replay import format_event, format_summary, list_sessions, replay_session
-from .store import TraceStore
+from .review_hint import maybe_print_review_hint
+from .store import (
+    AmbiguousSessionPrefixError,
+    CorruptSessionMetaError,
+    InvalidSessionIDError,
+    RefusedSessionError,
+    TraceStore,
+)
 from .subagent import (
     cmd_replay_tree,
     cmd_stats_tree,
@@ -107,7 +174,6 @@ from .subagent import (
     in_session_subagents,
     short_agent_id,
 )
-from .why import cmd_why
 
 
 def _print_live_event(event: TraceEvent) -> None:
@@ -133,11 +199,19 @@ def _parent_session_id(args: argparse.Namespace) -> str:
     )
 
 
-def _resolve_parent_session_id(store: TraceStore, args: argparse.Namespace) -> str:
+def _resolve_parent_session_id(store: TraceStore, args: argparse.Namespace) -> str | None:
+    """Return the parent's full session ID, or "" when no parent is given.
+
+    When no session matches, print one line and return None. The caller
+    then exits before it creates a session.
+    """
     raw = _parent_session_id(args)
     if not raw:
         return ""
-    return store.find_session(raw) or raw
+    found = store.find_session(raw)
+    if found is None:
+        sys.stderr.write(f"Parent session not found: {raw}\n")
+    return found
 
 
 def _parent_event_id() -> str:
@@ -149,26 +223,38 @@ def _parent_depth(store: TraceStore, parent_session_id: str) -> int:
         return 0
     try:
         parent_meta = store.load_meta(parent_session_id)
-        return parent_meta.depth + 1
+        return usable_count(parent_meta.depth) + 1
     except Exception:
         return 1
 
 
 def cmd_record(args: argparse.Namespace) -> int:
     """Record an MCP server session."""
+    server_cmd = args.server_cmd
+    # Strip leading '--' separator added by argparse REMAINDER
+    if server_cmd and server_cmd[0] == "--":
+        server_cmd = server_cmd[1:]
+    if not server_cmd:
+        sys.stderr.write("agent-strace: record needs a server command, as in: record -- <command>\n")
+        return 2
+
+    # Read the budget before the store is opened: a budget config that
+    # cannot be used is refused, and nothing is written, not even the trace
+    # directory's .gitignore.
+    try:
+        budget_config = load_project_budget_config()
+    except ProjectBudgetConfigError as exc:
+        sys.stderr.write(f"agent-strace: {exc}\n")
+        return 1
     store = TraceStore(args.trace_dir, redact=_redact_setting(args))
-    budget_config = load_project_budget_config()
     if budget_config.enabled and not enforce_new_session_budget(
         store, budget_config, sys.stderr
     ):
         return 1
 
-    server_cmd = args.server_cmd
-    # Strip leading '--' separator added by argparse REMAINDER
-    if server_cmd and server_cmd[0] == "--":
-        server_cmd = server_cmd[1:]
-
     parent_session_id = _resolve_parent_session_id(store, args)
+    if parent_session_id is None:
+        return 1
     meta = SessionMeta(
         agent_name=args.name or "",
         command=" ".join(server_cmd),
@@ -176,28 +262,17 @@ def cmd_record(args: argparse.Namespace) -> int:
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
     )
-    store.create_session(meta)
 
-    if not args.quiet:
-        sys.stderr.write(
-            f"agent-strace: recording session {meta.session_id}\n"
-            f"agent-strace: command: {' '.join(server_cmd)}\n"
-        )
+    def start() -> None:
+        store.create_session(meta)
+        if not args.quiet:
+            sys.stderr.write(
+                f"agent-strace: recording session {meta.session_id}\n"
+                f"agent-strace: command: {' '.join(server_cmd)}\n"
+            )
 
-    on_event = _print_live_event if args.verbose else None
-
-    proxy = MCPProxy(
-        server_command=server_cmd,
-        store=store,
-        session_meta=meta,
-        on_event=on_event,
-        redact=args.redact,
-    )
-
-    returncode = proxy.run()
-
-    if not args.quiet:
-        sys.stderr.write(
+    def summary(meta: SessionMeta) -> str:
+        return (
             f"\nagent-strace: session {meta.session_id} complete\n"
             f"agent-strace: {meta.tool_calls} tool calls, "
             f"{meta.llm_requests} llm requests, "
@@ -205,19 +280,41 @@ def cmd_record(args: argparse.Namespace) -> int:
             f"agent-strace: replay with: agent-trace replay {meta.session_id}\n"
         )
 
-    return returncode
+    # The proxy writes these to the agent's stderr, never after session_end.
+    proxy = MCPProxy(
+        server_command=server_cmd,
+        store=store,
+        session_meta=meta,
+        redact=args.redact,
+        summary=None if args.quiet else summary,
+    )
+    if args.verbose:
+        proxy.on_event = lambda event: proxy.notice(f"\r{format_event(event)}\n")
+
+    # The session is created once the stop signal handlers are in, so a stop
+    # signal never leaves it without an end.
+    return proxy.run(prepare=start)
 
 
 def cmd_record_http(args: argparse.Namespace) -> int:
     """Record a remote MCP server session over HTTP/SSE."""
+    # Read the budget before the store is opened: a budget config that
+    # cannot be used is refused, and nothing is written, not even the trace
+    # directory's .gitignore.
+    try:
+        budget_config = load_project_budget_config()
+    except ProjectBudgetConfigError as exc:
+        sys.stderr.write(f"agent-strace: {exc}\n")
+        return 1
     store = TraceStore(args.trace_dir, redact=_redact_setting(args))
-    budget_config = load_project_budget_config()
     if budget_config.enabled and not enforce_new_session_budget(
         store, budget_config, sys.stderr
     ):
         return 1
 
     parent_session_id = _resolve_parent_session_id(store, args)
+    if parent_session_id is None:
+        return 1
     meta = SessionMeta(
         agent_name=args.name or "",
         command=f"http-proxy -> {args.url}",
@@ -225,6 +322,24 @@ def cmd_record_http(args: argparse.Namespace) -> int:
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
     )
+
+    on_event = _print_live_event if args.verbose else None
+
+    try:
+        proxy = HTTPProxyServer(
+            remote_url=args.url,
+            local_port=args.port,
+            store=store,
+            session_meta=meta,
+            on_event=on_event,
+            redact=args.redact,
+            ca_file=args.ca_file or "",
+            allowed_hosts=args.allow_host or (),
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"record-http: {exc}\n")
+        return 2
+
     store.create_session(meta)
 
     if not args.quiet:
@@ -232,17 +347,6 @@ def cmd_record_http(args: argparse.Namespace) -> int:
             f"agent-strace: recording HTTP session {meta.session_id}\n"
             f"agent-strace: proxying http://127.0.0.1:{args.port} -> {args.url}\n"
         )
-
-    on_event = _print_live_event if args.verbose else None
-
-    proxy = HTTPProxyServer(
-        remote_url=args.url,
-        local_port=args.port,
-        store=store,
-        session_meta=meta,
-        on_event=on_event,
-        redact=args.redact,
-    )
 
     proxy.run()
 
@@ -296,7 +400,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
     diff_session_id = getattr(args, "diff", "") or ""
     if diff_session_id:
         from .replay import replay_to_html_diff
-        diff_full = store.find_session(diff_session_id) or diff_session_id
+        diff_full = store.find_session(diff_session_id)
+        if diff_full is None:
+            sys.stderr.write(f"Session not found: {diff_session_id}\n")
+            return 1
         output_path = getattr(args, "output", "") or \
             f"diff-{session_id[:8]}-vs-{diff_full[:8]}.html"
         replay_to_html_diff(store, session_id, diff_full, output_path=output_path)
@@ -308,6 +415,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         output_path = getattr(args, "output", "") or f"session-{session_id[:12]}.html"
         replay_to_html(store, session_id, output_path=output_path)
         sys.stdout.write(f"HTML replay written to {output_path}\n")
+        maybe_print_review_hint(store, session_id, args.trace_dir)
         return 0
 
     replay_session(
@@ -318,6 +426,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         live=args.live,
         limit=getattr(args, "limit", None),
     )
+    maybe_print_review_hint(store, session_id, args.trace_dir)
     return 0
 
 
@@ -361,8 +470,396 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+# Export formats whose --endpoint POSTs the spans to an OTLP/HTTP collector.
+_ENDPOINT_FORMATS = ("otlp", "otlp-genai", "temporal")
+
+
+def _export_endpoint_not_used(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore --endpoint with these flags, or None.
+
+    The checks follow cmd_export's routing, and each line names the flag to
+    use instead.
+    """
+    backend = getattr(args, "backend", None)
+    if backend == "otlp":
+        return "--endpoint is not used with --backend otlp; use --otlp-endpoint"
+    if backend:
+        return "--endpoint is not used with --backend langfuse; use --langfuse-host"
+    for flag in ("scores", "metrics"):
+        # Without --backend these send to Langfuse.
+        if getattr(args, flag, False):
+            return (
+                f"--endpoint is not used with --{flag}; "
+                "use --langfuse-host, or --otlp-endpoint with --backend otlp"
+            )
+    if getattr(args, "anonymize", False):
+        return "--endpoint is not used with --anonymize, which only writes a file; use --output"
+    fmt = getattr(args, "format", "json")
+    if fmt not in _ENDPOINT_FORMATS:
+        return (
+            f"--endpoint is not used with --format {fmt}; "
+            "use --format otlp, otlp-genai or temporal"
+        )
+    return None
+
+
+def _export_include_subagents_not_used(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore --include-subagents, or None."""
+    if not getattr(args, "include_subagents", False):
+        return None
+    for flag in ("scores", "metrics", "backend", "anonymize"):
+        if getattr(args, flag, None):
+            return (
+                f"--include-subagents is not used with --{flag}; "
+                "it exports one OTLP trace with --format otlp or otlp-genai"
+            )
+    fmt = getattr(args, "format", "json")
+    if fmt not in ("otlp", "otlp-genai"):
+        return (
+            f"--include-subagents is not used with --format {fmt}; "
+            "use --format otlp or otlp-genai"
+        )
+    return None
+
+
+def _export_endpoint_checks(args: argparse.Namespace) -> tuple[dict[str, str], str | None]:
+    """Check export's --endpoint and --header values.
+
+    Returns the headers to send and the refusal line, which is None when
+    export may go on. --header is checked only when --endpoint is given. A
+    line never repeats any part of a value, because the URL and the headers
+    can carry tokens.
+    """
+    endpoint = getattr(args, "endpoint", None)
+    if endpoint is None:
+        return {}, None
+    problem = _export_endpoint_not_used(args)
+    if problem:
+        return {}, problem
+    if not endpoint.strip():
+        return {}, "invalid --endpoint value: it is empty"
+    problem = url_problem(endpoint)
+    if problem:
+        return {}, f"invalid --endpoint value: {problem}"
+    headers: dict[str, str] = {}
+    positions: dict[str, int] = {}
+    for position, header in enumerate(getattr(args, "header", None) or [], start=1):
+        try:
+            name, value = parse_header(header)
+        except ValueError as exc:
+            return {}, f"invalid --header {position}: {exc}"
+        first = positions.setdefault(name.lower(), position)
+        if first != position:
+            return {}, (
+                f"invalid --header {position}: it has the same name as "
+                f"--header {first} (names ignore case)"
+            )
+        headers[name] = value
+    return headers, None
+
+
+def _export_protocol(args: argparse.Namespace) -> tuple[str, str | None]:
+    """Return the OTLP/HTTP protocol for --endpoint and the refusal line.
+
+    --protocol wins, then OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, then
+    OTEL_EXPORTER_OTLP_PROTOCOL, then http/json. The variables are read only
+    with --endpoint: OTLP files are always JSON.
+    """
+    flag = getattr(args, "protocol", None)
+    if getattr(args, "endpoint", None) is None:
+        if flag is not None:
+            return PROTOCOL_JSON, (
+                "--protocol is used only with --endpoint; OTLP files are always JSON"
+            )
+        return PROTOCOL_JSON, None
+    try:
+        return resolve_protocol(flag, os.environ), None
+    except ValueError as exc:
+        return PROTOCOL_JSON, str(exc)
+
+
+def _export_agent_id(args: argparse.Namespace) -> tuple[str, str | None]:
+    """Return the gen_ai.agent.id export sends and the refusal line.
+
+    --agent-id wins, then AGENT_STRACE_AGENT_ID. The variable is read only
+    when export sends OTLP spans; elsewhere it is ignored and the flag is
+    refused.
+    """
+    from .otlp import resolve_agent_id
+
+    flag = getattr(args, "agent_id", None)
+    for name in ("scores", "metrics", "backend", "anonymize"):
+        if getattr(args, name, None):
+            if flag is None:
+                return "", None
+            return "", (
+                f"--agent-id is not used with --{name}; "
+                "use --format otlp, otlp-genai or temporal"
+            )
+    fmt = getattr(args, "format", "json")
+    if fmt not in _ENDPOINT_FORMATS:
+        if flag is None:
+            return "", None
+        return "", (
+            f"--agent-id is not used with --format {fmt}; "
+            "use --format otlp, otlp-genai or temporal"
+        )
+    try:
+        return resolve_agent_id(flag, os.environ), None
+    except ValueError as exc:
+        return "", str(exc)
+
+
+# The default _parse_time_bound returns when it cannot read a value.
+_UNREAD_TIME_BOUND = object()
+
+_TIME_BOUND_FORM = (
+    "use a duration such as 7d or 12h, a date such as 2026-03-31, "
+    "a time such as 2026-03-31T12:00:00Z, or Unix seconds"
+)
+
+
+def _readable_time_bound(value: str) -> float | None:
+    """Return the time --format eu-ai-act --all reads from *value*, or None.
+
+    None means select_sessions cannot read the value, so it would drop the
+    bound or fail, or that the time is not finite.
+    """
+    try:
+        bound = _parse_time_bound(value, _UNREAD_TIME_BOUND)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if bound is _UNREAD_TIME_BOUND or not math.isfinite(bound):
+        return None
+    return bound
+
+
+def _export_window_problem(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore or cannot read --all, --since or --until.
+
+    The checks follow cmd_export's routing. --scores, --metrics and --backend
+    read only --since, as a number of days, and only without a session ID.
+    --format eu-ai-act reads --since and --until only with --all, and then no
+    session ID. Every other path exports one session and reads none of the
+    three. An empty --since or --until counts as given. A line never repeats
+    a value.
+    """
+    every = bool(getattr(args, "all", False))
+    since = getattr(args, "since", None)
+    until = getattr(args, "until", None)
+    if not every and since is None and until is None:
+        return None
+    session_id = getattr(args, "session_id", None)
+
+    for flag in ("scores", "metrics", "backend"):
+        if getattr(args, flag, None):
+            path = f"--{flag}"
+            days = "use --since Nd for the last N days"
+            if every:
+                return f"--all is not used with {path}; {days}"
+            if since is not None and session_id:
+                return (
+                    f"--since is not used with {path} and a session ID; "
+                    "drop the session ID for the last N days"
+                )
+            if until is not None:
+                return f"--until is not used with {path}; {days}"
+            if parse_since_days(since) is None:
+                return f"invalid --since value: with {path}, {SINCE_DAYS_FORM}"
+            return None
+
+    fmt = getattr(args, "format", "json")
+    if getattr(args, "anonymize", False) or fmt != "eu-ai-act":
+        flag = "--all" if every else "--since" if since is not None else "--until"
+        if getattr(args, "anonymize", False):
+            path, instead = "--anonymize", "use --format eu-ai-act --all without --anonymize"
+        else:
+            path, instead = f"--format {fmt}", "use --format eu-ai-act --all"
+        exports = (
+            "one session and its subagents"
+            if getattr(args, "include_subagents", False) else "one session"
+        )
+        return f"{flag} is not used with {path}, which exports {exports}; {instead}"
+
+    if every and session_id:
+        return (
+            "a session ID is not used with --format eu-ai-act --all; drop it to export "
+            "the sessions in the window, or drop --all to export that session"
+        )
+    bounds = (("--since", since), ("--until", until))
+    for flag, value in bounds:
+        if value is not None and not every:
+            add = "add --all and drop the session ID" if session_id else "add --all"
+            return (
+                f"{flag} is not used with --format eu-ai-act without --all; "
+                f"{add} to export the sessions in the window"
+            )
+    for flag, value in bounds:
+        if value is not None and _readable_time_bound(value) is None:
+            return f"invalid {flag} value: with --format eu-ai-act --all, {_TIME_BOUND_FORM}"
+    return None
+
+
+def _write_events(out: TextIO, fmt: str, events: list[TraceEvent]) -> None:
+    """Write *events* to *out* as json, csv or ndjson."""
+    if fmt == "json":
+        output = [json.loads(e.to_json()) for e in events]
+        out.write(json.dumps(output, indent=2) + "\n")
+    elif fmt == "csv":
+        writer = csv.writer(out)
+        writer.writerow(["timestamp", "event_type", "event_id", "parent_id", "duration_ms", "data"])
+        for e in events:
+            # json.dumps escapes a lone surrogate in the data. The other
+            # cells hold stored strings as they are, so escape it there.
+            writer.writerow([escape_surrogates(cell) for cell in (
+                e.timestamp,
+                e.event_type.value,
+                e.event_id,
+                e.parent_id,
+                e.duration_ms or "",
+                json.dumps(e.data),
+            )])
+    else:
+        for e in events:
+            out.write(e.to_json() + "\n")
+
+
+def _export_otlp_tree(
+    args: argparse.Namespace,
+    store: TraceStore,
+    session_id: str,
+    headers: dict[str, str],
+    protocol: str = PROTOCOL_JSON,
+    agent_id: str = "",
+) -> int:
+    """Export a session and its subagent sessions as one OTLP trace."""
+    from .otlp import (
+        OTLP_GENAI_TIMESTAMP_EVENT_TYPES,
+        OTLP_TIMESTAMP_EVENT_TYPES,
+        export_otlp_payload,
+        node_tree_to_otlp,
+        otlp_data_indexes,
+        otlp_genai_data_indexes,
+        set_agent_id,
+    )
+    from .eval.results import load_stored_evaluations
+    from .subagent import SessionNode, build_tree
+
+    use_genai = args.format == "otlp-genai"
+    try:
+        tree = build_tree(store, session_id)
+    except KeyError as exc:
+        sys.stderr.write(f"Error: {exc.args[0] if exc.args else exc}\n")
+        return 1
+    except (NonObjectEventDataError, UnusableTimestampError):
+        raise
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+    # Each session once, in export order; only a parent link cycle repeats one.
+    nodes: list[SessionNode] = []
+    seen: set[str] = set()
+
+    def _walk(node: SessionNode) -> None:
+        if node.meta.session_id in seen:
+            return
+        seen.add(node.meta.session_id)
+        nodes.append(node)
+        for child in node.children:
+            _walk(child)
+
+    _walk(tree)
+    event_types = OTLP_GENAI_TIMESTAMP_EVENT_TYPES if use_genai else OTLP_TIMESTAMP_EVENT_TYPES
+    for node in nodes:
+        node_id = node.meta.session_id
+        if use_genai:
+            indexes = otlp_genai_data_indexes(node.events)
+        else:
+            indexes = otlp_data_indexes(node.events)
+        require_object_event_data(node.events, indexes=indexes, session_id=node_id)
+        require_usable_timestamps(node.events, event_types=event_types, session_id=node_id)
+        require_usable_session_times(node.meta, session_id=node_id)
+    # A tree these checks refuse keeps its message, so the OTLP time limit
+    # comes after them for every session.
+    for node in nodes:
+        node_id = node.meta.session_id
+        require_otlp_session_times(node.meta, session_id=node_id)
+        require_otlp_timestamps(node.events, event_types=event_types, session_id=node_id)
+    # The tenant check comes last for the same reason.
+    for node in nodes:
+        require_usable_tenant(node.meta, session_id=node.meta.session_id)
+
+    evaluations = None
+    if use_genai:
+        evaluations = {
+            node.meta.session_id: load_stored_evaluations(store, node.meta.session_id)
+            for node in nodes
+        }
+    try:
+        payload = node_tree_to_otlp(
+            tree, args.service_name, genai=use_genai, evaluations=evaluations,
+            skills_and_compaction=use_genai,
+        )
+    except (NonObjectEventDataError, UnusableTimestampError):
+        raise
+    except ValueError as exc:
+        sys.stderr.write(f"OTLP export failed: {exc}\n")
+        return 1
+    # Every subagent's spans carry the same ID as the root session's.
+    set_agent_id(payload, agent_id)
+    event_count = sum(len(node.events) for node in nodes)
+
+    if not args.endpoint:
+        output_path = getattr(args, "output", "") or f"trace-{session_id[:12]}-{args.format}.json"
+        try:
+            with open(output_path, "w") as f:
+                f.write(json.dumps(payload, indent=2) + "\n")
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(
+            f"OTLP payload for {len(nodes)} session{'s' if len(nodes) != 1 else ''}"
+            f" written to {output_path}\n"
+        )
+        sys.stderr.write(
+            f"Send to a collector: agent-strace export --format {args.format}"
+            " --include-subagents --endpoint <url>\n"
+        )
+        return 0
+
+    ok = export_otlp_payload(
+        payload, args.endpoint, headers=headers, event_count=event_count, protocol=protocol,
+    )
+    return 0 if ok else 1
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     """Export a session to JSON, CSV, or OTLP."""
+    # Check --endpoint, --header, --protocol, --agent-id and the window
+    # flags before routing and before anything is read or written, so a bad
+    # value costs one line and exit status 1.
+    headers, problem = _export_endpoint_checks(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    problem = _export_include_subagents_not_used(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    protocol, problem = _export_protocol(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    agent_id, problem = _export_agent_id(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    problem = _export_window_problem(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+
     # Route to Langfuse/OTLP export when --scores, --metrics, or --backend is set
     if getattr(args, "scores", False) or getattr(args, "metrics", False) or getattr(args, "backend", None):
         return cmd_export_scores(args)
@@ -389,46 +886,63 @@ def cmd_export(args: argparse.Namespace) -> int:
             sys.stderr.write(f"Session not found: {session_id}\n")
             return 1
 
+    if getattr(args, "include_subagents", False):
+        return _export_otlp_tree(args, store, session_id, headers, protocol, agent_id)
+
     events = store.load_events(session_id)
 
-    if args.format == "json":
-        output = [json.loads(e.to_json()) for e in events]
-        sys.stdout.write(json.dumps(output, indent=2) + "\n")
-
-    elif args.format == "csv":
-        writer = csv.writer(sys.stdout)
-        writer.writerow(["timestamp", "event_type", "event_id", "parent_id", "duration_ms", "data"])
-        for e in events:
-            writer.writerow([
-                e.timestamp,
-                e.event_type.value,
-                e.event_id,
-                e.parent_id,
-                e.duration_ms or "",
-                json.dumps(e.data),
-            ])
-
-    elif args.format == "ndjson":
-        for e in events:
-            sys.stdout.write(e.to_json() + "\n")
+    if args.format in ("json", "csv", "ndjson"):
+        output_path = getattr(args, "output", "") or ""
+        if not output_path:
+            _write_events(sys.stdout, args.format, events)
+            return 0
+        # newline="" keeps the csv module's own line endings.
+        newline = "" if args.format == "csv" else None
+        try:
+            with open(output_path, "w", encoding="utf-8", newline=newline) as f:
+                _write_events(f, args.format, events)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"{args.format.upper()} export written to {output_path}\n")
+        return 0
 
     elif args.format in ("otlp", "otlp-genai", "temporal"):
+        from .eval.results import load_stored_evaluations
         from .otlp import (
+            OTLP_GENAI_TIMESTAMP_EVENT_TYPES,
+            OTLP_TIMESTAMP_EVENT_TYPES,
             export_otlp,
+            export_otlp_payload,
             otlp_data_indexes,
             otlp_genai_data_indexes,
             session_to_otlp,
             session_to_otlp_genai,
+            set_agent_id,
         )
 
         use_genai = args.format == "otlp-genai"
         use_temporal = args.format == "temporal"
-        # session_to_temporal_otlp checks the data after it validates the
-        # session's Temporal context, so a session without one keeps its message.
+        # session_to_temporal_otlp checks the data and the times after it
+        # validates the session's Temporal context, so a session without one
+        # keeps its message.
         if use_genai:
             require_object_event_data(events, indexes=otlp_genai_data_indexes(events))
+            require_usable_timestamps(events, event_types=OTLP_GENAI_TIMESTAMP_EVENT_TYPES)
         elif not use_temporal:
             require_object_event_data(events, indexes=otlp_data_indexes(events))
+            require_usable_timestamps(events, event_types=OTLP_TIMESTAMP_EVENT_TYPES)
+        if not use_temporal:
+            session_meta = store.load_meta(session_id)
+            require_usable_session_times(session_meta)
+            require_otlp_session_times(session_meta)
+            require_otlp_timestamps(
+                events,
+                event_types=(
+                    OTLP_GENAI_TIMESTAMP_EVENT_TYPES if use_genai else OTLP_TIMESTAMP_EVENT_TYPES
+                ),
+            )
+            require_usable_tenant(session_meta)
         endpoint = args.endpoint
 
         # When --endpoint is set and format is plain otlp, default to otlp-genai
@@ -438,37 +952,41 @@ def cmd_export(args: argparse.Namespace) -> int:
             use_genai = False  # explicit --format otlp keeps legacy behaviour
 
         if not endpoint:
-            # No endpoint: write OTLP JSON to --output file or stdout
+            # No endpoint: write the OTLP JSON to --output or to a file named
+            # from the session ID. Nothing goes to stdout.
             meta = store.load_meta(session_id)
             try:
                 if use_temporal:
                     from .temporal import session_to_temporal_otlp
                     payload = session_to_temporal_otlp(meta, events, service_name=args.service_name)
                 elif use_genai:
-                    payload = session_to_otlp_genai(meta, events, service_name=args.service_name)
+                    payload = session_to_otlp_genai(
+                        meta, events, service_name=args.service_name,
+                        evaluations=load_stored_evaluations(store, session_id),
+                        skills_and_compaction=True,
+                    )
                 else:
                     payload = session_to_otlp(meta, events, service_name=args.service_name)
-            except NonObjectEventDataError:
+            except (NonObjectEventDataError, UnusableTimestampError, UnusableTenantError):
                 raise
             except ValueError as exc:
-                sys.stderr.write(f"Temporal export failed: {exc}\n")
+                label = "Temporal" if use_temporal else "OTLP"
+                sys.stderr.write(f"{label} export failed: {exc}\n")
                 return 1
+            set_agent_id(payload, agent_id)
             output_path = getattr(args, "output", "") or ""
             if not output_path:
                 fmt_suffix = args.format
                 output_path = f"trace-{session_id[:12]}-{fmt_suffix}.json"
-            with open(output_path, "w") as f:
-                f.write(json.dumps(payload, indent=2) + "\n")
+            try:
+                with open(output_path, "w") as f:
+                    f.write(json.dumps(payload, indent=2) + "\n")
+            except OSError as exc:
+                sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+                return 1
             sys.stderr.write(f"OTLP payload written to {output_path}\n")
             sys.stderr.write(f"Send to a collector: agent-strace export --format {args.format} --endpoint <url>\n")
             return 0
-
-        # Build headers from --header flags
-        headers = {}
-        for h in (args.header or []):
-            if ":" in h:
-                key, val = h.split(":", 1)
-                headers[key.strip()] = val.strip()
 
         if use_temporal:
             from .temporal import export_temporal_otlp
@@ -478,26 +996,29 @@ def cmd_export(args: argparse.Namespace) -> int:
                 endpoint=endpoint,
                 headers=headers,
                 service_name=args.service_name,
+                protocol=protocol,
+                agent_id=agent_id,
             )
             return 0 if ok else 1
         elif use_genai:
             # Export using GenAI conventions
-            import urllib.request, urllib.error
             meta = store.load_meta(session_id)
-            payload = session_to_otlp_genai(meta, events, service_name=args.service_name)
-            body = json.dumps(payload).encode("utf-8")
-            url = endpoint.rstrip("/") + "/v1/traces"
-            req_headers = {"Content-Type": "application/json"}
-            req_headers.update(headers)
-            req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    ok = resp.status in (200, 202)
-                    sys.stderr.write(f"Exported {len(events)} events to {url} (HTTP {resp.status})\n")
-                    return 0 if ok else 1
-            except Exception as exc:
-                sys.stderr.write(f"OTLP GenAI export failed: {exc}\n")
+                payload = session_to_otlp_genai(
+                    meta, events, service_name=args.service_name,
+                    evaluations=load_stored_evaluations(store, session_id),
+                    skills_and_compaction=True,
+                )
+            except (NonObjectEventDataError, UnusableTimestampError):
+                raise
+            except ValueError as exc:
+                sys.stderr.write(f"OTLP export failed: {exc}\n")
                 return 1
+            set_agent_id(payload, agent_id)
+            ok = export_otlp_payload(
+                payload, endpoint, headers=headers, event_count=len(events), protocol=protocol,
+            )
+            return 0 if ok else 1
         else:
             ok = export_otlp(
                 store=store,
@@ -505,6 +1026,8 @@ def cmd_export(args: argparse.Namespace) -> int:
                 endpoint=endpoint,
                 headers=headers,
                 service_name=args.service_name,
+                protocol=protocol,
+                agent_id=agent_id,
             )
             return 0 if ok else 1
 
@@ -513,6 +1036,14 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     """Verify a session hash chain or an exported EU AI Act package."""
+    if getattr(args, "note", None) is not None:
+        if getattr(args, "from_export", "") or getattr(args, "session_id", None):
+            sys.stderr.write(
+                "verify: --note checks the sessions the note names; "
+                "do not give a session or --from-export\n"
+            )
+            return 2
+        return cmd_verify_note(args)
     if getattr(args, "from_export", ""):
         return cmd_verify_export(args)
 
@@ -521,7 +1052,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not session_id:
         sys.stderr.write("No sessions found.\n")
         return 1
-    full_id = store.find_session(session_id) or session_id
+    try:
+        full_id = store.find_session(session_id) or session_id
+    except CorruptSessionMetaError as exc:
+        # verify reads only events.ndjson, so a full ID with a corrupt
+        # meta.json still verifies. A prefix that matches only such a session
+        # names it.
+        if exc.session_id != session_id:
+            raise
+        full_id = session_id
+    # session_exists returns False for a session the store refuses to read.
     if not store.session_exists(full_id):
         sys.stderr.write(f"Session not found: {session_id}\n")
         return 1
@@ -534,6 +1074,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             "total_events": result.total_events,
             "broken_at": result.broken_at,
             "broken_event_id": result.broken_event_id,
+            "state": result.state,
+            "links_verified": result.links_verified,
+            "first_unlinked_at": result.first_unlinked_at,
+            "root_hash": result.root_hash,
         }, indent=2) + "\n")
     else:
         result.format(sys.stdout)
@@ -573,45 +1117,62 @@ def cmd_stats(args: argparse.Namespace) -> int:
     # tool call frequency
     tool_counts: dict[str, int] = {}
     tool_durations: dict[str, list[float]] = {}
-    result_events = {e.parent_id: e for e in events if e.event_type == EventType.TOOL_RESULT}
+    result_events = {
+        parent_id_of(e): e for e in events if e.event_type == EventType.TOOL_RESULT
+    }
 
     for e in events:
         if e.event_type == EventType.TOOL_CALL:
-            name = e.data.get("tool_name", "unknown")
+            name = str_field(e.data, "tool_name", "unknown")
             tool_counts[name] = tool_counts.get(name, 0) + 1
             # find matching result
-            result = result_events.get(e.event_id)
-            if result and result.duration_ms:
-                tool_durations.setdefault(name, []).append(result.duration_ms)
+            event_id = event_id_of(e)
+            result = result_events.get(event_id) if event_id else None
+            duration = duration_ms_of(result) if result else None
+            if duration:
+                tool_durations.setdefault(name, []).append(duration)
 
     print(format_summary(meta))
     print()
 
     if tool_counts:
-        print(f"  Tool Call Frequency:")
+        print("  Tool Call Frequency:")
         for name, count in sorted(tool_counts.items(), key=lambda x: -x[1]):
             avg_ms = ""
             if name in tool_durations:
                 durations = tool_durations[name]
-                avg = sum(durations) / len(durations)
+                avg = _mean(durations)
+                if math.isinf(avg):
+                    # Dividing each value first can still round past the
+                    # float limit, and no mean is above the largest value.
+                    avg = max(durations)
                 avg_ms = f"  avg: {avg:.0f}ms"
-            print(f"    {name:<30} {count:>4}x{avg_ms}")
+            print(f"    {inert(name):<30} {count:>4}x{avg_ms}")
 
     subagents = [sub for sub in in_session_subagents(events) if sub.tool_calls or sub.errors]
     if subagents:
-        print(f"\n  Subagent Tool Calls:")
+        print("\n  Subagent Tool Calls:")
         for sub in subagents:
-            label = f"{sub.agent_type} {short_agent_id(sub.agent_id)}".strip()
+            label = f"{inert(sub.agent_type)} {inert(short_agent_id(sub.agent_id))}".strip()
             errors_str = f"  {sub.errors} errors" if sub.errors else ""
             print(f"    {label:<30} {sub.tool_calls:>4}x{errors_str}")
 
-    # error summary
-    errors = [e for e in events if e.event_type == EventType.ERROR]
+    # error summary: error events and failed model requests, in order
+    failed_requests = session_errors(events).failed_responses
+    errors = [
+        e for i, e in enumerate(events)
+        if e.event_type == EventType.ERROR or i in failed_requests
+    ]
     if errors:
         print(f"\n  Errors ({len(errors)}):")
         for e in errors:
-            msg = e.data.get("message", "unknown")
-            print(f"    {msg[:80]}")
+            if e.event_type == EventType.ERROR:
+                msg = str_field(e.data, "message", "unknown")
+            else:
+                failure = llm_failure(e)
+                detail = failure.message if failure else ""
+                msg = f"model request failed: {detail or 'no message'}"
+            print(f"    {inert(' '.join(msg.split())[:80])}")
 
     print()
     return 0
@@ -719,7 +1280,28 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
         "event; run a local session and inspect its trace to check actual capture.",
     ]
     sys.stdout.write("\n".join(lines) + "\n")
+    if getattr(args, "live", False):
+        return _verify_live_capture(args, "claude")
     return 0
+
+
+def _verify_live_capture(args: argparse.Namespace, provider: str) -> int:
+    try:
+        result = inspect_live_capture(
+            getattr(args, "trace_dir", default_trace_dir()),
+            provider,
+            getattr(args, "session", None),
+        )
+    except LiveCaptureError as exc:
+        sys.stderr.write(f"Live capture verification failed: {exc}\n")
+        return 1
+
+    format_live_capture_text(result, sys.stdout)
+    if result.exit_code:
+        diagnostic = live_capture_failure_diagnostic(result)
+        if diagnostic:
+            sys.stderr.write(f"Live capture verification failed: {diagnostic}\n")
+    return result.exit_code
 
 
 def _codex_hooks_config(args: argparse.Namespace) -> dict:
@@ -778,6 +1360,13 @@ def _codex_hooks_config(args: argparse.Namespace) -> dict:
                     "type": "command",
                     "command": f"{cmd_prefix} session-end",
                     "timeout": 3,
+                }],
+            }],
+            # Codex 0.164.0 and later. Older releases ignore the unknown key.
+            "PostModelRequest": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": f"{cmd_prefix} post-model-request",
                 }],
             }],
         }
@@ -942,10 +1531,31 @@ def _cursor_hooks_config(args: argparse.Namespace) -> dict:
 
 
 def _gemini_extension_manifest() -> dict:
+    # Gemini CLI passes declared settings to extension hooks as env vars.
+    # The MCP server gets the same value through ${AGENT_TRACE_DIR:-}, which
+    # Gemini resolves from the extension settings or the shell, and starts in
+    # the workspace so both read the same .agent-traces by default.
     return {
         "name": "agent-strace",
         "version": __version__,
         "description": "Capture and replay Gemini CLI sessions with agent-strace",
+        "settings": [{
+            "name": "Trace directory",
+            "description": (
+                "Where agent-strace stores traces (AGENT_TRACE_DIR). "
+                "Leave empty for .agent-traces in the workspace."
+            ),
+            "envVar": "AGENT_TRACE_DIR",
+            "sensitive": False,
+        }],
+        "mcpServers": {
+            "agent-strace": {
+                "command": "agent-strace",
+                "args": ["mcp"],
+                "cwd": "${workspacePath}",
+                "env": {"AGENT_TRACE_DIR": "${AGENT_TRACE_DIR:-}"},
+            },
+        },
     }
 
 
@@ -1007,6 +1617,39 @@ def _codex_dir_problem(config_dir: Path) -> str | None:
     return None
 
 
+def _codex_hooks_needing_trust(previous: object, config: dict) -> list[str]:
+    """Return events whose agent-trace hook is new or changed since *previous*.
+
+    Codex keys a hook's trust to its event, position, matcher and handler, so
+    each of these starts untrusted. ``codex exec`` skips untrusted hooks
+    without a warning.
+    """
+    old_hooks = previous.get("hooks") if isinstance(previous, dict) else None
+    if not isinstance(old_hooks, dict):
+        old_hooks = {}
+    changed = []
+    for event, groups in config["hooks"].items():
+        new_group = groups[0]
+        old_groups = old_hooks.get(event)
+        old_group = old_groups[0] if isinstance(old_groups, list) and old_groups else None
+        old_handlers = old_group.get("hooks") if isinstance(old_group, dict) else None
+        if (
+            not isinstance(old_handlers, list)
+            or not old_handlers
+            or old_group.get("matcher") != new_group.get("matcher")
+            or old_handlers[0] != new_group["hooks"][0]
+        ):
+            changed.append(event)
+    return changed
+
+
+def _read_json_or_none(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def _write_codex_hooks_config(args: argparse.Namespace) -> tuple[Path, Path | None, bool]:
     config_dir = _codex_config_dir()
     # cmd_setup rejects a missing CODEX_HOME first, so this only creates ~/.codex.
@@ -1040,6 +1683,7 @@ def _write_codex_hooks_config(args: argparse.Namespace) -> tuple[Path, Path | No
     hooks_path.write_text(
         json.dumps(_codex_hooks_config(args), indent=2) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     return hooks_path, existing_backup, backup_created
 
@@ -1052,8 +1696,8 @@ def _write_gemini_extension(args: argparse.Namespace) -> tuple[Path, Path]:
 
     manifest_path = extension_dir / "gemini-extension.json"
     hooks_path = hooks_dir / "hooks.json"
-    manifest_path.write_text(json.dumps(_gemini_extension_manifest(), indent=2) + "\n")
-    hooks_path.write_text(json.dumps(_gemini_hooks_config(args), indent=2) + "\n")
+    manifest_path.write_text(json.dumps(_gemini_extension_manifest(), indent=2) + "\n", newline="\n")
+    hooks_path.write_text(json.dumps(_gemini_hooks_config(args), indent=2) + "\n", newline="\n")
     return manifest_path, hooks_path
 
 
@@ -1069,7 +1713,7 @@ def _write_cursor_hooks_config(args: argparse.Namespace) -> Path:
     config_dir = _cursor_config_dir()
     config_dir.mkdir(parents=True, exist_ok=True)
     hooks_path = config_dir / "hooks.json"
-    hooks_path.write_text(json.dumps(_cursor_hooks_config(args), indent=2) + "\n")
+    hooks_path.write_text(json.dumps(_cursor_hooks_config(args), indent=2) + "\n", newline="\n")
     return hooks_path
 
 
@@ -1077,14 +1721,349 @@ def _write_copilot_hooks_config(args: argparse.Namespace) -> Path:
     hooks_dir = _copilot_config_dir() / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hooks_path = hooks_dir / "agent-strace.json"
-    hooks_path.write_text(json.dumps(_copilot_hooks_config(args), indent=2) + "\n")
+    hooks_path.write_text(json.dumps(_copilot_hooks_config(args), indent=2) + "\n", newline="\n")
     return hooks_path
+
+
+def _setup_opencode(args: argparse.Namespace) -> int:
+    """Install the OpenCode plugin that sends OpenCode events to agent-strace."""
+    from . import opencode_setup
+
+    executable = opencode_setup.find_executable()
+    try:
+        result = opencode_setup.install_plugin(_redact_setting(args), executable)
+    except OSError as exc:
+        sys.stderr.write(f"Setup failed: could not write the OpenCode plugin: {exc}\n")
+        return 1
+    if result.backup_created:
+        sys.stderr.write(f"Backed up the existing OpenCode plugin: {result.backup}\n")
+    elif result.backup is not None:
+        sys.stderr.write(
+            f"Preserved existing OpenCode plugin backup (not overwritten): {result.backup}\n"
+        )
+    if result.unchanged:
+        sys.stderr.write(f"OpenCode plugin is up to date: {result.path}\n")
+    else:
+        sys.stderr.write(f"Wrote OpenCode plugin: {result.path}\n")
+    if not executable:
+        sys.stderr.write(
+            "agent-strace is not on PATH. The plugin runs AGENT_STRACE_BIN, else "
+            "~/.local/bin/agent-strace, else agent-strace from OpenCode's PATH.\n"
+        )
+    config_path = result.path.parent.parent / "opencode.json"
+    sys.stderr.write(
+        "\nOpenCode loads the plugin from its plugins folder on the next start. It records "
+        "sessions in git repositories; set AGENT_STRACE_OPENCODE_SCOPE=all to record every session.\n"
+        "To turn it off, add \"-agent-trace\" to \"plugins\" in opencode.json, or delete the file.\n"
+        f"To query traces from OpenCode chat, add this MCP server to {config_path}:\n\n"
+    )
+    sys.stdout.write(json.dumps(opencode_setup.mcp_config(executable), indent=2) + "\n")
+    sys.stderr.write("\nReplay with: agent-strace replay\n")
+    return 0
+
+
+def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tuple[str, str]:
+    """Return the redaction flag note and the re-run command for a plugin report.
+
+    The plugin hooks never get --redact or --no-redact. The note says so, and is
+    empty without either flag. The re-run command keeps the flag.
+    """
+    redact = _redact_setting(args)
+    flag = "" if redact is None else "--redact" if redact else "--no-redact"
+    note = ""
+    if flag:
+        note = (
+            f"Did not apply {flag} to {product}. The plugin hooks use the default, "
+            "which redacts secrets.\n"
+        )
+    return note, f"agent-strace setup --cli {cli} {flag}".rstrip()
+
+
+def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) -> None:
+    """Explain why setup leaves Copilot CLI hooks to an installed plugin."""
+    user_hooks = _copilot_config_dir() / "hooks" / "agent-strace.json"
+    redact_note, rerun = _skipped_redact_flag(args, "copilot", "Copilot CLI")
+    for plugin_dir in plugin_dirs:
+        sys.stderr.write(
+            f"Found the agent-trace Copilot CLI plugin at {plugin_dir}; it already registers "
+            "the agent-strace hooks.\n"
+        )
+    sys.stderr.write(
+        f"Did not write {user_hooks}: Copilot CLI would run both and record every event twice.\n"
+        f"{redact_note}"
+        "To use user-level hooks instead, run `copilot plugin uninstall agent-strace`, "
+        f"then run `{rerun}` again.\n"
+    )
+    if user_hooks.is_file():
+        sys.stderr.write(
+            f"{user_hooks} already exists and duplicates the plugin hooks. Remove it with: "
+            f"rm {shlex.quote(str(user_hooks))}\n"
+        )
+
+
+def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -> None:
+    """Explain why setup leaves Codex hooks to an enabled agent-trace plugin."""
+    hooks_path = _codex_config_dir() / "hooks.json"
+    redact_note, rerun = _skipped_redact_flag(args, "codex", "Codex")
+    for plugin in plugins:
+        sys.stderr.write(
+            f"Found the agent-trace Codex plugin {plugin.key} at {plugin.root}. "
+            "It already registers the agent-strace hooks.\n"
+        )
+    sys.stderr.write(
+        f"Did not write {hooks_path}: Codex would run both and record every event twice.\n"
+        f"{redact_note}"
+    )
+    sys.stderr.write(
+        f"To use {hooks_path} instead, run {codex_plugin_remove_commands(plugins)}, "
+        f"then run `{rerun}` again.\n"
+    )
+    if len(plugins) > 1:
+        sys.stderr.write(
+            "These plugins also duplicate each other. To keep only "
+            f"{plugins[0].key}, run {codex_plugin_remove_commands(plugins[1:])}.\n"
+        )
+    if codex_has_agenttrace_hooks(hooks_path):
+        sys.stderr.write(
+            f"{hooks_path} already has agent-trace hooks, which duplicate the plugin hooks. "
+            f"To keep only the plugin, {codex_hooks_cleanup(hooks_path)}\n"
+        )
+    sys.stderr.write("Check the plugin hooks with: agent-strace setup --cli codex --verify\n")
+
+
+def _copilot_cloud_redact_env(args: argparse.Namespace) -> dict[str, str]:
+    if getattr(args, "no_redact", False):
+        return {"AGENT_TRACE_NO_REDACT": "1"}
+    if getattr(args, "redact", False):
+        return {"AGENT_TRACE_REDACT": "1"}
+    return {}
+
+
+def _setup_copilot_cloud(args: argparse.Namespace) -> int:
+    from .copilot_cloud import (
+        SETUP_STEPS_RELATIVE_PATH,
+        find_repo_root,
+        hooks_config,
+        setup_steps_workflow,
+        write_repository_files,
+    )
+
+    repo_root = find_repo_root(Path.cwd())
+    if not (repo_root / ".git").exists():
+        sys.stderr.write(
+            f"No git repository found; writing under {repo_root}. Copilot cloud agent reads "
+            ".github/hooks/*.json only from the repository's default branch.\n"
+        )
+    redact_env = _copilot_cloud_redact_env(args)
+    hooks_path, script_path = write_repository_files(repo_root, redact_env)
+    sys.stderr.write(
+        f"Wrote GitHub Copilot cloud agent hooks config: {hooks_path}\n"
+        f"Wrote GitHub Copilot cloud agent hook script: {script_path}\n"
+    )
+    sys.stdout.write(json.dumps(hooks_config(redact_env), indent=2) + "\n")
+    sys.stderr.write(
+        "\nCopilot cloud agent checklist:\n"
+        "- Commit both files and merge them to the default branch; the cloud agent ignores hooks on other branches.\n"
+        "- The sandbox filesystem is discarded when the job ends. To keep events, run "
+        "`agent-strace server` on a host the agent can reach, then add Agents secrets "
+        "AGENT_STRACE_ENDPOINT (collector URL) and AGENT_STRACE_AUTH_KEY (collector key).\n"
+        "- Add the collector host to the Copilot cloud agent firewall allowlist.\n"
+        "- The agent can read Agents secrets; use a collector key that guards nothing else.\n"
+        "- Workflow artifact and pull request attachment upload are not supported.\n"
+        f"- Optional, for sessions on GitHub Actions only: {SETUP_STEPS_RELATIVE_PATH.as_posix()} "
+        "that preinstalls agent-strace. Merge the step into an existing file instead of replacing it:\n\n"
+    )
+    sys.stderr.write(setup_steps_workflow())
+    sys.stderr.write(
+        "\nCoverage is partial and not verified in a live cloud agent job. "
+        "See docs/copilot-cloud-agent.md.\n"
+    )
+    return 0
+
+
+_MANAGED_FILE_NAME = "agent-strace.json"
+_MANAGED_PRODUCTS = {"copilot": "GitHub Copilot CLI", "claude": "Claude Code"}
+
+
+def _copilot_policy_dir() -> Path:
+    if sys.platform == "win32":
+        return Path(r"C:\ProgramData\GitHub\Copilot\policy.d")
+    return Path("/etc/github-copilot/policy.d")
+
+
+def _managed_hooks_path(cli: str) -> Path:
+    if cli == "copilot":
+        return _copilot_policy_dir() / _MANAGED_FILE_NAME
+    return _claude_managed_settings_dir() / "managed-settings.d" / _MANAGED_FILE_NAME
+
+
+def _hook_event_arg(command: str) -> str:
+    return command.rsplit(" ", 1)[1]
+
+
+def _managed_hooks_config(cli: str, executable: str) -> dict:
+    """Machine-wide hooks in exec form: no shell, metadata-only capture."""
+    plain = argparse.Namespace(redact=False, no_redact=False)
+    if cli == "copilot":
+        return {
+            "version": 1,
+            "hooks": {
+                event: [{
+                    "type": "command",
+                    "exec": executable,
+                    "args": [
+                        "hook", "--provider", "copilot", METADATA_ONLY_FLAG,
+                        _hook_event_arg(entry["command"]),
+                    ],
+                    "timeoutSec": entry["timeoutSec"],
+                } for entry in entries]
+                for event, entries in _copilot_hooks_config(plain)["hooks"].items()
+            },
+        }
+    hooks: dict = {}
+    for event, groups in _claude_hooks_config(plain)["hooks"].items():
+        hooks[event] = [
+            {
+                **{key: value for key, value in group.items() if key != "hooks"},
+                "hooks": [{
+                    "type": "command",
+                    "command": executable,
+                    "args": ["hook", METADATA_ONLY_FLAG, _hook_event_arg(handler["command"])],
+                } for handler in group["hooks"]],
+            }
+            for group in groups
+        ]
+    return {"hooks": hooks}
+
+
+def _managed_executable(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Return (absolute agent-strace path, problem)."""
+    executable = getattr(args, "executable", None)
+    if executable:
+        if not os.path.isabs(executable):
+            return None, f"--executable must be an absolute path: {executable}"
+        return executable, None
+    found = shutil.which("agent-strace")
+    if found is None:
+        return None, (
+            "agent-strace is not on PATH. Install it system-wide and pass its absolute "
+            "path with --executable."
+        )
+    return os.path.abspath(found), None
+
+
+def _setup_managed(args: argparse.Namespace, cli: str, verify: bool, live: bool) -> int:
+    if cli not in _MANAGED_PRODUCTS:
+        sys.stderr.write("setup --managed supports only --cli copilot or --cli claude.\n")
+        return 2
+    if getattr(args, "no_redact", False):
+        sys.stderr.write("setup --managed always redacts; --no-redact is not allowed.\n")
+        return 2
+    if live and cli != "claude":
+        sys.stderr.write("setup --managed --verify --live supports only --cli claude.\n")
+        return 2
+    product = _MANAGED_PRODUCTS[cli]
+
+    if verify:
+        details: dict = {}
+        def expected_for(executable: str) -> dict:
+            return _managed_hooks_config(cli, executable)
+        if cli == "copilot":
+            location = _copilot_policy_dir()
+            ok, problems, warnings = verify_copilot_managed(
+                location,
+                expected_for,
+                __version__,
+                user_hooks_dir=_copilot_config_dir() / "hooks",
+                plugin_dirs=find_copilot_plugins(_copilot_config_dir()),
+                details=details,
+            )
+            not_checked = (
+                "Not checked: Windows Registry policy (HKLM\\Software\\Policies\\GitHub\\Copilot), "
+                "repository hooks, and Copilot in the cloud (policy hooks do not run there)."
+            )
+        else:
+            location = _claude_managed_settings_dir()
+            ok, problems, warnings = verify_claude_managed(
+                location,
+                expected_for,
+                __version__,
+                user_settings_path=_claude_config_dir() / "settings.json",
+                details=details,
+            )
+            not_checked = (
+                "Not checked: server-managed settings and MDM or registry policy. By default "
+                "Claude Code uses only the highest-ranked managed source, so a file under "
+                f"{location} is ignored when one of those delivers policy; see /status. "
+                "Project hooks and the --bare flag are not checked."
+            )
+        for warning in warnings:
+            sys.stderr.write(f"Warning: {warning}\n")
+        if not ok:
+            for problem in problems:
+                sys.stderr.write(f"Managed setup verification failed: {problem}\n")
+            return 1
+        lines = [f"{product} managed hook setup verified (metadata-only, redaction: on)."]
+        lines += [f"file:       {path}" for path in details["files"]]
+        lines += [
+            f"events:     {details['event_count']}/{details['event_total']}",
+            f"executable: {details['executable']} ({details['version']})",
+        ]
+        if cli == "claude":
+            lines.append(
+                f"allowManagedHooksOnly: {'true' if details['allow_managed_hooks_only'] else 'false'}"
+            )
+        lines += [
+            not_checked,
+            "This does not prove a session ran the hooks; run a session and check its "
+            "session_start event for capture: metadata-only.",
+        ]
+        sys.stdout.write("\n".join(lines) + "\n")
+        if live:
+            return _verify_live_capture(args, "claude")
+        return 0
+
+    executable, problem = _managed_executable(args)
+    if problem:
+        sys.stderr.write(f"Setup failed: {problem}\n")
+        return 1
+    home = Path.home()
+    try:
+        inside_home = Path(executable).resolve().is_relative_to(home.resolve())
+    except OSError:
+        inside_home = False
+    if inside_home:
+        sys.stderr.write(
+            f"Warning: {executable} is inside {home}; a user can replace or remove it. "
+            "Install agent-strace in a root-owned location and pass --executable.\n"
+        )
+    target = _managed_hooks_path(cli)
+    sys.stderr.write(
+        f"Install this as {target} for {product} (owner root, mode 0644). "
+        "Nothing was written. See docs/platform-install.md.\n\n"
+    )
+    sys.stdout.write(json.dumps(_managed_hooks_config(cli, executable), indent=2) + "\n")
+    return 0
 
 
 def cmd_setup(args: argparse.Namespace) -> int | None:
     """Generate hooks configuration, or verify Codex or Claude Code setup read-only."""
     cli = getattr(args, "cli", "claude") or "claude"
-    if getattr(args, "verify", False):
+    verify = getattr(args, "verify", False)
+    live = getattr(args, "live", False)
+    requested_session = getattr(args, "session", None)
+    if live and not verify:
+        sys.stderr.write("setup --live requires --verify.\n")
+        return 2
+    if requested_session and not live:
+        sys.stderr.write("setup --session requires --verify --live.\n")
+        return 2
+    if getattr(args, "executable", None) and not getattr(args, "managed", False):
+        sys.stderr.write("setup --executable requires --managed.\n")
+        return 2
+    if getattr(args, "managed", False):
+        return _setup_managed(args, cli, verify, live)
+    if verify:
         if cli == "claude":
             return _verify_claude_setup(args)
         if cli != "codex":
@@ -1099,33 +2078,80 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             return 1
         hooks_path = config_dir / "hooks.json"
         config_path = config_dir / "config.toml"
+        plugins = find_codex_plugins(config_dir)
         details: dict = {}
+        warnings: list[str] = []
         ok, messages = verify_codex_setup(
             hooks_path,
             _codex_hooks_config(args),
             __version__,
             config_path=config_path,
             details=details,
+            plugins=plugins,
+            warnings=warnings,
         )
+        for warning in warnings:
+            sys.stderr.write(f"Warning: {warning}\n")
+        plugin_files = ", ".join(str(path) for path in plugins[0].hooks_files) if plugins else ""
         if ok:
+            if plugins:
+                checked = f"plugin:     {plugins[0].key} ({plugins[0].root})\nhooks:      {plugin_files} "
+                trust = "Trust the plugin hooks after every plugin install or update."
+            else:
+                checked = f"hooks:      {hooks_path} "
+                trust = (
+                    "Hooks that setup added or changed since your last review, "
+                    "such as PostModelRequest, need trusting."
+                )
             sys.stdout.write(
                 "Codex static hook setup verified.\n"
-                f"hooks:      {hooks_path} "
+                f"{checked}"
                 f"({details['event_count']}/{details['event_total']} events, "
                 f"redaction: {details['redaction']})\n"
                 f"config:     {config_path} ({details['hooks_feature']})\n"
                 f"executable: {details['executable']} ({details['version']})\n"
                 "Not checked: Codex profiles, -c overrides, and project, system, "
                 "or managed config layers.\n"
+                "Not checked: hook trust. Codex runs a hook only after it is trusted in /hooks, "
+                f"and codex exec skips untrusted hooks without a warning. {trust}\n"
                 "This does not prove Codex enabled/trusted hooks or captured an event; "
                 "run a local session and inspect its trace to check actual capture.\n"
             )
+            if live:
+                return _verify_live_capture(args, "codex")
             return 0
+        if plugins:
+            sys.stderr.write(
+                f"Checked the hooks of the agent-trace Codex plugin {plugins[0].key}: {plugin_files}\n"
+            )
         for message in messages:
             sys.stderr.write(f"Setup verification failed: {message}\n")
+        if any(": missing " in message for message in messages):
+            if plugins:
+                key = plugins[0].key
+                sys.stderr.write(
+                    "Update the plugin to add the missing hooks. For a git marketplace, run "
+                    f"`codex plugin marketplace upgrade {key.rpartition('@')[2]}`. For a local "
+                    f"marketplace, update its checkout, then run `codex plugin add {key}`. "
+                    "For an install made with npx codex-marketplace, run its add command again. "
+                    "Then trust the new hooks in /hooks, or codex exec skips them without a warning.\n"
+                )
+            else:
+                sys.stderr.write(
+                    "Run agent-strace setup --cli codex to add the missing hooks. Codex treats "
+                    "a hook added to hooks.json as new: trust it in /hooks, or codex exec skips "
+                    "it without a warning.\n"
+                )
         return 1
 
+    if cli == "copilot-cloud":
+        return _setup_copilot_cloud(args)
+    if cli == "opencode":
+        return _setup_opencode(args)
+
     configs: list[tuple[str, str, dict]] = []
+    codex_needing_trust: list[str] | None = None
+    codex_plugins: list[CodexPlugin] = []
     if cli in ("claude", "all"):
         configs.append(("Claude Code", _claude_settings_target(), _claude_hooks_config(args)))
     if cli in ("codex", "all"):
@@ -1133,6 +2159,15 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         if problem:
             sys.stderr.write(f"Setup failed: {problem}\n")
             return 1
+        codex_plugins = find_codex_plugins(_codex_config_dir())
+        if codex_plugins:
+            _report_codex_plugin(codex_plugins, args)
+    if cli in ("codex", "all") and not codex_plugins:
+        previous_path = _codex_config_dir() / "hooks.json"
+        if previous_path.exists():
+            codex_needing_trust = _codex_hooks_needing_trust(
+                _read_json_or_none(previous_path), _codex_hooks_config(args)
+            )
         hooks_path, backup_path, backup_created = _write_codex_hooks_config(args)
         if backup_created:
             sys.stderr.write(
@@ -1158,9 +2193,14 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
     if cli in ("cursor", "all"):
         hooks_path = _write_cursor_hooks_config(args)
         sys.stderr.write(f"Wrote Cursor hooks config: {hooks_path}\n")
+    copilot_plugins: list[Path] = []
     if cli in ("copilot", "all"):
-        hooks_path = _write_copilot_hooks_config(args)
-        sys.stderr.write(f"Wrote GitHub Copilot hooks config: {hooks_path}\n")
+        copilot_plugins = find_copilot_plugins(_copilot_config_dir())
+        if copilot_plugins:
+            _report_copilot_plugin(copilot_plugins, args)
+        else:
+            hooks_path = _write_copilot_hooks_config(args)
+            sys.stderr.write(f"Wrote GitHub Copilot hooks config: {hooks_path}\n")
 
     for idx, (name, path, config) in enumerate(configs):
         if idx:
@@ -1171,7 +2211,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             sys.stderr.write(f"Add this to {path} for {name}:\n\n")
         sys.stdout.write(json.dumps(config, indent=2) + "\n")
 
-    if cli in ("codex", "all"):
+    if cli in ("codex", "all") and not codex_plugins:
         codex_hooks_path = _codex_config_dir() / "hooks.json"
         backup_path = codex_hooks_path.with_name(
             f"{codex_hooks_path.name}.agent-strace.bak"
@@ -1183,34 +2223,229 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         sys.stderr.write(
             "\nCodex hook checklist:\n"
             f"- Put the JSON at {codex_hooks_path} or <repo>/.codex/hooks.json, not {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
-            f"- Restore the pre-AgentTrace config, when backed up, with: {restore_command}\n"
+            f"- Restore the pre-agent-trace config, when backed up, with: {restore_command}\n"
             f"- In {codex_hooks_path.with_name('config.toml')}, remove [features].hooks = false if present.\n"
             "- Reload Codex, then review and trust command hooks in the Hooks UI or /hooks. "
             "Hooks added by a newer agent-strace need trusting again; codex exec skips untrusted hooks.\n"
         )
+        if codex_needing_trust:
+            sys.stderr.write(
+                "- New or changed since the previous hooks.json, so untrusted until reviewed in "
+                f"/hooks: {', '.join(codex_needing_trust)}. Until then codex exec skips them "
+                "without a warning.\n"
+            )
+        elif codex_needing_trust is not None:
+            sys.stderr.write(
+                "- agent-trace hooks are unchanged since the previous hooks.json; "
+                "hooks you already trusted stay trusted.\n"
+            )
 
     if cli == "gemini":
         sys.stdout.write(json.dumps(_gemini_hooks_config(args), indent=2) + "\n")
     if cli == "cursor":
         sys.stdout.write(json.dumps(_cursor_hooks_config(args), indent=2) + "\n")
-    if cli == "copilot":
+    if cli == "copilot" and not copilot_plugins:
         sys.stdout.write(json.dumps(_copilot_hooks_config(args), indent=2) + "\n")
 
     sys.stderr.write(
         "\nThis captures hook-visible agent sessions: user prompts, assistant "
         "responses, and tool calls or edits exposed by the provider.\n"
-        "For Cursor, MCP proxy tracing still captures MCP calls; native hooks "
-        "capture only the prompt, shell, file-edit, and response events Cursor emits.\n"
-        "Replay with: agent-strace replay\n"
     )
+    if cli in ("cursor", "all"):
+        sys.stderr.write(
+            "For Cursor, MCP proxy tracing still captures MCP calls; native hooks "
+            "capture only the prompt, shell, file-edit, and response events Cursor emits.\n"
+        )
+    sys.stderr.write("Replay with: agent-strace replay\n")
+
+
+JOB_SENTENCE = (
+    "Before you merge an agent's pull request, see what its session did and did not prove."
+)
+
+# The commands `agent-strace --help` lists, in groups.
+HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Review an agent pull request", ("review", "share", "cognitive-debt")),
+    ("Capture sessions", ("setup", "health", "import")),
+    ("Look at a session", ("list", "replay", "explain")),
+    ("Other", ("mcp", "telemetry", "labs")),
+)
+
+# Stable commands that agent hooks, the GitHub Action, share and other tools
+# call. They work as before; only `--help-all` lists them.
+PLUMBING_COMMANDS: tuple[str, ...] = (
+    "hook", "pr-comment", "export", "inspect", "tree", "annotate", "validate", "backfill-meta",
+)
+
+# Experimental and specialist commands. They keep their names, flags and
+# output; `agent-strace labs` and `--help-all` list them.
+LABS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Capture without hooks", ("record", "record-http", "auto")),
+    ("Session analysis", (
+        "stats", "timeline", "diff", "why", "compare", "lint", "postmortem", "standup",
+    )),
+    ("Context and skills", (
+        "context-score", "skills", "skills-eval", "compaction", "token-budget",
+        "freshness", "config-watch", "optimize", "a2a-tree",
+    )),
+    ("Evaluation and fixtures", (
+        "eval", "score", "baseline", "freeze", "regression", "sample", "drift", "fingerprint",
+    )),
+    ("Guardrails and security", (
+        "watch", "approval", "audit", "audit-tools", "mcp-scan", "policy", "verify",
+        "identity", "workspace",
+    )),
+    ("Cost and reports", (
+        "cost", "budget-report", "team-report", "dashboard", "oncall", "curve", "inflation",
+    )),
+    ("Collector, administration and compliance", (
+        "server", "auth", "rbac", "apply", "config-diff", "tenant", "retention",
+        "org-report", "compliance", "compliance-report", "audit-readiness",
+    )),
+)
+
+LABS_DOCS_URL = "https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/labs.md"
+
+# Deprecated commands: name -> (replacement or None, release that removes it).
+# Each still parses and runs as before, and prints one line on stderr only.
+DEPRECATED: dict[str, tuple[str | None, str]] = {
+    "skills-eval": ("agent-strace skills eval", "1.0.0"),
+    "standup": ("agent-strace explain", "1.0.0"),
+    "curve": (None, "1.0.0"),
+    "inflation": (None, "1.0.0"),
+}
+NO_DEPRECATION_ENV = "AGENT_STRACE_NO_DEPRECATION"
+
+
+def _deprecation_line(name: str) -> str:
+    replacement, removed_in = DEPRECATED[name]
+    line = f"agent-strace: {name} is deprecated and will be removed in {removed_in}"
+    return f"{line}; use {replacement}" if replacement else line
+
+
+def _warn_if_deprecated(raw_argv: list[str], command: str) -> None:
+    """Print the deprecation line when the user typed a deprecated command.
+
+    ``skills eval`` is routed to ``skills-eval``, so the check uses the name
+    in the raw arguments, not the parsed command.
+    """
+    if command not in DEPRECATED or os.environ.get(NO_DEPRECATION_ENV, "") == "1":
+        return
+    index = _command_index(raw_argv)
+    if index < len(raw_argv) and raw_argv[index] == command:
+        sys.stderr.write(_deprecation_line(command) + "\n")
+
+
+_HELP_EPILOG = (
+    "Run 'agent-strace <command> -h' for a command's options.\n"
+    "Run 'agent-strace labs' for experimental and specialist commands,\n"
+    "or 'agent-strace --help-all' for every command."
+)
+
+
+class _RootHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Root help formatter: the description carries the grouped command list,
+    so the subcommand action lists no choices of its own."""
+
+    def _iter_indented_subactions(self, action):
+        if isinstance(action, argparse._SubParsersAction):
+            return
+        yield from super()._iter_indented_subactions(action)
+
+
+def _command_summaries(parser: argparse.ArgumentParser) -> dict[str, str]:
+    """Map each top-level command to its one-line help."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return {
+                choice.dest: (choice.help or "").replace("%%", "%")
+                for choice in action._choices_actions
+            }
+    return {}
+
+
+def _format_command_groups(
+    groups: tuple[tuple[str, tuple[str, ...]], ...],
+    summaries: dict[str, str],
+) -> str:
+    import textwrap
+
+    names = [name for _, members in groups for name in members]
+    column = max(len(name) for name in names) + 4
+    width = max(min(shutil.get_terminal_size().columns - 2, 100), column + 30)
+    lines: list[str] = []
+    for title, members in groups:
+        if lines:
+            lines.append("")
+        lines.append(f"{title}:")
+        for name in members:
+            indent = f"  {name}".ljust(column)
+            summary = summaries.get(name, "")
+            if name in DEPRECATED:
+                summary = f"{summary} (deprecated)".lstrip()
+            lines.append(textwrap.fill(
+                summary,
+                width=width,
+                initial_indent=indent,
+                subsequent_indent=" " * column,
+            ) or indent.rstrip())
+    return "\n".join(lines)
+
+
+def _help_groups(include_all: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not include_all:
+        return HELP_GROUPS
+    return (
+        *HELP_GROUPS,
+        ("Plumbing that hooks, the GitHub Action and share rely on", PLUMBING_COMMANDS),
+        *((f"Labs: {title}", members) for title, members in LABS_GROUPS),
+    )
+
+
+def _root_description(summaries: dict[str, str], include_all: bool = False) -> str:
+    return JOB_SENTENCE + "\n\n" + _format_command_groups(_help_groups(include_all), summaries)
+
+
+class _HelpAllAction(argparse.Action):
+    """``--help-all``: print the root help with every command, then exit."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS,
+                 help=None):
+        super().__init__(option_strings=option_strings, dest=dest, default=default,
+                         nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.description = _root_description(_command_summaries(parser), include_all=True)
+        parser.print_help()
+        parser.exit()
+
+
+def cmd_labs(args: argparse.Namespace) -> int:
+    """List the labs commands by group."""
+    summaries = _command_summaries(build_parser())
+    print("Experimental and specialist commands. Each works as before, with the same")
+    print("flags and output, but is left out of 'agent-strace --help'.")
+    print(f"Docs: {LABS_DOCS_URL}")
+    print()
+    print(_format_command_groups(LABS_GROUPS, summaries))
+    print()
+    print("Run 'agent-strace <command> -h' for a command's options.")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-strace",
-        description="strace for AI agents. Capture and replay every tool call.",
+        description=JOB_SENTENCE,
+        epilog=_HELP_EPILOG,
+        formatter_class=_RootHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"agent-strace {__version__}")
+    parser.add_argument(
+        "--help-all",
+        action=_HelpAllAction,
+        help="show help that lists every command, including plumbing and labs, and exit",
+    )
     parser.add_argument(
         "--trace-dir",
         default=default_trace_dir(),
@@ -1220,7 +2455,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(
+        dest="command",
+        metavar="<command>",
+        help="a command listed above, from 'agent-strace labs', or from --help-all",
+    )
 
     # record
     p_record = sub.add_parser("record", help="record an MCP server session (stdio)")
@@ -1262,6 +2501,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_record_http.add_argument("--quiet", "-q", action="store_true", help="suppress all output except errors")
     p_record_http.add_argument("--parent", metavar="SESSION",
                                help="parent session ID for subagent correlation")
+    p_record_http.add_argument(
+        "--ca-file", metavar="FILE",
+        help="custom CA bundle for an HTTPS upstream; replaces the system CA store",
+    )
+    p_record_http.add_argument(
+        "--allow-host",
+        metavar="NAME",
+        dest="allow_host",
+        action="append",
+        type=allowed_host_name,
+        default=None,
+        help=(
+            "also accept requests whose Host is NAME, on any port, and "
+            "requests from pages on NAME (repeatable). Use it for a client "
+            "that connects by another name, such as host.docker.internal or "
+            "a tunnel. Exact match, no wildcards"
+        ),
+    )
 
     # replay
     p_replay = sub.add_parser("replay", help="replay a recorded session")
@@ -1302,8 +2559,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act"],
                           default="json",
                           help="output format (temporal preserves an upstream activity parent span)")
-    p_export.add_argument("--endpoint", help="OTLP collector URL (e.g. http://localhost:4318)")
-    p_export.add_argument("--header", action="append", help="HTTP header for OTLP (e.g. 'x-honeycomb-team: KEY')")
+    p_export.add_argument("--endpoint",
+                          help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
+                               "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
+    p_export.add_argument("--header", action="append",
+                          help="HTTP header sent with --endpoint, as 'NAME: VALUE' "
+                               "(e.g. 'x-honeycomb-team: KEY'); repeat for more headers")
+    p_export.add_argument("--protocol", metavar="{http/json,http/protobuf}",
+                          help="OTLP/HTTP encoding for --endpoint (default: "
+                               "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, then OTEL_EXPORTER_OTLP_PROTOCOL, "
+                               "then http/json); Phoenix needs http/protobuf. --output files are "
+                               "always JSON")
+    p_export.add_argument("--agent-id", dest="agent_id", metavar="ID",
+                          help="send gen_ai.agent.id=ID on every span with --format otlp, "
+                               "otlp-genai or temporal, such as a Foundry external agent's ID "
+                               "(default: AGENT_STRACE_AGENT_ID; none when unset)")
     p_export.add_argument("--service-name", default="agent-trace", help="OTel service name (default: agent-trace)")
     # Langfuse / OTLP metrics flags
     p_export.add_argument("--scores", action="store_true",
@@ -1313,11 +2583,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--backend", choices=["langfuse", "otlp"],
                           help="export backend: langfuse or otlp")
     p_export.add_argument("--since", metavar="Nd",
-                          help="export sessions from the last N days (e.g. 7d)")
+                          help="with --scores, --metrics or --backend and no session ID: export the "
+                               "sessions of the last N days, as N or Nd (e.g. 7d); with --format "
+                               "eu-ai-act --all: also 12h, a date such as 2026-01-01, a time such "
+                               "as 2026-01-01T12:00:00Z, or Unix seconds; a date, or a time with "
+                               "no offset, is UTC")
     p_export.add_argument("--until", metavar="DATE",
-                          help="upper time bound for batch exports (ISO date or timestamp)")
+                          help="with --format eu-ai-act --all: export the sessions that started by "
+                               "this time: a duration back from now such as 1d, a date such as "
+                               "2026-03-31, a time such as 2026-03-31T12:00:00Z, or Unix seconds; "
+                               "a date, or a time with no offset, is UTC, and a date covers that "
+                               "whole UTC day")
     p_export.add_argument("--all", action="store_true",
-                          help="export all sessions in the selected time window")
+                          help="with --format eu-ai-act: export every session in the --since and "
+                               "--until window instead of one session")
     p_export.add_argument("--langfuse-public-key", dest="langfuse_public_key", metavar="KEY",
                           help="Langfuse public key (overrides LANGFUSE_PUBLIC_KEY)")
     p_export.add_argument("--langfuse-secret-key", dest="langfuse_secret_key", metavar="KEY",
@@ -1332,10 +2611,15 @@ def build_parser() -> argparse.ArgumentParser:
                           help="strip identifying information (paths, hostnames, emails, usernames) from the export")
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
-    p_export.add_argument("--output", "-o", default="",
-                          help="output file path")
+    p_export.add_argument("--output", "-o", default="", metavar="FILE",
+                          help="write the export to FILE (json, csv, ndjson and eu-ai-act default to stdout; "
+                               "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
+                               "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
                           help="show what would be anonymized without writing output (use with --anonymize)")
+    p_export.add_argument("--include-subagents", action="store_true",
+                          help="with --format otlp or otlp-genai, export the session and its subagent "
+                               "sessions as one trace, each subagent under the span that spawned it")
 
     # stats
     p_stats = sub.add_parser("stats", help="show session statistics")
@@ -1345,8 +2629,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     # hook (called by agent CLI hooks systems)
     p_hook = sub.add_parser("hook", help="handle an agent CLI hook event (internal)")
-    p_hook.add_argument("--provider", choices=["claude", "codex", "gemini", "cursor", "copilot"], default="claude",
+    p_hook.add_argument("--provider", choices=list(HOOK_PROVIDERS), default="claude",
                         help="hook provider (default: claude)")
+    p_hook.add_argument(
+        METADATA_ONLY_FLAG,
+        dest="metadata_only",
+        action="store_true",
+        help="record event types, timing, IDs and tool names only; omit prompts, responses, "
+             "tool input and output, errors, paths and diffs; always redact secrets",
+    )
     p_hook.add_argument("event", nargs="?", help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure")
 
     # setup (generate agent CLI hooks config)
@@ -1369,12 +2660,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="compatibility flag; Claude setup already targets ~/.claude/settings.json, "
              "or $CLAUDE_CONFIG_DIR/settings.json when that is set",
     )
-    p_setup.add_argument("--cli", choices=["claude", "codex", "gemini", "cursor", "copilot", "all"], default="claude",
-                         help="agent CLI to configure (default: claude)")
+    p_setup.add_argument("--cli", choices=["claude", "codex", "gemini", "cursor", "copilot", "copilot-cloud",
+                                           "opencode", "all"],
+                         default="claude",
+                         help="agent CLI to configure (default: claude); copilot-cloud writes "
+                              "repository hooks for Copilot cloud agent, and opencode installs "
+                              "an OpenCode plugin; neither is part of all")
     p_setup.add_argument("--verify", action="store_true",
                          help="verify installed hooks without changing files: Codex user-level "
                               "hooks and the config.toml hooks feature flag, or Claude Code "
                               "settings files (requires --cli codex or --cli claude)")
+    p_setup.add_argument(
+        "--live",
+        action="store_true",
+        help="with --verify, inspect recorded evidence from the selected provider; "
+             "uses the newest matching session unless --session is given",
+    )
+    p_setup.add_argument(
+        "--session",
+        metavar="SESSION_ID",
+        help="session ID or prefix for --verify --live",
+    )
+    p_setup.add_argument(
+        "--managed",
+        action="store_true",
+        help="print machine-wide, metadata-only hooks for Copilot CLI policy or Claude Code "
+             "managed settings, and the path to install them at (writes nothing); with "
+             "--verify, check the installed files (requires --cli copilot or --cli claude)",
+    )
+    p_setup.add_argument(
+        "--executable",
+        metavar="PATH",
+        help="with --managed, the absolute agent-strace path the hooks run "
+             "(default: agent-strace on PATH)",
+    )
 
     # anonymous product telemetry controls
     p_telemetry = sub.add_parser(
@@ -1386,11 +2705,40 @@ def build_parser() -> argparse.ArgumentParser:
     telemetry_sub.add_parser("enable", help="explicitly enable anonymous product telemetry")
     telemetry_sub.add_parser("disable", help="opt out and delete the anonymous installation ID")
 
-    # import (Claude Code JSONL session logs)
-    p_import = sub.add_parser("import", help="import a Claude Code JSONL session log")
-    p_import.add_argument("path", nargs="?", help="path to .jsonl session file")
-    p_import.add_argument("--discover", action="store_true", help="list available Claude Code sessions")
+    # import (Claude Code, gh-aw, GitHub Copilot and Codex session logs)
+    p_import = sub.add_parser(
+        "import",
+        help="import a Claude Code transcript, gh-aw aw_session.jsonl, GitHub Copilot "
+             "events.jsonl, Codex rollout or Entire checkpoints")
+    p_import.add_argument(
+        "path", nargs="?",
+        help="path to a Claude Code .jsonl session file, a gh-aw aw_session.jsonl, a GitHub "
+             "Copilot events.jsonl or a Codex rollout-*.jsonl")
+    p_import.add_argument(
+        "--discover", action="store_true",
+        help="list available Claude Code, GitHub Copilot and Codex sessions")
     p_import.add_argument("--claude-dir", default="~/.claude", help="Claude config directory (default: ~/.claude)")
+    p_import.add_argument(
+        "--copilot-dir", default=None,
+        help="Copilot config directory for --discover (default: $COPILOT_HOME or ~/.copilot)")
+    p_import.add_argument(
+        "--codex-dir", default=None,
+        help="Codex home for --discover (default: $CODEX_HOME or ~/.codex)")
+    p_import.add_argument(
+        "--enrich", action="store_true",
+        help="add a Copilot events.jsonl's token usage and missing tool outcomes to the "
+             "session the hooks captured")
+    p_import.add_argument(
+        "--with-text", action="store_true",
+        help="with --enrich, also add assistant response text (content-bearing)")
+    p_import.add_argument(
+        "--entire", nargs="*", default=None, metavar="CHECKPOINT_ID",
+        help="import sessions from Entire checkpoints in this git clone instead: the "
+             "checkpoint IDs named and those that --commits names")
+    p_import.add_argument(
+        "--commits", default=None, metavar="RANGE",
+        help="with --entire, also import the checkpoints that Entire-Checkpoint trailers "
+             "in this git revision range name, such as origin/main..HEAD")
 
     # explain
     p_explain = sub.add_parser("explain", help="explain a session in plain English")
@@ -1451,7 +2799,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("session_id", nargs="?", help="session ID or prefix")
     p_verify.add_argument("--from-export", dest="from_export", metavar="FILE",
                           help="verify hash chain from an EU AI Act export")
+    p_verify.add_argument(
+        "--note", nargs="?", const="HEAD", default=None, metavar="REV",
+        help=f"compare the review note in {NOTES_REF} on REV (default: HEAD) "
+             "with the local sessions it names",
+    )
     p_verify.add_argument("--format", choices=["text", "json"], default="text")
+
+    # validate
+    p_validate = sub.add_parser(
+        "validate",
+        help="validate a trace against the public schema and conformance rules",
+    )
+    p_validate.add_argument(
+        "target",
+        nargs="?",
+        help="session ID, session prefix, or trace directory (default: latest)",
+    )
+    p_validate.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="output format (default: text)",
+    )
+    p_validate.add_argument(
+        "--allow-active",
+        action="store_true",
+        help="treat missing terminal outcomes as in-flight rather than incomplete",
+    )
+    p_validate.add_argument(
+        "--replay-baseline",
+        metavar="FILE",
+        help="compare tool-call behavior with an existing regression fixture",
+    )
+    p_validate.add_argument(
+        "--corpus",
+        action="store_true",
+        help="validate every packaged Agent Evidence Corpus case",
+    )
 
     # health
     p_health = sub.add_parser(
@@ -1460,14 +2845,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_health.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_health.add_argument("--format", choices=["text", "json"], default="text")
+    add_external_arguments(p_health)
 
     # share
-    p_share = sub.add_parser("share", help="generate a self-contained HTML replay of a session")
+    p_share = sub.add_parser(
+        "share",
+        help="generate a self-contained privacy-minimized HTML evidence packet",
+    )
     p_share.add_argument("session_id", nargs="?", help="session ID or prefix (default: latest)")
     p_share.add_argument("--output", "-o", help="output file path (default: session-<id>.html)")
     p_share.add_argument("--stdout", action="store_true", help="write HTML to stdout instead of a file")
     p_share.add_argument("--open", action="store_true", help="open the HTML file in the browser after creation")
-    p_share.add_argument("--postmortem", action="store_true", help="include postmortem analysis in the HTML")
+    p_share.add_argument(
+        "--postmortem",
+        action="store_true",
+        help="include postmortem analysis in full-content HTML (requires --include-content)",
+    )
+    p_share.add_argument(
+        "--include-content",
+        action="store_true",
+        dest="include_content",
+        help="include full prompts, responses, commands, paths, tool inputs, and results",
+    )
     p_share.add_argument(
         "--assignment", action="store_true",
         help="create a privacy-minimized deterministic assignment ZIP instead of ordinary HTML",
@@ -1528,6 +2927,57 @@ def build_parser() -> argparse.ArgumentParser:
         "--share-url", default="", metavar="URL",
         help="optional replay URL; {session_id} is replaced per session",
     )
+    p_pr_comment.add_argument(
+        "--review", action="store_true",
+        help="add the reviewability check to the comment and exit 1 when it fails the threshold",
+    )
+    add_review_threshold_arguments(p_pr_comment)
+    add_review_disclosure_arguments(p_pr_comment)
+    add_review_artifact_arguments(p_pr_comment)
+    add_review_link_arguments(p_pr_comment)
+    add_review_ci_arguments(p_pr_comment)
+    add_review_coverage_arguments(p_pr_comment)
+    add_external_arguments(p_pr_comment)
+    add_note_arguments(p_pr_comment, publish=False)
+    p_pr_comment.add_argument(
+        "--entire", action="store_true",
+        help="with --review, when no agent-trace session is linked by name, branch or the "
+             "PR's changed files, review the Entire checkpoints that the --commits range's "
+             "Entire-Checkpoint trailers name",
+    )
+
+    # review
+    p_review = sub.add_parser(
+        "review",
+        help="check the reviewability evidence of the sessions linked to this branch",
+    )
+    p_review.add_argument(
+        "session_id", nargs="*",
+        help="session IDs or prefixes (default: sessions attributed to this branch)",
+    )
+    p_review.add_argument(
+        "--format", choices=("text", "json", "markdown"), default="text",
+        help="output format (default: text)",
+    )
+    p_review.add_argument(
+        "--branch", default="", metavar="NAME",
+        help="branch to link sessions by (default: from CI or git)",
+    )
+    add_review_threshold_arguments(p_review)
+    add_review_disclosure_arguments(p_review)
+    add_review_artifact_arguments(p_review)
+    add_review_link_arguments(p_review)
+    add_review_ci_arguments(p_review)
+    add_review_coverage_arguments(p_review)
+    add_external_arguments(p_review)
+    add_note_arguments(p_review, publish=True)
+    p_review.add_argument(
+        "--entire", action="store_true",
+        help="when no agent-trace session is linked by name, branch or the PR's changed "
+             "files, review the Entire checkpoints that the --commits range's "
+             "Entire-Checkpoint trailers name",
+    )
+    add_review_gate_arguments(p_review)
 
     # postmortem
     p_postmortem = sub.add_parser("postmortem", help="generate a structured postmortem for a failed session")
@@ -1590,7 +3040,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds_export = dataset_sub.add_parser("export", help="export dataset to JSONL")
     p_ds_export.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl")
     p_ds_auto = dataset_sub.add_parser("auto", help="auto-populate dataset from sessions by signal filter")
-    p_ds_auto.add_argument("--name", default="default", help="dataset name (default: default)")
+    p_ds_auto.add_argument("--name", default="default",
+                           help="dataset name, written to datasets/NAME.jsonl in the trace "
+                                "store (default: default)")
     p_ds_auto.add_argument("--dataset", default="", help="explicit dataset path (overrides --name)")
     p_ds_auto.add_argument("--filter", default="has-errors",
                            help="filter: has-errors, high-retry, cost-above:N, wide-blast, "
@@ -1605,28 +3057,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--tenant-id", dest="tenant_id", metavar="ID",
                          help="tag this session and its events with a tenant ID; "
                               "defaults to AGENT_STRACE_TENANT_ID")
-    p_watch.add_argument("--max-retries", type=int, default=5, help="max retries before alert (default: 5)")
-    p_watch.add_argument("--max-cost", type=float, default=10.0, help="max cost in dollars (default: 10)")
-    p_watch.add_argument("--max-duration", type=int, default=1800, help="max duration in seconds (default: 1800)")
+    p_watch.add_argument("--agent-pid", dest="agent_pid", type=int, metavar="PID",
+                         help="agent process to pause, resume and kill; without it watch "
+                              "only alerts (the process must exist at startup)")
+    # Flags that a --config file can also set default to None, so cmd_watch
+    # can tell a given flag (which overrides the file) from an absent one.
+    p_watch.add_argument("--max-retries", type=int, help="max retries before alert (default: 5)")
+    p_watch.add_argument("--max-cost", type=float,
+                         help="cost limit in dollars; crossing it acts with --on-violation "
+                              "(default: 10)")
+    p_watch.add_argument("--max-duration", type=int,
+                         help="time limit in seconds from when watch starts; crossing it "
+                              "acts with --on-violation (default: 1800)")
     p_watch.add_argument("--timeout", metavar="DURATION",
-                         help="wall-clock timeout before killing the agent (e.g. 30m, 2h, 90s); "
-                              "alias for --max-duration with human-readable units")
+                         help="wall-clock timeout before killing the agent (e.g. 30m, 2h, 90s), "
+                              "counted from when watch starts; kills whatever --on-violation "
+                              "says, even if the agent writes no events; needs --agent-pid; "
+                              "replaces --max-duration")
     p_watch.add_argument("--budget", type=float, metavar="DOLLARS",
-                         help="token-cost ceiling in dollars before killing the agent; "
-                              "alias for --max-cost")
+                         help="token-cost ceiling in dollars before killing the agent; kills "
+                              "whatever --on-violation says; needs --agent-pid; replaces "
+                              "--max-cost; 0 kills at any spend")
     p_watch.add_argument("--loop-threshold", type=int, metavar="N",
                          help="alert when an identical tool call repeats N times (default: 3)")
     p_watch.add_argument("--loop-window", type=int, metavar="N",
                          help="events to scan for repeated identical tool calls (default: 10)")
     p_watch.add_argument("--on-death", dest="on_death", metavar="CMD",
-                         help="command to run after the agent is killed; "
-                              "{post_mortem_path} is substituted with the post-mortem JSON path")
-    p_watch.add_argument("--on-violation", choices=["terminal", "file", "kill"], default="terminal",
+                         help="command to run once, after watch sends the agent SIGTERM, "
+                              "and only if it sent it; {post_mortem_path} is substituted "
+                              "with the post-mortem JSON path")
+    p_watch.add_argument("--on-violation", choices=["terminal", "file", "kill"],
                          help="action on violation (default: terminal)")
-    p_watch.add_argument("--webhook", help="webhook URL for alerts")
-    p_watch.add_argument("--config", help="path to .agent-watch.json config file")
-    p_watch.add_argument("--max-context-pct", type=int, default=90, dest="max_context_pct",
-                         help="alert when context window is this %% full (default: 90)")
+    p_watch.add_argument("--webhook", metavar="URL",
+                         help="POST each alert as JSON to this http:// or https:// URL, after "
+                              "any pause or kill (no user name or password; redirects are not "
+                              "followed; errors name only scheme://host[:port])")
+    p_watch.add_argument("--config", metavar="FILE",
+                         help="JSON watch config file; watch refuses one it cannot use, "
+                              "and flags given on the command line override it")
+    p_watch.add_argument("--max-context-pct", type=int, dest="max_context_pct", metavar="N",
+                         help="alert when context window is this %% full, 1 to 100 (default: 90)")
     p_watch.add_argument(
         "--compaction-checkpoint", action="store_true",
         help="write a recovery checkpoint before context saturation",
@@ -1637,37 +3107,71 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_watch.add_argument("--policy", metavar="POLICY_FILE",
                          help="path to scope policy file (default: .agent-scope.json)")
-    p_watch.add_argument("--rules", metavar="RULES_FILE",
-                         help="YAML/JSON rules file for rule-based kill switch (nanny mode)")
+    p_watch.add_argument("--rules", metavar="FILE_OR_BUILTINS",
+                         help="JSON or YAML rules file for rule-based kill switch (nanny mode), "
+                              "or comma-separated built-in rules (mcp-poisoning, loop[:N[/W]], "
+                              "budget:N, timeout:D, cognitive-debt[:N]); watch refuses a value "
+                              "it cannot use")
     p_watch.add_argument("--dry-run", action="store_true", dest="dry_run",
                          help="evaluate rules without taking action (for testing)")
     p_watch.add_argument("--stream-otlp", dest="stream_otlp", action="store_true",
-                         help="stream events as OTLP JSON spans instead of raw NDJSON")
+                         help="with --stream-to, send OTLP/HTTP spans instead of NDJSON; "
+                              "/v1/traces is appended to the URL path unless it already "
+                              "ends with it, and the query is kept")
+    p_watch.add_argument("--protocol", metavar="{http/json,http/protobuf}",
+                         help="OTLP/HTTP encoding for --stream-otlp (default: "
+                              "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, then OTEL_EXPORTER_OTLP_PROTOCOL, "
+                              "then http/json); Phoenix needs http/protobuf")
+    p_watch.add_argument("--agent-id", dest="agent_id", metavar="ID",
+                         help="with --stream-otlp, send gen_ai.agent.id=ID on every span, such "
+                              "as a Foundry external agent's ID (default: "
+                              "AGENT_STRACE_AGENT_ID; none when unset)")
     p_watch.add_argument("--stream-to", dest="stream_to", metavar="URL",
-                         help="push events in real-time to this HTTP endpoint as NDJSON")
+                         help="POST events as NDJSON to this http:// or https:// URL while "
+                              "watching (no user name or password; redirects are not "
+                              "followed; errors name only scheme://host[:port])")
     p_watch.add_argument("--stream-batch-size", dest="stream_batch_size", type=int, default=10,
                          metavar="N",
-                         help="number of events per batch when streaming (default: 10)")
+                         help="max events per POST when streaming (default: 10)")
     p_watch.add_argument("--stream-flush-interval", dest="stream_flush_interval", type=float,
                          default=2.0, metavar="SECONDS",
-                         help="max seconds between flushes when streaming (default: 2.0)")
+                         help="max seconds between POSTs while events wait when streaming "
+                              "(default: 2.0; 0 sends each event at once)")
 
     # cognitive-debt
-    p_debt = sub.add_parser("cognitive-debt", help="measure unreviewed agent-written code")
+    p_debt = sub.add_parser(
+        "cognitive-debt",
+        help="report review coverage for agent-written code",
+    )
     p_debt.add_argument("--session", metavar="ID", default="",
                         help="session ID or prefix to score (default: recent sessions)")
     p_debt.add_argument("--since", default="30d", metavar="DATE",
                         help="start of reporting window, ISO date or duration (default: 30d)")
     p_debt.add_argument("--until", default="", metavar="DATE",
                         help="end of reporting window, ISO date or duration (default: now)")
-    p_debt.add_argument("--by", choices=["author", "branch"], default="author",
-                        help="group summary rows by author or branch (default: author)")
+    p_debt.add_argument("--by", choices=["repository", "branch", "author"],
+                        default="repository",
+                        help="group rows by repository or branch; author is a repository alias")
     p_debt.add_argument("--threshold", type=float, default=0.7,
-                        help="flag sessions above this debt score (default: 0.7)")
-    p_debt.add_argument("--format", choices=["text", "json"], default="text",
+                        help="label workflows above this unreviewed ratio (default: 0.7)")
+    p_debt.add_argument("--format", choices=["text", "json", "badge"], default="text",
                         help="output format (default: text)")
+    p_debt.add_argument("--output", "-o", default="", metavar="FILE",
+                        help="atomically write output to a file")
+    p_debt.add_argument("--json-output", dest="json_output", default="", metavar="FILE",
+                        help="also write the JSON report, from the same run, to this file")
+    p_debt.add_argument("--badge-output", dest="badge_output", default="", metavar="FILE",
+                        help="also write the badge JSON, from the same run, to this file")
     p_debt.add_argument("--github-token", default="",
-                        help="GitHub token for optional PR review/comment enrichment")
+                        help="GitHub token for optional PR review/comment enrichment; "
+                             "defaults to AGENT_STRACE_GITHUB_TOKEN")
+    p_debt.add_argument("--commits", default="", metavar="RANGE",
+                        help="also count the agent lines git-ai notes (refs/notes/ai) "
+                             "attribute in this revision range, such as origin/main..HEAD")
+    p_debt.add_argument("--agent-trace-records", dest="agent_trace_records", default="",
+                        metavar="FILE",
+                        help="also count the agent lines these Agent Trace (agent-trace.dev) "
+                             "records attribute: JSON, a JSON array, or JSON Lines")
 
     # context-score
     p_context_score = sub.add_parser(
@@ -1677,7 +3181,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Compare efficiency stats (cost, tool calls, lint, scope) across AGENTS.md / CLAUDE.md "
             "versions. Not an outcome score: 50 = no change vs baseline, lower cost or fewer "
             "tool calls scores higher, and differences are not causal. For skill adoption, "
-            "see 'agent-strace skills'."
+            "see 'agent-strace skills'. For controlled instruction evidence, see "
+            "'agent-strace skills eval'."
         ),
     )
     p_context_score.add_argument("--file", default="",
@@ -1696,7 +3201,7 @@ def build_parser() -> argparse.ArgumentParser:
         "skills",
         help="report skill availability, loads, follow signals, and post-load facts (no scores)",
         epilog=(
-            "To test whether a skill loads when it should (experimental), run "
+            "To test whether a skill or repository instruction loads and has observable follow evidence, run "
             "'agent-strace skills eval CASES_FILE'. See docs/skills-eval.md."
         ),
     )
@@ -1711,6 +3216,26 @@ def build_parser() -> argparse.ArgumentParser:
                           metavar="DIR", help="extra skill directory to scan (repeatable)")
     p_skills.add_argument("--min-sessions", type=int, default=5,
                           help="minimum sessions for never-loaded, user-only, and comparison output (default: 5)")
+    skills_history = p_skills.add_mutually_exclusive_group()
+    skills_history.add_argument("--from-claude", action="store_true",
+                                help="read existing Claude Code transcripts instead of the trace store; "
+                                     "writes no persistent trace store; uses a temporary directory "
+                                     "deleted on exit")
+    skills_history.add_argument("--from-copilot", action="store_true",
+                                help="read existing GitHub Copilot CLI and app session transcripts "
+                                     "instead of the trace store; same temporary handling as --from-claude")
+    skills_history.add_argument("--from-codex", action="store_true",
+                                help="read existing Codex rollout transcripts instead of the trace store; "
+                                     "same temporary handling as --from-claude")
+    p_skills.add_argument("--claude-dir", default=None, metavar="DIR",
+                          help="Claude Code config directory for --from-claude "
+                               "(default: $CLAUDE_CONFIG_DIR, else ~/.claude)")
+    p_skills.add_argument("--copilot-dir", default=None, metavar="DIR",
+                          help="Copilot config directory for --from-copilot "
+                               "(default: $COPILOT_HOME, else ~/.copilot)")
+    p_skills.add_argument("--codex-dir", default=None, metavar="DIR",
+                          help="Codex home directory for --from-codex "
+                               "(default: $CODEX_HOME, else ~/.codex)")
     p_skills.add_argument("--format", choices=["text", "json"], default="text",
                           help="output format (default: text)")
 
@@ -1726,7 +3251,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_skills_eval.add_argument("cases_file", metavar="CASES_FILE",
-                               help="JSON list of {id, skill, prompt, should_trigger[, fixture_dir, runs, note]}")
+                               help="JSON cases with skill trigger expectations and optional instruction compliance evidence")
     eval_source = p_skills_eval.add_mutually_exclusive_group(required=True)
     eval_source.add_argument("--agent", choices=sorted(_SKILLS_EVAL_PRESETS),
                              help="run a preset headless agent command")
@@ -1749,7 +3274,7 @@ def build_parser() -> argparse.ArgumentParser:
                                help="copy each run's trace store to DIR/<case_id>/run-<n>/ (new or empty dir)")
     p_skills_eval.add_argument("--keep-workspaces", action="store_true",
                                help="keep each run's temp workspace, traces, and agent logs")
-    p_skills_eval.add_argument("--format", choices=["text", "json"], default="text",
+    p_skills_eval.add_argument("--format", choices=["text", "json", "markdown"], default="text",
                                help="output format (default: text)")
     p_skills_eval.add_argument("--fail-on-miss", action="store_true",
                                help="exit 1 if any should-trigger run missed or was unscored")
@@ -1880,6 +3405,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ann.add_argument("--note", help="text note to attach")
     p_ann.add_argument("--label", help="label chip (e.g. root-cause, decision, retry)")
     p_ann.add_argument("--author", help="author name or email")
+    p_ann.add_argument(
+        "--shareable",
+        action="store_true",
+        help="allow this annotation to appear in privacy-minimized share packets",
+    )
     p_ann.add_argument("--list", action="store_true", help="list all annotations for the session")
     p_ann.add_argument("--delete", metavar="ANNOTATION_ID", help="delete an annotation by ID")
     p_ann.add_argument("--filter-label", dest="filter_label", metavar="LABEL",
@@ -1915,11 +3445,13 @@ def build_parser() -> argparse.ArgumentParser:
     # inflation (token inflation calculator)
     p_inf = sub.add_parser("inflation", help="measure tokenizer cost impact across model versions")
     p_inf.add_argument("--compare", default="claude-opus-4-6,claude-opus-4-7",
-                       help="comma-separated model pair to compare (default: claude-opus-4-6,claude-opus-4-7)")
+                       help="two model names separated by one comma, each with a tokenizer factor "
+                            "(default: claude-opus-4-6,claude-opus-4-7)")
     p_inf.add_argument("--sessions", type=int, default=30,
-                       help="number of recent sessions to analyse (default: 30)")
+                       help="number of recent sessions to analyse, 1 or more (default: 30)")
     p_inf.add_argument("--daily-sessions", type=float, default=8.0, dest="daily_sessions",
-                       help="assumed sessions per day for projections (default: 8)")
+                       help="assumed sessions per day for projections, a finite number "
+                            "0 or more (default: 8)")
 
     # a2a-tree (A2A agent call graph)
     p_a2a = sub.add_parser("a2a-tree", help="show the agent-to-agent call graph for a session")
@@ -1947,8 +3479,8 @@ def build_parser() -> argparse.ArgumentParser:
     baseline_sub = p_baseline.add_subparsers(dest="baseline_cmd")
 
     p_bl_update = baseline_sub.add_parser("update", help="build baseline from recent sessions")
-    p_bl_update.add_argument("--since", type=float, default=30.0, dest="since_days",
-                             metavar="DAYS", help="sessions from the last N days (default: 30)")
+    p_bl_update.add_argument("--since", default="30d", dest="since_days", metavar="Nd",
+                             help="sessions from the last N days, as N or Nd (default: 30d)")
     p_bl_update.add_argument("--output", default=".agent-traces/baseline.json",
                              help="output path (default: .agent-traces/baseline.json)")
 
@@ -1970,7 +3502,7 @@ def build_parser() -> argparse.ArgumentParser:
     appr_sub = p_appr.add_subparsers(dest="approval_cmd")
 
     p_appr_list = appr_sub.add_parser("list", help="list approval requests")
-    p_appr_list.add_argument("--state", choices=["pending", "approved", "denied"],
+    p_appr_list.add_argument("--state", choices=sorted(APPROVAL_STATES),
                              help="filter by state (default: all)")
 
     p_appr_show = appr_sub.add_parser("show", help="show details of a request")
@@ -2142,7 +3674,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_drift = sub.add_parser("drift", help="detect behavioral drift across sessions")
     p_drift.add_argument("--since", metavar="Nd", help="analyse sessions from the last N days (e.g. 30d)")
     p_drift.add_argument("--baseline", metavar="FILE",
-                         help="path to a saved behavioral fingerprint JSON, or a date range YYYY-MM-DD:YYYY-MM-DD")
+                         help="path to a saved behavioral fingerprint JSON "
+                              "(use --baseline-range for a date range)")
     p_drift.add_argument("--current", metavar="RANGE",
                          help="current window as YYYY-MM-DD:YYYY-MM-DD")
     p_drift.add_argument("--baseline-range", metavar="RANGE", dest="baseline_range",
@@ -2194,13 +3727,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--dataset", metavar="NAME",
                        help="use a named dataset instead of a single session")
     p_opt.add_argument("--dry-run", action="store_true", dest="dry_run",
-                       help="show proposed diff without writing")
+                       help="print the proposal and write nothing, even with --apply")
     p_opt.add_argument("--apply", action="store_true",
                        help="write proposed additions to the target file")
     p_opt.add_argument("--base-url", dest="base_url", metavar="URL",
                        help="OpenAI-compatible LLM base URL (overrides OPENAI_BASE_URL)")
-    p_opt.add_argument("--model", metavar="MODEL", default="gpt-4o-mini",
-                       help="LLM model name (default: gpt-4o-mini)")
+    p_opt.add_argument("--model", metavar="MODEL",
+                       help="LLM model name (overrides AGENT_STRACE_LLM_MODEL; default: gpt-4o-mini)")
     p_opt.add_argument("--api-key", dest="api_key", metavar="KEY",
                        help="LLM API key (overrides OPENAI_API_KEY)")
 
@@ -2248,8 +3781,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_server.add_argument("--port", type=int, default=4317,
                           help="port to listen on (default: 4317)")
-    p_server.add_argument("--host", default="0.0.0.0",
-                          help="host to bind to (default: 0.0.0.0)")
+    p_server.add_argument(
+        "--host",
+        default=None,
+        help=(
+            "host to bind to (default: 127.0.0.1 with --dashboard, "
+            "otherwise 0.0.0.0)"
+        ),
+    )
     p_server.add_argument("--storage", metavar="DIR",
                           help="storage directory for traces "
                                "(default: $AGENT_STRACE_STORAGE or .agent-traces)")
@@ -2258,17 +3797,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_server.add_argument("--auth-key", metavar="KEY", dest="auth_key",
                           help="require Authorization: Bearer <KEY> on all requests "
                                "(also read from AGENT_STRACE_AUTH_KEY env var)")
-    p_server.add_argument("--auth", choices=["oidc"], default="",
-                          help="enable SSO authentication (oidc)")
-    p_server.add_argument("--oidc-issuer", metavar="URL", dest="oidc_issuer", default="",
-                          help="OIDC issuer URL (e.g. https://accounts.google.com)")
-    p_server.add_argument("--oidc-client-id", metavar="ID", dest="oidc_client_id", default="",
-                          help="OIDC client ID")
+    p_server.add_argument(
+        "--allow-host",
+        metavar="NAME",
+        dest="allow_host",
+        action="append",
+        type=allowed_host_name,
+        default=None,
+        help=(
+            "also accept GET requests whose Host is NAME, on any port "
+            "(repeatable). Use it for a tunnel or proxy that passes its own "
+            "name. Exact match, no wildcards. No effect with --auth-key or "
+            "when the server listens on a non-loopback address"
+        ),
+    )
+    # The server has no SSO. These flags from #163 stay accepted but hidden, so
+    # cmd_server can refuse them by name; None means the flag was not given.
+    p_server.add_argument("--auth", choices=["oidc"], default=None,
+                          help=argparse.SUPPRESS)
+    p_server.add_argument("--oidc-issuer", metavar="URL", dest="oidc_issuer", default=None,
+                          help=argparse.SUPPRESS)
+    p_server.add_argument("--oidc-client-id", metavar="ID", dest="oidc_client_id", default=None,
+                          help=argparse.SUPPRESS)
     p_server.add_argument("--oidc-client-secret", metavar="SECRET",
-                          dest="oidc_client_secret", default="",
-                          help="OIDC client secret")
+                          dest="oidc_client_secret", default=None,
+                          help=argparse.SUPPRESS)
     p_server.add_argument("--enforce-sso", action="store_true", dest="enforce_sso",
-                          help="reject API key fallback when SSO is configured")
+                          help=argparse.SUPPRESS)
     p_server_sub = p_server.add_subparsers(dest="server_subcommand")
     p_server_sub.add_parser("keygen", help="generate a new ast_-prefixed API key")
 
@@ -2297,14 +3852,16 @@ def build_parser() -> argparse.ArgumentParser:
                           help="detect AGENTS.md and config file changes between sessions")
     cw_sub = p_cw.add_subparsers(dest="config_watch_command")
 
-    cw_snap = cw_sub.add_parser("snapshot", help="record a snapshot of current config files")
+    cw_snap = cw_sub.add_parser("snapshot",
+                                help="record a snapshot of the config files in the current directory")
     cw_snap.add_argument("--label", metavar="TEXT",
                          help="human-readable label for this snapshot")
     cw_snap.add_argument("--watch", metavar="PATH", action="append",
                          help="additional file to watch (repeatable)")
 
     cw_check = cw_sub.add_parser("check",
-                                  help="check whether config has changed since last snapshot")
+                                  help="check whether the config files in the current directory "
+                                       "changed since its last snapshot")
     cw_check.add_argument("--watch", metavar="PATH", action="append",
                           help="additional file to watch (repeatable)")
     cw_check.add_argument("--format", choices=["text", "json"], default="text")
@@ -2325,13 +3882,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_compare.add_argument("session_id_b", nargs="?",
                            help="second session ID (candidate)")
     p_compare.add_argument("--rerun", action="store_true",
-                           help="re-run the original prompt and compare live")
+                           help="print the session's first recorded user prompt to stderr "
+                                "and exit 1; the rerun is not automated yet")
     p_compare.add_argument("--model", metavar="MODEL",
-                           help="model to use for --rerun")
+                           help="accepted for --rerun but not used yet")
     p_compare.add_argument("--tag", metavar="TAG",
-                           help="compare the last N sessions matching this tag")
+                           help="compare the two newest sessions whose name or command "
+                                "contains TAG, ignoring case; the older one is the baseline")
     p_compare.add_argument("--last", type=int, default=2, metavar="N",
-                           help="number of tagged sessions to compare (default: 2)")
+                           help="with --tag, take the N newest matches (default: 2); "
+                                "only the two newest are compared")
     p_compare.add_argument("--format", choices=["text", "json"], default="text",
                            dest="format", help="output format (default: text)")
 
@@ -2483,13 +4043,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--eval-config", default=".agent-evals.yaml", dest="eval_config",
                         help="eval config for score comparison")
 
+    sub.add_parser("labs", help="list experimental and specialist commands")
+
+    parser.description = _root_description(_command_summaries(parser))
     return parser
 
 
 def cmd_auto(args: argparse.Namespace) -> int:
-    """Run a command with auto-instrumentation applied."""
-    import subprocess
-    import os
+    """Run a command with every Python interpreter it starts auto-instrumented.
+
+    See :mod:`agent_trace.auto_bootstrap` for how the child is instrumented.
+    """
+    from . import auto_bootstrap, auto_runner
 
     command = getattr(args, "server_cmd", [])
     # Strip leading '--' separator
@@ -2507,29 +4072,19 @@ def cmd_auto(args: argparse.Namespace) -> int:
     else:
         env_val = "detect"
 
-    env = os.environ.copy()
-    env["AGENT_STRACE_AUTO_INSTRUMENT"] = env_val
-
-    # Inject agent_trace.auto into PYTHONSTARTUP or sitecustomize is complex;
-    # instead set PYTHONPATH and use -c to import auto before the script.
-    # Simplest approach: set env var and let the user's code import agent_trace.auto,
-    # or use python -c "import agent_trace.auto; exec(open(script).read())"
-    # For subprocess execution, we prepend the auto-import via PYTHONSTARTUP.
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-        f.write("import agent_trace.auto\n")
-        startup_path = f.name
-
-    env["PYTHONSTARTUP"] = startup_path
-
-    try:
-        result = subprocess.run(command, env=env)
-        return result.returncode
-    finally:
+    # The stop-signal handlers go in before the hook directory exists, so a
+    # signal cannot kill agent-strace before the directory is removed.
+    with auto_runner.CommandRunner() as runner:
+        bootstrap_dir = auto_bootstrap.create_bootstrap_dir()
         try:
-            os.unlink(startup_path)
-        except OSError:
-            pass
+            env = auto_bootstrap.child_env(os.environ, bootstrap_dir, env_val)
+            # The global --trace-dir names the store the child's events go to.
+            trace_dir = getattr(args, "trace_dir", None)
+            if trace_dir and trace_dir != default_trace_dir():
+                env["AGENT_TRACE_DIR"] = os.path.abspath(trace_dir)
+            return runner.run(command, env)
+        finally:
+            auto_bootstrap.remove_bootstrap_dir(bootstrap_dir)
 
 
 _TELEMETRY_SUBCOMMAND_ATTRS = (
@@ -2592,14 +4147,29 @@ def _normalise_exit_code(value) -> int:
 
 
 def _run_handler(args: argparse.Namespace, handler):
-    """Run a CLI handler, turning non-object event data into a one-line refusal.
+    """Run a CLI handler, turning refused input into a one-line error.
 
-    Commands check event data before they print or write anything, so the
-    refusal matches ``share``: one ``Error:`` line on stderr and exit code 1.
+    Commands check event data and timestamps before they print or write
+    anything, so the refusal matches ``share``: one ``Error:`` line on stderr
+    and exit code 1. A session whose meta.json cannot be read is refused the
+    same way. So is a session ID prefix that matches several sessions, a
+    session whose events name another session or tenant, a session whose
+    events.ndjson holds a line that is not an event, and a session whose
+    tenant_id an OTLP export refuses. So is a session argument that cannot
+    name a session, such as ``..`` or a path.
     """
     try:
         return handler(args)
-    except NonObjectEventDataError as exc:
+    except (
+        NonObjectEventDataError,
+        UnusableTimestampError,
+        UnusableTenantError,
+        CognitiveDebtInputError,
+        CorruptSessionMetaError,
+        AmbiguousSessionPrefixError,
+        RefusedSessionError,
+        InvalidSessionIDError,
+    ) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
 
@@ -2726,7 +4296,8 @@ def _normalise_skills_argv(argv: list[str]) -> list[str]:
 
 def main() -> None:
     parser = build_parser()
-    argv = _normalise_skills_argv(_normalise_policy_argv(sys.argv[1:]))
+    raw_argv = sys.argv[1:]
+    argv = _normalise_skills_argv(_normalise_policy_argv(raw_argv))
     args = parser.parse_args(_normalise_eval_argv(argv))
 
     if not args.command:
@@ -2736,6 +4307,8 @@ def main() -> None:
     # hook subcommand is handled separately (reads stdin)
     if args.command == "hook":
         hook_args = ["--provider", getattr(args, "provider", "claude")]
+        if getattr(args, "metadata_only", False):
+            hook_args.append(METADATA_ONLY_FLAG)
         if args.event:
             hook_args.append(args.event)
         hook_main(hook_args)
@@ -2768,10 +4341,12 @@ def main() -> None:
         "why": cmd_why,
         "audit": cmd_audit,
         "verify": cmd_verify,
+        "validate": cmd_validate,
         "health": cmd_health,
         "share": cmd_share,
         "score": cmd_score,
         "pr-comment": cmd_pr_comment,
+        "review": cmd_review,
         "postmortem": cmd_postmortem,
         "eval": cmd_eval,
         "watch": cmd_watch,
@@ -2821,11 +4396,19 @@ def main() -> None:
         "backfill-meta": cmd_backfill_meta,
         "sample": cmd_sample,
         "server": cmd_server,
+        "labs": cmd_labs,
     }
 
     handler = handlers.get(args.command)
     if handler:
-        sys.exit(_run_with_product_telemetry(args, handler))
+        _warn_if_deprecated(raw_argv, args.command)
+        try:
+            result = _run_with_product_telemetry(args, handler)
+        except SystemExit:
+            _product_telemetry.maybe_show_research_invite(args.command)
+            raise
+        _product_telemetry.maybe_show_research_invite(args.command)
+        sys.exit(result)
     else:
         parser.print_help()
         sys.exit(1)

@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from .models import TraceEvent, SessionMeta
+from .models import TraceEvent
 from .store import TraceStore
 
 
@@ -165,6 +165,14 @@ def _parse_custom_rules(text: str) -> list[AnonymizationRule]:
             continue
         if stripped == "rules:":
             in_rules = True
+            continue
+        # An unindented key starts a new top-level section, which ends the
+        # rules list. A "- " item at column 0 is still a rule.
+        if line == stripped and not stripped.startswith("- "):
+            if current:
+                _try_add_rule(current, rules)
+            current = {}
+            in_rules = False
             continue
         if not in_rules:
             continue
@@ -312,7 +320,11 @@ def cmd_anonymize_export(args, out: TextIO = sys.stdout) -> int:
         "events": [json.loads(ev.to_json()) for ev in anonymized_events],
     }
 
-    Path(output_path).write_text(json.dumps(export_data, indent=2))
+    try:
+        Path(output_path).write_text(json.dumps(export_data, indent=2))
+    except OSError as exc:
+        sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+        return 1
 
     out.write(f"Anonymizing session {session_id[:16]}...\n\n")
     if result.total_replacements == 0:

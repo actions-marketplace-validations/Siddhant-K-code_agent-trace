@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import os
 import re
@@ -22,15 +23,39 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .cost import estimate_cost
-from .event_data import NonObjectEventDataError, require_object_event_data
+from .correlation import correlate_tool_events
+from .cost import cost_inputs_captured, estimate_cost
+from .entire_checkpoint import EntireCheckpointError
+from .event_data import (
+    NonObjectEventDataError,
+    UnusableTimestampError,
+    change_paths,
+    event_paths,
+    patch_paths,
+    tool_arguments,
+    require_object_event_data,
+    require_usable_timestamps,
+)
 from .explain import explain_session
+from .failures import count_session_errors
+from .http_post import no_redirect_opener, printable_ascii, redirect_hint, same_origin_opener
+from .inert import inert
 from .lint import lint_session
-from .models import EventType, SessionMeta, TraceEvent
+from .models import (
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    usable_count,
+    usable_number,
+    usable_object,
+    usable_time,
+)
+from .session_paths import normalise_path, session_cwd, shell_reads, shell_writes
 from .store import TraceStore
 
 
 COMMENT_MARKER = "<!-- agent-trace-pr-comment -->"
+_NOT_CAPTURED = "not captured"
 DEFAULT_GITHUB_API_URL = "https://api.github.com"
 DEFAULT_GITLAB_API_URL = "https://gitlab.com/api/v4"
 _HTTP_TIMEOUT = 15
@@ -70,7 +95,8 @@ class SessionSummary:
 
     session_id: str
     duration_seconds: float
-    cost_usd: float
+    # None when the trace records no model name or token usage.
+    cost_usd: float | None
     tool_calls: int
     models: list[str]
     status: str
@@ -82,6 +108,8 @@ class SessionSummary:
     lint_violations: int = 0
     lint_errors: int = 0
     lint_warnings: int = 0
+    # Lint rules that raised, so the lint counts above are incomplete.
+    lint_rules_not_run: list[str] = field(default_factory=list)
     redundant_reads: dict[str, int] = field(default_factory=dict)
     errors: int = 0
 
@@ -104,12 +132,85 @@ def _path_from_event(event: TraceEvent) -> str:
     ).strip()
 
 
-def _file_activity(events: list[TraceEvent]) -> tuple[list[str], list[str], dict[str, int]]:
+def _is_apply_patch(event: TraceEvent) -> bool:
+    return (
+        event.event_type == EventType.TOOL_CALL
+        and str(event.data.get("tool_name", "")).lower() == "apply_patch"
+    )
+
+
+# Arguments that hold ``apply_patch`` text; hooked Codex calls use ``command``.
+_PATCH_TEXT_KEYS = ("command", "input", "patch")
+
+
+def _patch_targets(event: TraceEvent) -> list[str]:
+    """Files an ``apply_patch`` call writes: paths in its patch text (the
+    whole arguments, or a ``command``, ``input`` or ``patch`` argument),
+    path arguments and an imported Codex ``changes`` argument."""
+    paths = event_paths(event, "apply_patch")
+    args = tool_arguments(event)[0]
+    for key in _PATCH_TEXT_KEYS:
+        text = args.get(key)
+        if isinstance(text, str):
+            paths.extend(patch_paths(text))
+    paths.extend(change_paths(args.get("changes")))
+    return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
+
+
+def _patch_refused(result: TraceEvent) -> bool:
+    """True when a patch result says it failed or was declined, and nothing
+    in it says it applied."""
+    data = result.data
+    code = data.get("exit_code")
+    code = code if isinstance(code, int) and not isinstance(code, bool) else None
+    passed = data.get("success") is True or data.get("ok") is True or code == 0
+    refused = (
+        result.event_type == EventType.ERROR
+        or data.get("is_error") is True
+        or data.get("declined") is True
+        or data.get("success") is False
+        or data.get("ok") is False
+        or (code is not None and code != 0)
+    )
+    return refused and not passed
+
+
+def _unapplied_patches(events: list[TraceEvent]) -> set[int]:
+    """Indexes of ``apply_patch`` calls whose one correlated result says the
+    patch failed or was declined, so it changed no file."""
+    if not any(map(_is_apply_patch, events)):
+        return set()
+    correlation = correlate_tool_events(events)
+    return {
+        call for result, call in correlation.outcome_calls.items()
+        if _is_apply_patch(events[call]) and _patch_refused(events[result])
+    }
+
+
+def _file_activity(
+    events: list[TraceEvent], cwd: str | None = None
+) -> tuple[list[str], list[str], dict[str, int]]:
+    """Return explicit file event ``(reads, writes, redundant reads)``.
+
+    With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
+    ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. An
+    ``apply_patch`` call writes every file it names, unless its result says
+    it failed or was declined.
+    """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
+    unapplied = _unapplied_patches(events)
 
-    for event in events:
+    for index, event in enumerate(events):
+        if _is_apply_patch(event):
+            if index in unapplied:
+                continue
+            for patched in _patch_targets(event):
+                modified.add(normalise_path(patched, cwd) if cwd is not None else patched)
+            continue
         path = _path_from_event(event)
+        if path and cwd is not None:
+            path = normalise_path(path, cwd)
         if not path:
             continue
         if event.event_type == EventType.FILE_READ:
@@ -129,6 +230,44 @@ def _file_activity(events: list[TraceEvent]) -> tuple[list[str], list[str], dict
     return sorted(read_counts), sorted(modified), redundant
 
 
+@dataclass(frozen=True)
+class FileActivity:
+    """Files one session read and wrote, relative to its working directory.
+
+    ``read`` and ``written`` combine explicit file events with the files a
+    shell command read or wrote (see :mod:`agent_trace.shell_split`).
+    ``explicit_written`` holds the writes seen as file or edit events.
+    ``redundant`` counts repeated explicit reads only.
+    """
+
+    read: list[str]
+    written: list[str]
+    explicit_written: frozenset[str]
+    redundant: dict[str, int]
+
+
+def session_file_activity(events: list[TraceEvent]) -> FileActivity:
+    """Return the file activity the PR summary and the Scope finding share."""
+
+    cwd = session_cwd(events)
+    reads, writes, redundant = _file_activity(events, cwd)
+    read = set(reads)
+    written = set(writes)
+    for event in events:
+        if _is_apply_patch(event):
+            continue
+        read.update(shell_reads(event, cwd))
+        written.update(shell_writes(event, cwd))
+    read.discard("")
+    written.discard("")
+    return FileActivity(
+        read=sorted(read),
+        written=sorted(written),
+        explicit_written=frozenset(writes),
+        redundant=redundant,
+    )
+
+
 def _models(events: list[TraceEvent]) -> list[str]:
     found: list[str] = []
     for event in events:
@@ -142,9 +281,12 @@ def _models(events: list[TraceEvent]) -> list[str]:
 
 
 def _duration(meta: SessionMeta, events: list[TraceEvent]) -> float:
-    if meta.total_duration_ms:
-        return max(0.0, meta.total_duration_ms / 1000.0)
-    if meta.ended_at is not None and meta.ended_at >= meta.started_at:
+    total_ms = usable_number(meta.total_duration_ms)
+    if total_ms:
+        return total_ms / 1000.0
+    started = usable_time(meta.started_at)
+    ended = usable_time(meta.ended_at)
+    if started is not None and ended is not None and ended >= started:
         return meta.ended_at - meta.started_at
     if len(events) >= 2:
         return max(0.0, events[-1].timestamp - events[0].timestamp)
@@ -152,7 +294,7 @@ def _duration(meta: SessionMeta, events: list[TraceEvent]) -> float:
 
 
 def _status(meta: SessionMeta, events: list[TraceEvent]) -> str:
-    ended = meta.ended_at is not None
+    ended = usable_time(meta.ended_at) is not None
     failed = False
     for event in events:
         if event.event_type == EventType.SESSION_END:
@@ -247,42 +389,45 @@ def summarize_session(store: TraceStore, session_id: str) -> SessionSummary:
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
     models = _models(events)
-    files_read, files_modified, redundant = _file_activity(events)
+    activity = session_file_activity(events)
     explanation = explain_session(store, session_id)
     lint = lint_session(store, session_id)
     non_redundant_findings = [
         finding for finding in lint.findings if finding.rule != "redundant-read"
     ]
 
-    try:
-        cost = estimate_cost(
-            store,
-            session_id,
-            model=models[0] if models else "sonnet",
-        ).total_cost
-    except (OSError, ValueError, TypeError):
-        cost = 0.0
+    cost: float | None = None
+    if models or cost_inputs_captured(events):
+        try:
+            cost = estimate_cost(
+                store,
+                session_id,
+                model=models[0] if models else "sonnet",
+            ).total_cost
+        except (OSError, ValueError, TypeError):
+            cost = None
 
-    error_events = sum(1 for event in events if event.event_type == EventType.ERROR)
+    error_events = count_session_errors(events)
     tool_events = sum(1 for event in events if event.event_type == EventType.TOOL_CALL)
 
     return SessionSummary(
         session_id=session_id,
         duration_seconds=_duration(meta, events),
         cost_usd=cost,
-        tool_calls=tool_events or meta.tool_calls,
+        tool_calls=tool_events or usable_count(meta.tool_calls),
         models=models,
         status=_status(meta, events),
-        files_read=files_read,
-        files_modified=files_modified,
+        files_read=activity.read,
+        files_modified=activity.written,
         phases=_categorical_phases(explanation.phases),
         test_runs=_test_runs(events),
         context_resets=_context_resets(events),
         lint_violations=len(non_redundant_findings),
         lint_errors=sum(1 for finding in non_redundant_findings if finding.level == "ERROR"),
         lint_warnings=sum(1 for finding in non_redundant_findings if finding.level == "WARN"),
-        redundant_reads=redundant,
-        errors=max(meta.errors, error_events),
+        lint_rules_not_run=[error.rule for error in lint.rule_errors],
+        redundant_reads=activity.redundant,
+        errors=max(usable_count(meta.errors), error_events),
     )
 
 
@@ -299,15 +444,306 @@ def _git(cwd: str | Path, *args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def current_branch(cwd: str | Path = ".") -> str:
-    """Return the source branch in CI or the current local Git branch."""
+def _branch_name(value: str, *, bare: bool = True) -> str:
+    """Return the branch a CI variable names, or "" for any other ref.
 
+    ``refs/heads/NAME`` gives NAME. With *bare*, a value that is not a ref is
+    already a branch name: Azure Pipelines gives one for GitHub repositories.
+    """
+
+    value = value.strip()
+    if value.startswith("refs/heads/"):
+        return value[len("refs/heads/"):]
+    return value if bare and not value.startswith("refs/") else ""
+
+
+def current_branch(cwd: str | Path = ".") -> str:
+    """Return the source branch in CI or the current local Git branch.
+
+    Bitbucket Pipelines and Azure Pipelines check out a detached ``HEAD``, so
+    their source branch comes from ``BITBUCKET_BRANCH``, and from
+    ``SYSTEM_PULLREQUEST_SOURCEBRANCH`` or a ``refs/heads/`` value of
+    ``BUILD_SOURCEBRANCH``.
+    """
+
+    return _ci_source_branch() or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+
+
+def _ci_source_branch() -> str:
+    """Return the source branch the CI variables name, or "" without one."""
     return (
         os.environ.get("GITHUB_HEAD_REF", "")
         or os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "")
         or os.environ.get("CI_COMMIT_REF_NAME", "")
-        or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        or os.environ.get("BITBUCKET_BRANCH", "")
+        or _branch_name(os.environ.get("SYSTEM_PULLREQUEST_SOURCEBRANCH", ""))
+        or _branch_name(os.environ.get("BUILD_SOURCEBRANCH", ""), bare=False)
     )
+
+
+def pull_request_base_branch() -> str:
+    """Return the branch a pull request job targets, or "" outside one.
+
+    GitHub sets ``GITHUB_BASE_REF``, GitLab
+    ``CI_MERGE_REQUEST_TARGET_BRANCH_NAME``, Bitbucket Pipelines
+    ``BITBUCKET_PR_DESTINATION_BRANCH``, Azure Pipelines
+    ``SYSTEM_PULLREQUEST_TARGETBRANCH``, and the Jenkins Gerrit Trigger
+    ``GERRIT_BRANCH`` for a change.
+    """
+
+    gerrit = os.environ.get("GERRIT_BRANCH", "") if os.environ.get("GERRIT_CHANGE_NUMBER") else ""
+    return (
+        os.environ.get("GITHUB_BASE_REF", "")
+        or os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "")
+        or os.environ.get("BITBUCKET_PR_DESTINATION_BRANCH", "")
+        or _branch_name(os.environ.get("SYSTEM_PULLREQUEST_TARGETBRANCH", ""))
+        or gerrit
+    ).strip()
+
+
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+# Bitbucket pull request pipelines give a 12-character BITBUCKET_COMMIT.
+_SHORT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+# (variable set only in a pull request job, variable holding its head SHA,
+#  whether the SHA may be abbreviated)
+_PULL_REQUEST_HEAD_VARS = (
+    ("BITBUCKET_PR_ID", "BITBUCKET_COMMIT", True),
+    ("SYSTEM_PULLREQUEST_PULLREQUESTID", "SYSTEM_PULLREQUEST_SOURCECOMMITID", False),
+    ("GERRIT_CHANGE_NUMBER", "GERRIT_PATCHSET_REVISION", False),
+)
+
+
+def _full_sha(cwd: str | Path, sha: str) -> str:
+    """Return the full SHA of the commit *sha* abbreviates, or "" if git cannot."""
+    if _SHA_RE.match(sha):
+        return sha
+    if not _SHORT_SHA_RE.match(sha):
+        return ""
+    full = _git(cwd, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+    return full if _SHA_RE.match(full) and full.lower().startswith(sha.lower()) else ""
+
+
+def pull_request_head_sha(cwd: str | Path = ".") -> tuple[bool, str]:
+    """Return ``(in_pull_request, head_sha)`` from CI event data.
+
+    In a GitHub pull request job the checkout is usually a synthetic merge
+    commit, so ``HEAD`` is not the PR head. The head SHA comes from the event
+    payload. GitLab merged results pipelines expose it in
+    ``CI_MERGE_REQUEST_SOURCE_BRANCH_SHA``. Azure Pipelines also builds a
+    merge commit and names the head in ``SYSTEM_PULLREQUEST_SOURCECOMMITID``.
+    Bitbucket Pipelines names it in ``BITBUCKET_COMMIT``, abbreviated in a
+    pull request pipeline, so git expands it in *cwd*. The Jenkins Gerrit
+    Trigger names it in ``GERRIT_PATCHSET_REVISION``. The SHA is empty when
+    the job is a pull request but the head cannot be read.
+    """
+
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+    if event_path:
+        try:
+            payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = None
+        pull = payload.get("pull_request") if isinstance(payload, dict) else None
+        if isinstance(pull, dict):
+            head = pull.get("head")
+            sha = head.get("sha") if isinstance(head, dict) else None
+            return True, sha if isinstance(sha, str) and _SHA_RE.match(sha) else ""
+    if os.environ.get("GITHUB_HEAD_REF"):
+        return True, ""
+    if os.environ.get("CI_MERGE_REQUEST_IID"):
+        sha = (
+            os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", "")
+            or os.environ.get("CI_COMMIT_SHA", "")
+        )
+        return True, sha if _SHA_RE.match(sha) else ""
+    for marker, key, abbreviated in _PULL_REQUEST_HEAD_VARS:
+        if os.environ.get(marker):
+            sha = os.environ.get(key, "").strip()
+            if abbreviated:
+                return True, _full_sha(cwd, sha)
+            return True, sha if _SHA_RE.match(sha) else ""
+    return False, ""
+
+
+def merge_group_range() -> str:
+    """Return ``base_sha...head_sha`` from a GitHub ``merge_group`` event, or "".
+
+    ``base_sha`` is the merge group's parent commit, so the range holds the
+    changes of the pull request being merged and none from pull requests
+    ahead of it in the queue.
+    """
+
+    group = _github_event().get("merge_group")
+    if not isinstance(group, dict):
+        return ""
+    base, head = group.get("base_sha"), group.get("head_sha")
+    if not (isinstance(base, str) and isinstance(head, str)):
+        return ""
+    if not (_SHA_RE.match(base) and _SHA_RE.match(head)):
+        return ""
+    return f"{base}...{head}"
+
+
+# GitHub names the branch it tests a merge group on
+# gh-readonly-queue/<base branch>/pr-<number>-<head SHA>.
+_MERGE_QUEUE_RE = re.compile(
+    r"^(?:refs/heads/)?gh-readonly-queue/.+/pr-([1-9][0-9]{0,9})-[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$"
+)
+# A pull request head branch read back from the API.
+_HEAD_REF_RE = re.compile(r"^[^\x00-\x20\x7f~^:?*\[\\]{1,255}$")
+
+
+def merge_queue_pull_request(branch: str) -> int | None:
+    """Return the pull request number a GitHub merge queue branch tests, or None."""
+    match = _MERGE_QUEUE_RE.match(branch.strip())
+    return int(match.group(1)) if match else None
+
+
+def merge_queue_branch(branch: str) -> str:
+    """Return the GitHub merge queue branch this job tests, or "".
+
+    That is *branch* when it is a merge queue branch, else ``GITHUB_REF`` in a
+    ``merge_group`` job, whose checkout can be a detached ``HEAD``.
+    """
+
+    if merge_queue_pull_request(branch) is not None:
+        return branch.strip()
+    if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
+        ref = os.environ.get("GITHUB_REF", "")
+        if merge_queue_pull_request(ref) is not None:
+            return ref.strip()
+    return ""
+
+
+def merge_queue_head_ref(
+    branch: str, *, opener: Callable[..., Any] | None = None
+) -> str:
+    """Return the head branch of the pull request a merge queue job tests.
+
+    Returns "" when :func:`merge_queue_branch` finds no merge queue branch or
+    the job is not a GitHub Actions job. Reads
+    ``GET /repos/{GITHUB_REPOSITORY}/pulls/{N}`` with ``GITHUB_TOKEN`` or
+    ``GH_TOKEN``. Raises PRCommentError when the pull request cannot be read.
+    """
+
+    number = merge_queue_pull_request(merge_queue_branch(branch))
+    if number is None or os.environ.get("GITHUB_ACTIONS") != "true":
+        return ""
+    project = os.environ.get("GITHUB_REPOSITORY", "")
+    if not _valid_project(project, "github"):
+        raise PRCommentError("GITHUB_REPOSITORY is not an owner/repo name")
+    api_url = _validate_api_url(os.environ.get("GITHUB_API_URL", "") or DEFAULT_GITHUB_API_URL)
+    token, _ = _platform_token("github")
+    data = _request_json(
+        "GET", f"{api_url}/repos/{project}/pulls/{number}", token,
+        platform="github", opener=opener,
+    )
+    head = data.get("head") if isinstance(data, dict) else None
+    ref = head.get("ref") if isinstance(head, dict) else None
+    if not isinstance(ref, str) or not _HEAD_REF_RE.match(ref):
+        raise PRCommentError(f"GitHub API returned no head branch for pull request #{number}")
+    return ref
+
+
+def resolve_merge_queue_branch(
+    branch: str, *, prog: str, opener: Callable[..., Any] | None = None
+) -> str:
+    """Return the branch to link sessions by in a GitHub merge queue job.
+
+    In a merge queue job that is the head branch of the pull request being
+    merged. When that cannot be read, a warning is written and the merge
+    queue branch is returned: :func:`reviewability.link_by_changed_files`
+    treats it as unknown, so sessions are linked by the files the pull
+    request changes. Outside a merge queue job *branch* is returned.
+    """
+
+    queue = merge_queue_branch(branch)
+    if not queue:
+        return branch
+    try:
+        ref = merge_queue_head_ref(queue, opener=opener)
+    except PRCommentError as exc:
+        sys.stderr.write(
+            f"{prog}: cannot read the head branch of pull request "
+            f"#{merge_queue_pull_request(queue)} in the merge queue: {exc}. "
+            "Sessions are linked by the files it changes, not by branch.\n"
+        )
+        return queue
+    return ref or queue
+
+
+def head_commit_timestamp(cwd: str | Path = ".") -> float | None:
+    """Commit time of the branch head, or None when it cannot be resolved.
+
+    Outside a pull request job this is ``HEAD``. Inside one it is the PR head
+    commit, which must be present in the clone.
+    """
+
+    in_pull_request, sha = pull_request_head_sha(cwd)
+    if in_pull_request:
+        if not sha:
+            return None
+        raw = _git(cwd, "show", "-s", "--format=%ct", f"{sha}^{{commit}}")
+    else:
+        raw = _git(cwd, "log", "-1", "--format=%ct")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def select_sessions_with_link(
+    store: TraceStore,
+    requested_session: str | None = None,
+    *,
+    branch: str = "",
+    cwd: str | Path = ".",
+) -> tuple[list[str], str]:
+    """Resolve sessions like :func:`select_sessions` and say how they were linked.
+
+    The link is ``explicit`` for a named session, ``branch`` when session
+    attribution matches the branch, ``commit_time`` when the session start
+    closest to the head commit time was chosen, and ``latest`` otherwise. In
+    a pull request job the head commit is the PR head, never the synthetic
+    merge commit. When that head is not available there is no commit match.
+    Only a session whose start time is usable can be the commit match. When
+    no session has one, the link is ``latest``.
+    """
+
+    if requested_session:
+        session_id = store.find_session(requested_session)
+        if not session_id:
+            raise PRCommentError(f"Session not found: {requested_session}")
+        return [session_id], "explicit"
+
+    sessions = store.list_sessions()
+    if not sessions:
+        raise PRCommentError("No agent-trace sessions found")
+
+    active_branch = branch or current_branch(cwd)
+    if active_branch and active_branch != "HEAD":
+        matching = [
+            meta for meta in sessions
+            if str(usable_object(meta.attribution).get("git_branch", "")) == active_branch
+        ]
+        if matching:
+            return [meta.session_id for meta in reversed(matching)], "branch"
+
+    timestamp = head_commit_timestamp(cwd)
+    starts = [
+        (started, meta) for meta in sessions
+        if (started := usable_time(meta.started_at)) is not None
+    ]
+    if timestamp is None or not starts:
+        return [sessions[0].session_id], "latest"
+
+    _, closest = min(
+        starts,
+        key=lambda item: (abs(item[0] - timestamp), -item[0]),
+    )
+    return [closest.session_id], "commit_time"
 
 
 def select_sessions(
@@ -320,40 +756,15 @@ def select_sessions(
     """Resolve an explicit session or all sessions attributed to the branch.
 
     Older/imported traces can lack branch attribution.  For those, the session
-    whose start time is closest to the current commit timestamp is selected,
-    as specified by the issue, with the latest trace as a final fallback.
+    whose usable start time is closest to the current commit timestamp is
+    selected, as specified by the issue, with the latest trace as a final
+    fallback. The latest trace is also used when no session has a usable
+    start time.
     """
 
-    if requested_session:
-        session_id = store.find_session(requested_session)
-        if not session_id:
-            raise PRCommentError(f"Session not found: {requested_session}")
-        return [session_id]
-
-    sessions = store.list_sessions()
-    if not sessions:
-        raise PRCommentError("No agent-trace sessions found")
-
-    active_branch = branch or current_branch(cwd)
-    if active_branch and active_branch != "HEAD":
-        matching = [
-            meta for meta in sessions
-            if str((meta.attribution or {}).get("git_branch", "")) == active_branch
-        ]
-        if matching:
-            return [meta.session_id for meta in reversed(matching)]
-
-    commit_timestamp = _git(cwd, "log", "-1", "--format=%ct")
-    try:
-        timestamp = float(commit_timestamp)
-    except (TypeError, ValueError):
-        return [sessions[0].session_id]
-
-    closest = min(
-        sessions,
-        key=lambda meta: (abs(meta.started_at - timestamp), -meta.started_at),
-    )
-    return [closest.session_id]
+    return select_sessions_with_link(
+        store, requested_session, branch=branch, cwd=cwd
+    )[0]
 
 
 _INLINE_MARKDOWN_RE = re.compile(r"([\\*_[\]()~])")
@@ -367,7 +778,7 @@ def _normalise_display_text(value: Any) -> str:
 def _safe_text(value: Any) -> str:
     """Escape trace-derived text for an inline GitHub/GitLab Markdown context."""
 
-    normalised = _normalise_display_text(value)
+    normalised = inert(_normalise_display_text(value))
     escaped = html.escape(normalised, quote=False)
     escaped = _INLINE_MARKDOWN_RE.sub(r"\\\1", escaped)
     # Prevent trace-derived text from creating bot-authored mentions or ending
@@ -379,7 +790,7 @@ def _safe_code_text(value: Any) -> str:
     """Escape text that will be wrapped in a single-backtick code span."""
 
     return (
-        html.escape(_normalise_display_text(value), quote=False)
+        html.escape(inert(_normalise_display_text(value)), quote=False)
         .replace("@", "&#64;")
         .replace("`", "&#96;")
     )
@@ -448,38 +859,70 @@ def _safe_share_url(raw_url: str, session_id: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, query, ""))
 
 
-def render_comment(summaries: list[SessionSummary], share_url: str = "") -> str:
-    """Render one idempotently identifiable Markdown PR comment."""
+def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = False) -> list[str]:
+    """Return the session summary table.
 
-    if not summaries:
-        raise ValueError("at least one session summary is required")
+    With ``drop_uncaptured``, the Cost and Model rows or columns are left out
+    when no session captured them.
+    """
 
-    lines = [COMMENT_MARKER, "## agent-trace session summary", ""]
+    show_cost = not drop_uncaptured or any(s.cost_usd is not None for s in summaries)
+    show_model = not drop_uncaptured or any(s.models for s in summaries)
     if len(summaries) == 1:
         summary = summaries[0]
-        model = ", ".join(summary.models) if summary.models else "unknown"
-        lines.extend([
+        model = ", ".join(summary.models) if summary.models else _NOT_CAPTURED
+        cost = (
+            f"{_NOT_CAPTURED}: no model or token usage recorded"
+            if summary.cost_usd is None
+            else f"${summary.cost_usd:.4f} (estimate)"
+        )
+        lines = [
             "| | |",
             "|---|---|",
             f"| **Session** | `{_table_text(summary.session_id)}` · {_format_duration(summary.duration_seconds)} |",
-            f"| **Cost** | ${summary.cost_usd:.4f} ({summary.tool_calls} tool calls) |",
-            f"| **Model** | {_table_text(model)} |",
-            f"| **Status** | {_table_text(summary.status)} |",
-        ])
-    else:
-        lines.extend([
-            "| Session | Duration | Cost | Tool calls | Model | Status |",
-            "|---|---:|---:|---:|---|---|",
-        ])
-        for summary in summaries:
-            model = ", ".join(summary.models) if summary.models else "unknown"
-            lines.append(
-                f"| `{_table_text(summary.session_id)}` | "
-                f"{_format_duration(summary.duration_seconds)} | "
-                f"${summary.cost_usd:.4f} | {summary.tool_calls} | "
-                f"{_table_text(model)} | {_table_text(summary.status)} |"
-            )
+        ]
+        if show_cost:
+            lines.append(f"| **Cost** | {cost} |")
+        lines.append(f"| **Tool calls** | {summary.tool_calls} |")
+        if show_model:
+            lines.append(f"| **Model** | {_table_text(model)} |")
+        lines.append(f"| **Status** | {_table_text(summary.status)} |")
+        return lines
 
+    columns = [("Session", "---"), ("Duration", "---:")]
+    if show_cost:
+        columns.append(("Est. cost", "---:"))
+    columns.append(("Tool calls", "---:"))
+    if show_model:
+        columns.append(("Model", "---"))
+    columns.append(("Status", "---"))
+    lines = [
+        "| " + " | ".join(name for name, _ in columns) + " |",
+        "|" + "|".join(align for _, align in columns) + "|",
+    ]
+    for summary in summaries:
+        model = ", ".join(summary.models) if summary.models else _NOT_CAPTURED
+        cost = (
+            _NOT_CAPTURED if summary.cost_usd is None else f"${summary.cost_usd:.4f}"
+        )
+        cells = [
+            f"`{_table_text(summary.session_id)}`",
+            _format_duration(summary.duration_seconds),
+        ]
+        if show_cost:
+            cells.append(cost)
+        cells.append(str(summary.tool_calls))
+        if show_model:
+            cells.append(_table_text(model))
+        cells.append(_table_text(summary.status))
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
+
+
+def _activity_lines(summaries: list[SessionSummary]) -> list[str]:
+    """Return the "What the agent did" and "Flags" sections, each after a blank line."""
+
+    lines: list[str] = []
     files_read = {path for summary in summaries for path in summary.files_read}
     files_modified = {path for summary in summaries for path in summary.files_modified}
     phases: list[str] = []
@@ -515,6 +958,9 @@ def render_comment(summaries: list[SessionSummary], share_url: str = "") -> str:
     lint_count = sum(summary.lint_violations for summary in summaries)
     lint_errors = sum(summary.lint_errors for summary in summaries)
     lint_warnings = sum(summary.lint_warnings for summary in summaries)
+    lint_not_run = sorted({
+        rule for summary in summaries for rule in summary.lint_rules_not_run
+    })
     error_count = sum(summary.errors for summary in summaries)
 
     lines.extend(["", "### Flags"])
@@ -538,14 +984,25 @@ def render_comment(summaries: list[SessionSummary], share_url: str = "") -> str:
         lines.append(
             f"- ⚠️ {lint_count} lint {_plural(lint_count, 'violation')}{suffix}"
         )
-    else:
+    elif not lint_not_run:
         lines.append("- ✅ No lint violations")
+    if lint_not_run:
+        names = ", ".join(f"`{_safe_code_text(rule)}`" for rule in lint_not_run)
+        lines.append(
+            f"- ⚠️ Lint could not run {len(lint_not_run)} "
+            f"{_plural(len(lint_not_run), 'rule')}: {names}"
+        )
     if error_count:
         lines.append(f"- ❌ {error_count} {_plural(error_count, 'error')}")
     else:
         lines.append("- ✅ No errors")
+    return lines
 
-    lines.extend(["", "<details>", "<summary>Replay this session</summary>", "", "```bash"])
+
+def _replay_lines(summaries: list[SessionSummary], share_url: str) -> list[str]:
+    """Return the replay commands in a bash block, then any HTML replay links."""
+
+    lines = ["```bash"]
     for summary in summaries:
         safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", summary.session_id)
         lines.append(f"agent-strace replay {safe_id}")
@@ -561,7 +1018,80 @@ def render_comment(summaries: list[SessionSummary], share_url: str = "") -> str:
         lines.append(f"Or [view the HTML replay](<{links[0]}>)")
     elif links:
         lines.append("HTML replays: " + " · ".join(f"[session {index + 1}](<{link}>)" for index, link in enumerate(links)))
+    return lines
+
+
+def render_comment(
+    summaries: list[SessionSummary],
+    share_url: str = "",
+    review_section: str = "",
+) -> str:
+    """Render one idempotently identifiable Markdown PR comment.
+
+    ``review_section`` is optional Markdown from ``pr-comment --review``. With
+    it, the comment leads with the review, and the session table, flags and
+    replay commands follow in a collapsed block.
+    """
+
+    if not summaries:
+        raise ValueError("at least one session summary is required")
+
+    if review_section:
+        lines = [
+            COMMENT_MARKER, "## agent-trace review", "", review_section.rstrip("\n"), "",
+            "<details>", "<summary>Session details</summary>", "",
+        ]
+        lines.extend(_session_table(summaries, drop_uncaptured=True))
+        lines.extend(_activity_lines(summaries))
+        lines.extend(["", "### Replay", ""])
+        lines.extend(_replay_lines(summaries, share_url))
+        if lines[-1]:
+            lines.append("")
+        lines.extend(["</details>", ""])
+        return "\n".join(lines)
+
+    lines = [COMMENT_MARKER, "## agent-trace session summary", ""]
+    lines.extend(_session_table(summaries))
+    lines.extend(_activity_lines(summaries))
+    lines.extend(["", "<details>", "<summary>Replay this session</summary>", ""])
+    lines.extend(_replay_lines(summaries, share_url))
     lines.extend(["", "</details>", ""])
+    return "\n".join(lines)
+
+
+# Kept for importers. The no-session comment no longer prints it: the review
+# section already says no session is linked.
+NO_SESSION_NOTE = (
+    "No agent-trace session was linked to this branch, so there is no session "
+    "summary. The findings read no session evidence. External evidence, when "
+    "requested, is listed as found."
+)
+
+
+ENTIRE_LEAD = (
+    "No agent-trace session was linked to this pull request, so the findings "
+    "below read the Entire checkpoints named in its commits. "
+    "Checkpoints are reported by the author, not derived in CI."
+)
+
+
+def render_review_comment(review_section: str, lead: str | None = None) -> str:
+    """Render the PR comment for ``pr-comment --review`` when no session exists.
+
+    It carries the same marker as :func:`render_comment`, so a later run with
+    a session updates the same comment. The review section leads with the
+    check result, then says that no session is linked. *lead*, as when the
+    findings come from a review note or Entire checkpoints, follows the check
+    result.
+    """
+
+    if not review_section:
+        raise ValueError("a review section is required")
+    section = review_section.rstrip("\n")
+    if lead:
+        verdict, _, rest = section.partition("\n\n")
+        section = f"{verdict}\n\n{lead}" + (f"\n\n{rest}" if rest else "")
+    lines = [COMMENT_MARKER, "## agent-trace review", "", section, ""]
     return "\n".join(lines)
 
 
@@ -582,6 +1112,11 @@ def _request_json(
     opener: Callable[..., Any] | None = None,
     token_header: str = "",
 ) -> Any:
+    if token and not printable_ascii(token):
+        raise PRCommentError(
+            f"{platform.title()} API request not sent: the token holds a character "
+            "that is not printable ASCII, such as a newline"
+        )
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
         "Accept": "application/vnd.github+json" if platform == "github" else "application/json",
@@ -597,16 +1132,32 @@ def _request_json(
             headers[token_header or "PRIVATE-TOKEN"] = token
 
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    open_url = opener or urllib.request.urlopen
+    # GETs follow a redirect only to the same scheme, host and port, so the
+    # token stays on that host. GitHub answers a GET for a renamed
+    # repository with 301 to the same host. Other methods never follow one:
+    # urllib would re-send a redirected POST as a GET with no body, still
+    # carrying the token.
+    no_redirect = opener is None and method != "GET"
+    if opener is not None:
+        open_url = opener
+    elif no_redirect:
+        open_url = no_redirect_opener().open
+    else:
+        open_url = same_origin_opener().open
     try:
         with open_url(request, timeout=_HTTP_TIMEOUT) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
+        exc.close()
+        hint = redirect_hint(exc) if no_redirect else ""
         raise PRCommentError(
-            f"{platform.title()} API request failed with HTTP {exc.code}: {exc.reason}"
+            f"{platform.title()} API request failed with HTTP {exc.code}: "
+            f"{inert(exc.reason)}{hint}"
         ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise PRCommentError(f"{platform.title()} API request failed: {exc}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        # A proxy that refuses CONNECT puts its own reason phrase in exc. A
+        # response cut short raises IncompleteRead, an HTTPException.
+        raise PRCommentError(f"{platform.title()} API request failed: {inert(exc)}") from exc
 
     if not raw:
         return None
@@ -897,28 +1448,123 @@ def _platform_token(platform: str) -> tuple[str, str]:
 def cmd_pr_comment(args: argparse.Namespace) -> int:
     """CLI handler for ``agent-strace pr-comment``."""
 
-    store = TraceStore(args.trace_dir)
+    use_entire = bool(getattr(args, "entire", False))
+    # --entire reads the store only to find a linked session; it never writes it.
+    store = TraceStore(args.trace_dir, read_only=use_entire)
     platform = str(getattr(args, "platform", "github") or "github").lower()
     requested = getattr(args, "session_id", None)
-    branch = current_branch()
+    review = bool(getattr(args, "review", False))
+    from_note = bool(getattr(args, "from_note", False))
+    rev_range = getattr(args, "commits", "") or ""
+    ci_checks = bool(getattr(args, "ci_checks", False))
+    coverage_path = getattr(args, "coverage", "") or ""
+    review_exit = 0
+    lead = None
 
+    for flag, given in (
+        ("--from-note", from_note),
+        ("--entire", use_entire),
+        ("--strict-links", bool(getattr(args, "strict_links", False))),
+        ("--ci-checks", ci_checks),
+        ("--coverage", bool(coverage_path)),
+    ):
+        if given and not review:
+            sys.stderr.write(f"pr-comment: {flag} needs --review\n")
+            return 2
+    if review:
+        from .external_evidence import ExternalEvidenceError, external_from_args
+        from .reviewability import (
+            ReviewConfigError,
+            artifacts_from_args,
+            disclosure_from_args,
+            evidence_args_error,
+            threshold_from_args,
+        )
+
+        error = evidence_args_error(
+            use_entire=use_entire, rev_range=rev_range, from_note=from_note,
+        )
+        if error:
+            sys.stderr.write(f"pr-comment: {error}\n")
+            return 2
+        try:
+            threshold = threshold_from_args(args)
+            disclosure = disclosure_from_args(args)
+            artifacts = artifacts_from_args(args)
+            external = external_from_args(args)
+        except (ReviewConfigError, ExternalEvidenceError) as exc:
+            sys.stderr.write(f"pr-comment: {exc}\n")
+            return 2
+
+    branch = current_branch()
+    if platform == "github":
+        branch = resolve_merge_queue_branch(branch, prog="pr-comment")
     try:
-        session_ids = select_sessions(store, requested, branch=branch)
-        # summarize_session reads the data of every event.
-        for session_id in session_ids:
-            require_object_event_data(
-                store.load_events(session_id), session_id=session_id
+        review_section = ""
+        if review:
+            from .ci_crosscheck import read_ci
+            from .review_note import comment_lead
+            from .reviewability import (
+                coverage_from_args,
+                link_sessions,
+                pr_changed_files,
+                render_markdown,
+                report_by_evidence_order,
+                strict_link_split,
+                with_coverage,
             )
+
+            changed = pr_changed_files(external.commits if external else "")
+            linked = link_sessions(
+                store, [requested] if requested else [], branch=branch, changed_files=changed
+            )
+            strict = bool(getattr(args, "strict_links", False))
+            report, source = report_by_evidence_order(
+                store, linked, threshold, branch=branch, artifacts=artifacts,
+                external=external, disclosure=disclosure, use_entire=use_entire,
+                from_note=from_note, rev_range=rev_range, prog="pr-comment",
+                changed_files=changed, strict_links=strict,
+                ci=read_ci(rev_range=rev_range, prog="pr-comment") if ci_checks else None,
+            )
+            report = with_coverage(
+                report, coverage_from_args(args, prog="pr-comment"), changed
+            )
+            if strict:
+                # The comment summarizes only the sessions the review kept.
+                linked, _ = strict_link_split(linked)
+            if source == "entire":
+                # The findings did not read the sessions linked here, so the
+                # comment neither checks nor summarizes them.
+                session_ids = []
+                lead = ENTIRE_LEAD
+            else:
+                session_ids = [item.session_id for item in linked]
+                if source == "note":
+                    lead = comment_lead(report)
+            review_section = render_markdown(report, heading="")
+            review_exit = report.exit_code
+        else:
+            session_ids, _ = select_sessions_with_link(store, requested, branch=branch)
+        # summarize_session reads the data and the timestamp of every event.
+        for session_id in session_ids:
+            events = store.load_events(session_id)
+            require_object_event_data(events, session_id=session_id)
+            require_usable_timestamps(events, session_id=session_id)
         summaries = [summarize_session(store, session_id) for session_id in session_ids]
         share_url = (
             getattr(args, "share_url", "")
             or os.environ.get("AGENT_STRACE_REPLAY_URL", "")
         )
-        body = render_comment(summaries, share_url=share_url)
+        if summaries:
+            body = render_comment(
+                summaries, share_url=share_url, review_section=review_section
+            )
+        else:
+            body = render_review_comment(review_section, lead)
 
         if getattr(args, "dry_run", False):
             sys.stdout.write(body)
-            return 0
+            return review_exit
 
         token, token_header = _platform_token(platform)
         if not token:
@@ -942,27 +1588,40 @@ def cmd_pr_comment(args: argparse.Namespace) -> int:
         action = post_or_update_comment(
             target, body, token, token_header=token_header
         )
-    except NonObjectEventDataError:
+    except (NonObjectEventDataError, UnusableTimestampError):
         raise
+    except EntireCheckpointError as exc:
+        # An unreadable or too long --commits range is a usage error, as in review.
+        sys.stderr.write(f"pr-comment: {exc}\n")
+        return 2
     except (PRCommentError, OSError, ValueError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"pr-comment: {exc}\n")
         return 1
 
     noun = "PR" if platform == "github" else "MR"
     sys.stdout.write(f"{action.title()} agent-trace comment on {noun} #{target.number}.\n")
-    return 0
+    if review_exit:
+        sys.stderr.write("pr-comment: reviewability check failed the threshold.\n")
+    return review_exit
 
 
 __all__ = [
     "COMMENT_MARKER",
+    "FileActivity",
     "PRCommentError",
     "ReviewTarget",
     "SessionSummary",
     "cmd_pr_comment",
     "current_branch",
+    "head_commit_timestamp",
     "post_or_update_comment",
+    "pull_request_base_branch",
+    "pull_request_head_sha",
     "render_comment",
+    "render_review_comment",
     "resolve_target",
     "select_sessions",
+    "select_sessions_with_link",
+    "session_file_activity",
     "summarize_session",
 ]

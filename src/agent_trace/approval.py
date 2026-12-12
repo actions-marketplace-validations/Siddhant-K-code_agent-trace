@@ -11,6 +11,10 @@ Approval requests are stored as JSON files:
 
 States: pending → approved | denied
 
+The allowed states and transitions are defined once in ``APPROVAL_STATES``
+and ``_TRANSITIONS``. Decisions are applied under the store write lock, so
+exactly one of several concurrent approve/deny calls wins.
+
 Usage:
     # List pending approval requests
     agent-strace approval list
@@ -23,6 +27,9 @@ Usage:
 
     # Show details of a request
     agent-strace approval show <request-id>
+
+show, approve and deny take a request ID or a unique prefix of one. An exact
+ID wins. A prefix that matches several requests is refused.
 """
 
 from __future__ import annotations
@@ -37,11 +44,34 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from .store import TraceStore
+from .inert import inert
+from .process_identity import PID_REUSED_REASON, pid_reused
+from .store import TraceStore, _write_atomic, validate_stored_id
 
 ApprovalState = Literal["pending", "approved", "denied"]
 
+PENDING: ApprovalState = "pending"
+APPROVED: ApprovalState = "approved"
+DENIED: ApprovalState = "denied"
+
+APPROVAL_STATES: frozenset[str] = frozenset({PENDING, APPROVED, DENIED})
+DECIDED_STATES: frozenset[str] = frozenset({APPROVED, DENIED})
+
+# Allowed state transitions. Decided states are terminal.
+_TRANSITIONS: dict[str, frozenset[str]] = {
+    PENDING: frozenset({APPROVED, DENIED}),
+    APPROVED: frozenset(),
+    DENIED: frozenset(),
+}
+
+PollOutcome = Literal["approved", "denied", "timeout", "not_found", "invalid"]
+
 _APPROVALS_DIR = ".approvals"
+
+
+def can_transition(current: str, target: str) -> bool:
+    """Return True when ``current`` -> ``target`` is an allowed transition."""
+    return target in _TRANSITIONS.get(current, frozenset())
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +87,10 @@ class ApprovalRequest:
     tool_input: dict = field(default_factory=dict)
     event_id: str = ""
     agent_pid: int = 0
-    state: ApprovalState = "pending"
+    # Start-time identity of agent_pid when the request was made (see
+    # process_identity.py). Empty when unknown, including older records.
+    agent_start_time: str = ""
+    state: ApprovalState = PENDING
     created_at: float = field(default_factory=time.time)
     decided_at: float | None = None
     decided_by: str = ""
@@ -68,8 +101,38 @@ class ApprovalRequest:
 
     @classmethod
     def from_json(cls, text: str) -> "ApprovalRequest":
+        """Parse a stored request. Raises ``ValueError`` on an unknown state."""
         d = json.loads(text)
+        if not isinstance(d, dict):
+            raise ValueError("approval record must be a JSON object")
+        state = d.get("state", PENDING)
+        if not isinstance(state, str) or state not in APPROVAL_STATES:
+            raise ValueError(f"invalid approval state: {state!r}")
         return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+
+
+@dataclass(frozen=True)
+class PollResult:
+    """Result of :func:`wait_for_decision`.
+
+    ``outcome`` is one of:
+      - ``approved`` / ``denied``: a decision was recorded
+      - ``timeout``: the request was still pending when the timeout expired
+      - ``not_found``: no request file exists for the ID
+      - ``invalid``: the request file exists but cannot be parsed or has an
+        unknown state
+    """
+
+    outcome: PollOutcome
+    request: ApprovalRequest | None = None
+
+    @property
+    def decided(self) -> bool:
+        return self.outcome in DECIDED_STATES
+
+    @property
+    def timed_out(self) -> bool:
+        return self.outcome == "timeout"
 
 
 # ---------------------------------------------------------------------------
@@ -85,10 +148,11 @@ def _request_path(store: TraceStore, request_id: str) -> Path:
 
 
 def save_request(store: TraceStore, req: ApprovalRequest) -> Path:
-    d = _approvals_dir(store)
-    d.mkdir(parents=True, exist_ok=True)
+    """Persist a request atomically so concurrent readers never see a partial file."""
+    if req.state not in APPROVAL_STATES:
+        raise ValueError(f"invalid approval state: {req.state!r}")
     path = _request_path(store, req.request_id)
-    path.write_text(req.to_json())
+    _write_atomic(path, req.to_json())
     return path
 
 
@@ -119,17 +183,91 @@ def list_requests(store: TraceStore,
     return requests
 
 
+def _request_id_error(request_id: object) -> str:
+    """Return why ``request_id`` cannot name a request, or "" when it can.
+
+    The message never quotes the argument, so a control character in it
+    never reaches the terminal.
+    """
+    try:
+        # A value that is not a string is refused like an empty one.
+        validate_stored_id(
+            request_id if isinstance(request_id, str) else "", "request ID",
+        )
+    except ValueError as exc:
+        return str(exc)
+    return ""
+
+
+def _resolve_request(
+    store: TraceStore, request_id: str,
+) -> tuple[Path | None, ApprovalRequest | None, str]:
+    """Resolve a request ID or prefix to (path, request, error).
+
+    ``show``, ``approve`` and ``deny`` all use this lookup. An exact ID wins.
+    Otherwise the argument must start exactly one request ID. It is compared
+    as plain text, so ``*``, ``?`` and ``[`` match only themselves. A matching
+    file counts even when its record cannot be read, and a symlink counts but
+    is never followed, so a prefix never skips one request to reach another.
+    ``error`` is set when the argument is refused, matches no request or
+    several requests, or when the one request it names has an invalid record.
+    """
+    error = _request_id_error(request_id)
+    if error:
+        return None, None, error
+    matches: dict[str, os.DirEntry] = {}
+    try:
+        with os.scandir(_approvals_dir(store)) as entries:
+            for entry in entries:
+                name = entry.name
+                if (
+                    name.endswith(".json")
+                    and name[:-len(".json")].startswith(request_id)
+                ):
+                    matches[name[:-len(".json")]] = entry
+    except OSError:
+        # A missing or unreadable directory holds no requests. A listing that
+        # fails part way is dropped, so a partial list never picks a request.
+        matches = {}
+    if request_id in matches:
+        found = request_id
+    elif len(matches) == 1:
+        (found,) = matches
+    elif not matches:
+        return None, None, f"Request not found: {inert(request_id)}"
+    else:
+        ids = sorted(matches)
+        named = ", ".join(inert(i) for i in ids[:5])
+        if len(ids) > 5:
+            named += f" and {len(ids) - 5} more"
+        return None, None, (
+            f"Request ID prefix {inert(request_id)} matches "
+            f"{len(ids)} requests: {named}"
+        )
+    entry = matches[found]
+    path = Path(entry.path)
+    try:
+        # A symlink counts as a match but is never followed. Reading a FIFO
+        # or a device file could block, so only a regular file is opened.
+        if entry.is_symlink():
+            raise ValueError("is a symlink")
+        if not entry.is_file(follow_symlinks=False):
+            raise ValueError("not a regular file")
+        return path, ApprovalRequest.from_json(path.read_text()), ""
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, None, (
+            f"Request {inert(found)} has an invalid record: {inert(exc)}"
+        )
+
+
 def find_request(store: TraceStore, prefix: str) -> ApprovalRequest | None:
-    """Find a request by ID prefix."""
-    d = _approvals_dir(store)
-    if not d.exists():
-        return None
-    for f in d.glob(f"{prefix}*.json"):
-        try:
-            return ApprovalRequest.from_json(f.read_text())
-        except Exception:
-            continue
-    return None
+    """Return the request that an ID or unique ID prefix names, or None.
+
+    The rules are those of ``approval show``, ``approve`` and ``deny``. None
+    means the argument was refused, matched no request or several requests,
+    or named a request whose record cannot be read.
+    """
+    return _resolve_request(store, prefix)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -144,8 +282,15 @@ def create_approval_request(
     tool_input: dict | None = None,
     event_id: str = "",
     agent_pid: int = 0,
+    agent_start_time: str = "",
 ) -> ApprovalRequest:
-    """Create and persist a new pending approval request."""
+    """Create and persist a new pending approval request.
+
+    ``agent_start_time`` is the identity of ``agent_pid`` from
+    :func:`process_identity.process_identity`, taken when the PID was known
+    to be the agent. Approve and deny refuse to signal when it no longer
+    matches.
+    """
     req = ApprovalRequest(
         session_id=session_id,
         rule_name=rule_name,
@@ -153,9 +298,88 @@ def create_approval_request(
         tool_input=tool_input or {},
         event_id=event_id,
         agent_pid=agent_pid,
+        agent_start_time=agent_start_time,
     )
     save_request(store, req)
     return req
+
+
+def _decide(
+    store: TraceStore,
+    request_id: str,
+    target: ApprovalState,
+    decided_by: str,
+    reason: str | None = None,
+) -> tuple[ApprovalRequest | None, str]:
+    """Apply ``pending -> target`` atomically under the store write lock.
+
+    Returns (request, "") on success or (None, error message) otherwise. The
+    load, state check, and write happen under one lock, so when several
+    deciders race exactly one succeeds and the rest see the recorded state.
+    """
+    error = _request_id_error(request_id)
+    if error:
+        return None, error
+    if not _approvals_dir(store).is_dir():
+        return None, f"Request not found: {inert(request_id)}"
+    with store.write_lock():
+        path, req, error = _resolve_request(store, request_id)
+        if req is None or path is None:
+            return None, error
+        if not can_transition(req.state, target):
+            return None, f"Request already {req.state}"
+        req.state = target
+        req.decided_at = time.time()
+        req.decided_by = decided_by or os.environ.get("USER", "")
+        if reason is not None:
+            req.reason = reason
+        _write_atomic(path, req.to_json())
+    return req, ""
+
+
+def _known_pid(pid: object) -> int | None:
+    """Return ``pid`` if it names a single process, else ``None``.
+
+    0, negative values and non-integers are never signalled: ``os.kill``
+    treats 0 and negative PIDs as process groups.
+    """
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        return pid
+    return None
+
+
+def _signal_agent(
+    pid: object, sig: int | None, done: str, skip_flag: str,
+    start_time: object = "",
+) -> str:
+    """Send ``sig`` to the request's agent and describe what happened.
+
+    ``sig`` is ``None`` when the caller opted out with ``skip_flag``. The
+    decision is already recorded, so a missing PID, a PID that now belongs
+    to another process, or a failed signal is reported, not treated as an
+    error.
+    """
+    known = _known_pid(pid)
+    if known is None:
+        return (
+            "decision recorded, but no agent was signalled because the request "
+            "has no agent PID (run watch with --agent-pid to let approval "
+            "decisions signal the agent)"
+        )
+    if sig is None:
+        return f"agent {known} not signalled ({skip_flag})"
+    if pid_reused(known, start_time):
+        return (
+            f"decision recorded, but agent {known} was not signalled: "
+            f"{PID_REUSED_REASON} (the agent exited and PID {known} was reused)"
+        )
+    try:
+        os.kill(known, sig)
+    except ProcessLookupError:
+        return f"decision recorded, but agent {known} was not signalled: no such process"
+    except PermissionError:
+        return f"decision recorded, but agent {known} was not signalled: permission denied"
+    return f"agent {known} {done}"
 
 
 def approve_request(
@@ -166,27 +390,18 @@ def approve_request(
 ) -> tuple[bool, str]:
     """Approve a pending request. Optionally resumes the agent via SIGCONT.
 
-    Returns (ok, message).
+    Returns (ok, message). If the request was already decided, including by
+    a concurrent call, returns (False, "Request already <state>").
     """
-    req = find_request(store, request_id)
-    if not req:
-        return False, f"Request not found: {request_id}"
-    if req.state != "pending":
-        return False, f"Request already {req.state}"
+    req, error = _decide(store, request_id, APPROVED, decided_by)
+    if req is None:
+        return False, error
 
-    req.state = "approved"
-    req.decided_at = time.time()
-    req.decided_by = decided_by or os.environ.get("USER", "")
-    save_request(store, req)
-
-    if resume_agent and req.agent_pid:
-        try:
-            import signal
-            os.kill(req.agent_pid, signal.SIGCONT)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-    return True, f"Approved — agent {req.agent_pid} resumed"
+    import signal
+    return True, "Approved — " + _signal_agent(
+        req.agent_pid, signal.SIGCONT if resume_agent else None,
+        "resumed", "--no-resume", req.agent_start_time,
+    )
 
 
 def deny_request(
@@ -198,28 +413,62 @@ def deny_request(
 ) -> tuple[bool, str]:
     """Deny a pending request. Optionally kills the agent.
 
-    Returns (ok, message).
+    Returns (ok, message). If the request was already decided, including by
+    a concurrent call, returns (False, "Request already <state>").
     """
-    req = find_request(store, request_id)
-    if not req:
-        return False, f"Request not found: {request_id}"
-    if req.state != "pending":
-        return False, f"Request already {req.state}"
+    req, error = _decide(store, request_id, DENIED, decided_by, reason=reason)
+    if req is None:
+        return False, error
 
-    req.state = "denied"
-    req.decided_at = time.time()
-    req.decided_by = decided_by or os.environ.get("USER", "")
-    req.reason = reason
-    save_request(store, req)
+    import signal
+    return True, "Denied — " + _signal_agent(
+        req.agent_pid, signal.SIGTERM if kill_agent else None,
+        "terminated", "--no-kill", req.agent_start_time,
+    )
 
-    if kill_agent and req.agent_pid:
-        try:
-            import signal
-            os.kill(req.agent_pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
 
-    return True, f"Denied — agent {req.agent_pid} terminated"
+def _check_decision(store: TraceStore, request_id: str) -> PollResult | None:
+    """Return a final PollResult, or None while the request is still pending."""
+    path = _request_path(store, request_id)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return PollResult("not_found")
+    except OSError:
+        return PollResult("invalid")
+    try:
+        req = ApprovalRequest.from_json(text)
+    except ValueError:
+        return PollResult("invalid")
+    if req.state == PENDING:
+        return None
+    return PollResult(req.state, req)
+
+
+def wait_for_decision(
+    store: TraceStore,
+    request_id: str,
+    timeout: float = 300.0,
+    poll_interval: float = 1.0,
+) -> PollResult:
+    """Block until the request is decided, missing, invalid, or the timeout expires.
+
+    Unlike :func:`poll_for_decision`, every outcome is distinct: a decision
+    (``approved``/``denied``), ``timeout`` (still pending at the deadline),
+    ``not_found`` (no request file), or ``invalid`` (unreadable record or
+    unknown state). ``not_found`` and ``invalid`` are returned immediately
+    instead of waiting for the timeout. The request is always checked at
+    least once, and once more at the deadline.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        result = _check_decision(store, request_id)
+        if result is not None:
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return PollResult("timeout", load_request(store, request_id))
+        time.sleep(max(0.0, min(poll_interval, remaining)))
 
 
 def poll_for_decision(
@@ -230,15 +479,22 @@ def poll_for_decision(
 ) -> ApprovalState:
     """Block until a decision is made or timeout expires.
 
-    Returns the final state: 'approved', 'denied', or 'pending' (timeout).
+    Returns 'approved' or 'denied' when decided. Returns 'pending' only when
+    the timeout expired with the request still undecided.
+
+    Raises ``LookupError`` if the request file does not exist and
+    ``ValueError`` if it cannot be parsed or has an unknown state, rather
+    than reporting 'pending'. Use :func:`wait_for_decision` to get these
+    outcomes as values.
     """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        req = load_request(store, request_id)
-        if req and req.state != "pending":
-            return req.state
-        time.sleep(poll_interval)
-    return "pending"
+    result = wait_for_decision(store, request_id, timeout, poll_interval)
+    if result.outcome == "not_found":
+        raise LookupError(f"approval request not found: {request_id}")
+    if result.outcome == "invalid":
+        raise ValueError(f"approval request has an invalid record: {request_id}")
+    if result.outcome == "timeout":
+        return PENDING
+    return result.outcome  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -246,8 +502,14 @@ def poll_for_decision(
 # ---------------------------------------------------------------------------
 
 def cmd_approval(args: argparse.Namespace) -> int:
-    store = TraceStore(args.trace_dir)
     sub = getattr(args, "approval_cmd", None)
+    if sub in ("show", "approve", "deny"):
+        # Refuse an unsafe argument before the store touches any file.
+        error = _request_id_error(args.request_id)
+        if error:
+            sys.stderr.write(f"{error}\n" if sub == "show" else f"❌ {error}\n")
+            return 1
+    store = TraceStore(args.trace_dir)
 
     if sub == "list":
         state_filter = getattr(args, "state", None) or None
@@ -261,17 +523,19 @@ def cmd_approval(args: argparse.Namespace) -> int:
         for req in requests:
             age = int(time.time() - req.created_at)
             age_str = f"{age//60}m{age%60}s" if age < 3600 else f"{age//3600}h"
+            # A stored request can hold any text, so show escapes as text.
             sys.stdout.write(
-                f"{req.request_id:<14} {req.state:<10} {req.rule_name[:24]:<24} "
-                f"{req.tool_name[:20]:<20} {age_str}\n"
+                f"{inert(req.request_id):<14} {inert(req.state):<10} "
+                f"{inert(req.rule_name[:24]):<24} "
+                f"{inert(req.tool_name[:20]):<20} {age_str}\n"
             )
         sys.stdout.write("\n")
         return 0
 
     elif sub == "show":
-        req = find_request(store, args.request_id)
-        if not req:
-            sys.stderr.write(f"Request not found: {args.request_id}\n")
+        _, req, error = _resolve_request(store, args.request_id)
+        if req is None:
+            sys.stderr.write(f"{error}\n")
             return 1
         sys.stdout.write(json.dumps(asdict(req), indent=2) + "\n")
         return 0

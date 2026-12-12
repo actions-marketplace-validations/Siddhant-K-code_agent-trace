@@ -1,19 +1,25 @@
 """Tests for Langfuse and OTLP metrics export."""
 
 import base64
+import io
 import json
+import os
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http import HTTPStatus
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from agent_trace.cli import _run_handler, build_parser, cmd_export
 from agent_trace.langfuse_export import (
     EvalScore,
     LangfuseConfig,
     OtlpMetricsConfig,
     _events_to_langfuse_observations,
     _iso,
+    _lf_post,
     _load_eval_scores,
     _otlp_gauge,
     _scores_to_langfuse,
@@ -21,9 +27,23 @@ from agent_trace.langfuse_export import (
     _session_to_langfuse_trace,
     export_metrics_to_otlp,
     export_session_to_langfuse,
+    langfuse_data_indexes,
 )
+from agent_trace.cost import estimate_cost
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
+
+try:
+    from test_cost import _codex_events
+except ImportError:  # pragma: no cover - package-style test discovery
+    from tests.test_cost import _codex_events
+
+try:
+    from _redirect_servers import ALL_REDIRECTS, REDIRECT_NOTE, RedirectServers, post_opener
+except ImportError:
+    from tests._redirect_servers import ALL_REDIRECTS, REDIRECT_NOTE, RedirectServers, post_opener
+
+_OPENER = "agent_trace.langfuse_export.no_redirect_opener"
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +228,81 @@ class TestEventsToLangfuseObservations(unittest.TestCase):
         self.assertEqual(obs[0]["usage"]["input"], 100)
         self.assertEqual(obs[0]["usage"]["output"], 50)
 
+    def test_parentless_llm_response_pairs_with_newest_open_request(self):
+        # Matches the pairing.py LLM fallback, as OTLP and cost do.
+        events = [
+            _llm_req(ts=0.0, event_id="failed"),
+            _llm_req(ts=2.0, event_id="ok"),
+            _llm_resp(ts=3.0, parent_id=""),
+        ]
+        obs = _events_to_langfuse_observations("sess1", events)
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["startTime"], _iso(2.0))
+        self.assertEqual(obs[0]["model"], "claude-3")
+        self.assertEqual(obs[0]["usage"]["input"], 100)
+        self.assertEqual(sorted(langfuse_data_indexes(events)), [1, 2])
+
+    def test_unrequested_llm_response_exports_its_own_model_and_usage(self):
+        # Codex records each model request only as an llm_response.
+        events = [
+            TraceEvent(
+                event_type=EventType.LLM_RESPONSE,
+                timestamp=1.0,
+                data={"model": "gpt-5-codex", "status": "completed",
+                      "input_tokens": 1200, "output_tokens": 10, "total_tokens": 1210},
+            ),
+            TraceEvent(
+                event_type=EventType.LLM_RESPONSE,
+                timestamp=2.0,
+                data={"status": "completed", "input_tokens": 2500, "output_tokens": 30},
+            ),
+        ]
+        obs = _events_to_langfuse_observations("sess1", events)
+        self.assertEqual(
+            [(o["model"], o["usage"]) for o in obs],
+            [
+                ("gpt-5-codex", {"input": 1200, "output": 10, "total": 1210}),
+                (None, {"input": 2500, "output": 30, "total": 2530}),
+            ],
+        )
+
+    def test_paired_response_keeps_request_model_and_input(self):
+        req = _llm_req(ts=0.0, event_id="lr1")
+        resp = TraceEvent(
+            event_type=EventType.LLM_RESPONSE,
+            timestamp=1.0,
+            parent_id="lr1",
+            data={"model": "other", "input_tokens": 999, "output_tokens": 50},
+        )
+        obs = _events_to_langfuse_observations("sess1", [req, resp])
+        self.assertEqual(obs[0]["model"], "claude-3")
+        self.assertEqual(obs[0]["usage"], {"input": 100, "output": 50, "total": 150})
+
+    def test_parentless_tool_result_stays_unpaired(self):
+        events = [_tool_call("Bash", ts=0.0, event_id="tc1"), _tool_result("Bash", ts=1.0, parent_id="")]
+        obs = _events_to_langfuse_observations("sess1", events)
+        self.assertEqual(obs[0]["startTime"], _iso(1.0))
+        self.assertIsNone(obs[0]["input"])
+
+    def test_error_ends_its_tool_call(self):
+        error = _error_ev(ts=1.0)
+        error.parent_id = "tc1"
+        events = [
+            _tool_call("Bash", ts=0.0, event_id="tc1"),
+            error,
+            _tool_result("Bash", ts=2.0, parent_id="tc1"),
+        ]
+        obs = _events_to_langfuse_observations("sess1", events)
+        self.assertEqual(obs[0]["startTime"], _iso(2.0))
+        self.assertIsNone(obs[0]["input"])
+        self.assertEqual(langfuse_data_indexes(events), [2])
+
+    def test_tool_result_does_not_pair_with_llm_request(self):
+        events = [_llm_req(ts=0.0, event_id="lr1"), _tool_result("Bash", ts=1.0, parent_id="lr1")]
+        obs = _events_to_langfuse_observations("sess1", events)
+        self.assertIsNone(obs[0]["input"])
+        self.assertEqual(langfuse_data_indexes(events), [1])
+
     def test_unmatched_tool_call_produces_no_observation(self):
         events = [_tool_call("Bash", ts=0.0, event_id="tc_orphan")]
         obs = _events_to_langfuse_observations("sess1", events)
@@ -216,6 +311,96 @@ class TestEventsToLangfuseObservations(unittest.TestCase):
     def test_empty_events_returns_empty(self):
         obs = _events_to_langfuse_observations("sess1", [])
         self.assertEqual(obs, [])
+
+
+class TestFailedModelRequestsInLangfuse(unittest.TestCase):
+    """A failed or cancelled model request becomes an ERROR-level generation."""
+
+    @staticmethod
+    def _generation(**data) -> dict:
+        response = TraceEvent(
+            event_type=EventType.LLM_RESPONSE,
+            timestamp=1.0,
+            data={"model": "gpt-5-codex", **data},
+        )
+        (obs,) = _events_to_langfuse_observations("sess1", [response])
+        return obs
+
+    def test_failed_with_error_text(self):
+        obs = self._generation(status="failed", error="synthetic failure", token_usage=None)
+        self.assertEqual(obs["level"], "ERROR")
+        self.assertEqual(obs["statusMessage"], "synthetic failure")
+        self.assertEqual(obs["metadata"], {"error.type": "_OTHER"})
+        self.assertEqual(obs["usage"], {"input": 0, "output": 0, "total": 0})
+
+    def test_failed_without_error_text(self):
+        obs = self._generation(status="failed", token_usage=None)
+        self.assertEqual(obs["level"], "ERROR")
+        self.assertEqual(obs["statusMessage"], "failed")
+        self.assertEqual(obs["metadata"], {"error.type": "_OTHER"})
+
+    def test_cancelled(self):
+        obs = self._generation(status="cancelled", token_usage=None)
+        self.assertEqual(obs["level"], "ERROR")
+        self.assertEqual(obs["statusMessage"], "cancelled")
+        self.assertEqual(obs["metadata"], {"error.type": "cancelled"})
+
+    def test_error_object_supplies_type_and_message(self):
+        obs = self._generation(
+            status="failed", error={"message": "rate limited", "code": "rate_limit_exceeded"},
+        )
+        self.assertEqual(obs["statusMessage"], "rate limited")
+        self.assertEqual(obs["metadata"], {"error.type": "rate_limit_exceeded"})
+
+    def test_completed_has_no_level_or_status_message(self):
+        obs = self._generation(status="completed", input_tokens=10, output_tokens=2)
+        self.assertEqual(sorted(obs), [
+            "endTime", "id", "input", "model", "name", "output", "startTime",
+            "traceId", "type", "usage",
+        ])
+
+    def test_error_linked_to_request_is_a_failed_generation(self):
+        request = _llm_req(ts=1.0, event_id="lr1")
+        request.data["prompt"] = "hello"
+        error = TraceEvent(
+            event_type=EventType.ERROR,
+            event_id="err1",
+            parent_id="lr1",
+            timestamp=1.5,
+            data={"error": "Rate limit reached", "error_type": "RateLimitError"},
+        )
+        events = [request, error]
+        (obs,) = _events_to_langfuse_observations("sess1", events)
+        self.assertEqual(obs["id"], "err1")
+        self.assertEqual(obs["type"], "GENERATION")
+        self.assertEqual(obs["startTime"], _iso(1.0))
+        self.assertEqual(obs["endTime"], _iso(1.5))
+        self.assertEqual(obs["model"], "claude-3")
+        self.assertEqual(obs["input"], "hello")
+        self.assertEqual(obs["usage"], {"input": 100, "output": 0, "total": 100})
+        self.assertEqual(obs["level"], "ERROR")
+        self.assertEqual(obs["statusMessage"], "Rate limit reached")
+        self.assertEqual(obs["metadata"], {"error.type": "RateLimitError"})
+        self.assertEqual(sorted(langfuse_data_indexes(events)), [0, 1])
+
+    def test_linked_error_ends_its_request(self):
+        # A later parentless response must not pair with the failed request.
+        events = [
+            _llm_req(ts=0.0, event_id="lr1"),
+            TraceEvent(event_type=EventType.ERROR, parent_id="lr1", timestamp=1.0,
+                       data={"error": "boom"}),
+            _llm_resp(ts=2.0, parent_id=""),
+        ]
+        failed, response = _events_to_langfuse_observations("sess1", events)
+        self.assertEqual(failed["level"], "ERROR")
+        self.assertEqual(response["startTime"], _iso(2.0))
+        self.assertIsNone(response["input"])
+        self.assertNotIn("level", response)
+
+    def test_unlinked_error_is_not_exported(self):
+        events = [_llm_req(ts=0.0, event_id="lr1"), _error_ev(ts=1.0)]
+        self.assertEqual(_events_to_langfuse_observations("sess1", events), [])
+        self.assertEqual(langfuse_data_indexes(events), [])
 
 
 class TestScoresToLangfuse(unittest.TestCase):
@@ -264,10 +449,33 @@ class TestSessionMetrics(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.store = _make_store(self.tmp)
 
-    def test_cost_computed_from_tokens(self):
-        meta = _add_session(self.store, "s1", total_tokens=1_000_000)
+    def test_cost_matches_cost_command(self):
+        # meta.total_tokens alone was priced at a flat $3 per million.
+        meta = _add_session(
+            self.store, "s1", events=_codex_events("s1"), total_tokens=1_000_000
+        )
         m = _session_metrics(self.store, meta)
-        self.assertAlmostEqual(m["agent_strace.session.cost_usd"], 3.0)
+        want = estimate_cost(self.store, "s1").total_cost
+        self.assertEqual(m["agent_strace.session.cost_usd"], want)
+        self.assertNotAlmostEqual(want, 3.0)
+        self.assertEqual(next(iter(m)), "agent_strace.session.cost_usd")
+
+    def test_unpriceable_session_has_no_cost_metric(self):
+        events = _codex_events("s1")
+        events[0].data = ["list the files"]  # the cost command refuses this
+        meta = _add_session(self.store, "s1", events=events)
+        m = _session_metrics(self.store, meta)
+        self.assertNotIn("agent_strace.session.cost_usd", m)
+        self.assertEqual(m["agent_strace.session.tool_calls"], 1.0)
+        self.assertEqual(len(m), 5)
+
+    def test_unreadable_events_have_no_cost_metric(self):
+        meta = _add_session(self.store, "s1", events=_codex_events("s1"))
+        with open(self.store.base_dir / "s1" / "events.ndjson", "a") as f:
+            f.write("not json\n")
+        m = _session_metrics(self.store, meta)
+        self.assertNotIn("agent_strace.session.cost_usd", m)
+        self.assertEqual(m["agent_strace.session.tool_calls"], 0.0)
 
     def test_error_rate_computed(self):
         events = [_tool_call("Bash"), _error_ev()]
@@ -332,7 +540,7 @@ class TestExportSessionToLangfuse(unittest.TestCase):
         _add_session(self.store, "sess_lf", events=events)
         cfg = LangfuseConfig(public_key="pk", secret_key="sk")
 
-        with patch("urllib.request.urlopen", return_value=self._mock_urlopen(200)) as mock_open:
+        with post_opener(_OPENER, return_value=self._mock_urlopen(200)) as mock_open:
             result = export_session_to_langfuse(self.store, "sess_lf", cfg, include_scores=False)
 
         self.assertTrue(result)
@@ -353,7 +561,7 @@ class TestExportSessionToLangfuse(unittest.TestCase):
             posted_bodies.append(json.loads(req.data))
             return self._mock_urlopen(200)
 
-        with patch("urllib.request.urlopen", side_effect=_capture_urlopen):
+        with post_opener(_OPENER, side_effect=_capture_urlopen):
             export_session_to_langfuse(self.store, "sess_scores", cfg, include_scores=True)
 
         batch = posted_bodies[0]["batch"]
@@ -366,7 +574,7 @@ class TestExportSessionToLangfuse(unittest.TestCase):
         cfg = LangfuseConfig(public_key="pk", secret_key="sk")
 
         import urllib.error
-        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("connection refused")):
+        with post_opener(_OPENER, side_effect=urllib.error.URLError("connection refused")):
             result = export_session_to_langfuse(self.store, "sess_fail", cfg)
 
         self.assertFalse(result)
@@ -375,6 +583,24 @@ class TestExportSessionToLangfuse(unittest.TestCase):
         cfg = LangfuseConfig(public_key="pk", secret_key="sk")
         result = export_session_to_langfuse(self.store, "nonexistent", cfg)
         self.assertFalse(result)
+
+    def test_unreadable_session_is_named_once_and_nothing_is_sent(self):
+        _add_session(self.store, "sess_bad", events=[_tool_call("Bash", event_id="tc1")])
+        with (self.store.base_dir / "sess_bad" / "events.ndjson").open("a", encoding="utf-8") as handle:
+            handle.write("[]\n{\n")
+        cfg = LangfuseConfig(public_key="pk", secret_key="sk")
+        err = io.StringIO()
+
+        with post_opener(_OPENER) as mock_open, redirect_stderr(err):
+            result = export_session_to_langfuse(self.store, "sess_bad", cfg)
+
+        self.assertFalse(result)
+        mock_open.assert_not_called()
+        self.assertEqual(
+            err.getvalue(),
+            "Failed to load session sess_bad: line 2 of events.ndjson is an array, "
+            "not an object; 1 more line is unreadable\n",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +623,7 @@ class TestExportMetricsToOtlp(unittest.TestCase):
         _add_session(self.store, "m1", total_tokens=500)
         cfg = OtlpMetricsConfig(endpoint="http://localhost:4318")
 
-        with patch("urllib.request.urlopen", return_value=self._mock_urlopen(200)) as mock_open:
+        with post_opener(_OPENER, return_value=self._mock_urlopen(200)) as mock_open:
             result = export_metrics_to_otlp(self.store, ["m1"], cfg, include_scores=False)
 
         self.assertTrue(result)
@@ -415,12 +641,49 @@ class TestExportMetricsToOtlp(unittest.TestCase):
             posted_bodies.append(json.loads(req.data))
             return self._mock_urlopen(200)
 
-        with patch("urllib.request.urlopen", side_effect=_capture):
+        with post_opener(_OPENER, side_effect=_capture):
             export_metrics_to_otlp(self.store, ["m2"], cfg, include_scores=False)
 
         metrics = posted_bodies[0]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
         names = [m["name"] for m in metrics]
         self.assertIn("agent_strace.session.cost_usd", names)
+
+    def test_unpriceable_session_has_no_cost_data_point(self):
+        _add_session(self.store, "priced", events=_codex_events("priced"))
+        events = _codex_events("unpriced")
+        events[0].data = ["list the files"]
+        _add_session(self.store, "unpriced", events=events)
+        cfg = OtlpMetricsConfig(endpoint="http://localhost:4318")
+        posted_bodies = []
+
+        def _capture(req, timeout=30):
+            posted_bodies.append(json.loads(req.data))
+            return self._mock_urlopen(200)
+
+        with post_opener(_OPENER, side_effect=_capture):
+            export_metrics_to_otlp(
+                self.store, ["priced", "unpriced"], cfg, include_scores=False
+            )
+
+        metrics = posted_bodies[0]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+
+        def points(name):
+            return [
+                (
+                    m["gauge"]["dataPoints"][0]["attributes"][0]["value"]["stringValue"],
+                    m["gauge"]["dataPoints"][0]["asDouble"],
+                )
+                for m in metrics if m["name"] == name
+            ]
+
+        self.assertEqual(
+            points("agent_strace.session.cost_usd"),
+            [("priced", estimate_cost(self.store, "priced").total_cost)],
+        )
+        self.assertEqual(
+            [sid for sid, _ in points("agent_strace.session.tool_calls")],
+            ["priced", "unpriced"],
+        )
 
     def test_eval_scores_included_as_metrics(self):
         _add_session(self.store, "m3")
@@ -435,7 +698,7 @@ class TestExportMetricsToOtlp(unittest.TestCase):
             posted_bodies.append(json.loads(req.data))
             return self._mock_urlopen(200)
 
-        with patch("urllib.request.urlopen", side_effect=_capture):
+        with post_opener(_OPENER, side_effect=_capture):
             export_metrics_to_otlp(self.store, ["m3"], cfg, include_scores=True)
 
         metrics = posted_bodies[0]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
@@ -452,10 +715,230 @@ class TestExportMetricsToOtlp(unittest.TestCase):
         cfg = OtlpMetricsConfig(endpoint="http://localhost:4318")
 
         import urllib.error
-        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("refused")):
+        with post_opener(_OPENER, side_effect=urllib.error.URLError("refused")):
             result = export_metrics_to_otlp(self.store, ["m4"], cfg)
 
         self.assertFalse(result)
+
+    def test_unsendable_header_is_not_shown(self):
+        # http.client refused the header with a ValueError that repeated it,
+        # and export crashed with a traceback that showed the key.
+        _add_session(self.store, "m5")
+        cfg = OtlpMetricsConfig(
+            endpoint="http://127.0.0.1:9",
+            headers={"Authorization": "Bearer top-secret\nX: y"},
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertFalse(export_metrics_to_otlp(self.store, ["m5"], cfg))
+        self.assertEqual(stderr.getvalue(), "OTLP metrics export failed: ValueError\n")
+
+
+class TestPostsRefuseRedirects(unittest.TestCase):
+    """A followed redirect re-sent the POST as a GET with no body and the key."""
+
+    def setUp(self):
+        self.servers = RedirectServers(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = _make_store(tmp.name)
+        _add_session(self.store, "sess_r")
+
+    def test_langfuse(self):
+        direct = LangfuseConfig(public_key="pk", secret_key="sk", host=self.servers.b.url)
+        self.assertTrue(_lf_post(direct, "/api/public/ingestion", {"batch": []}))
+        cfg = LangfuseConfig(public_key="pk", secret_key="sk", host=self.servers.url)
+        for status in ALL_REDIRECTS:
+            with self.subTest(status=status):
+                self.servers.redirect(status)
+                self.assertFalse(_lf_post(cfg, "/api/public/ingestion", {"batch": []}))
+                self.assertFalse(
+                    export_session_to_langfuse(self.store, "sess_r", cfg, include_scores=False)
+                )
+                self.assertEqual(self.servers.a.methods(), ["POST", "POST"])
+                self.assertEqual(self.servers.b.received(), [])
+
+    def test_otlp_metrics(self):
+        cfg = OtlpMetricsConfig(endpoint=self.servers.url, headers={"X-Api-Key": "metrics-key"})
+        for status in ALL_REDIRECTS:
+            with self.subTest(status=status):
+                self.servers.redirect(status)
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    self.assertFalse(
+                        export_metrics_to_otlp(self.store, ["sess_r"], cfg, include_scores=False)
+                    )
+                detail = f"HTTP Error {status}: {HTTPStatus(status).phrase}{REDIRECT_NOTE}"
+                self.assertEqual(stderr.getvalue(), f"OTLP metrics export failed: {detail}\n")
+                self.assertEqual(self.servers.a.methods(), ["POST"])
+                self.assertEqual(self.servers.b.received(), [])
+
+
+class TestExportScoresReadsSessionsStrictly(unittest.TestCase):
+    """export --scores, --metrics or --backend refuses a session it cannot read.
+
+    With --since the batch lists the store strictly and stops on a session or
+    store entry it refuses, before any request. On main it left out a session
+    with a corrupt meta.json and gave a traceback for a started_at stored as
+    text. Langfuse with a session ID gave that traceback too.
+    """
+
+    def setUp(self):
+        environ = patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        for name in list(os.environ):
+            if name.startswith(("LANGFUSE_", "OTEL_EXPORTER_OTLP_")):
+                del os.environ[name]
+        self.sink = RedirectServers(self).b
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.store = _make_store(tmp.name)
+        now = time.time()
+        # A started 2 days ago, B 40 days ago and C 1 hour ago.
+        for sid, days in (("sess_a", 2), ("sess_b", 40), ("sess_c", 1 / 24)):
+            start = now - days * 86400
+            _add_session(self.store, sid, [_tool_call("Bash", start + 1)], started_at=start)
+        self.keys = (
+            "--langfuse-host", self.sink.url,
+            "--langfuse-public-key", "pk", "--langfuse-secret-key", "sk",
+        )
+        self.routes = {
+            "metrics": ("--metrics", "--backend", "otlp", "--otlp-endpoint", self.sink.url),
+            "langfuse": ("--scores", "--backend", "langfuse", *self.keys),
+            "langfuse without keys": ("--scores", "--backend", "langfuse"),
+        }
+
+    def export(self, *flags):
+        """Run export as the CLI does and return (code, stdout, stderr)."""
+        args = build_parser().parse_args(["--trace-dir", self.dir, "export", *flags])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = _run_handler(args, cmd_export)
+        return code, out.getvalue(), err.getvalue()
+
+    def assertStopped(self, flags, line):
+        self.assertEqual(self.export(*flags), (1, "", line))
+        self.assertEqual(self.sink.received(), [])
+
+    def set_started_at(self, sid, value):
+        path = self.store.base_dir / sid / "meta.json"
+        data = json.loads(path.read_text())
+        data["started_at"] = value
+        path.write_text(json.dumps(data))
+
+    def sent(self):
+        """Return the metric names the sink received for each session, and clear it."""
+        names = {}
+        for request in self.sink.received():
+            body = json.loads(request.body)
+            if request.path == "/v1/metrics":
+                for metric in body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]:
+                    for point in metric["gauge"]["dataPoints"]:
+                        attributes = {a["key"]: a["value"]["stringValue"] for a in point["attributes"]}
+                        names.setdefault(attributes["session_id"], set()).add(metric["name"])
+            else:
+                self.assertEqual(request.path, "/api/public/ingestion")
+                for item in body["batch"]:
+                    if item["type"] == "trace-create":
+                        names.setdefault(item["body"]["id"], set()).add("trace")
+        self.sink.clear()
+        return names
+
+    def test_a_corrupt_meta_json_stops_the_batch(self):
+        # main left the session out and exported the others.
+        for sid in ("sess_a", "sess_b"):
+            path = self.store.base_dir / sid / "meta.json"
+            saved = path.read_text()
+            path.write_text("{")
+            line = (
+                f"Error: session {sid} has a corrupt meta.json: "
+                "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n"
+            )
+            for route, flags in self.routes.items():
+                with self.subTest(session=sid, route=route):
+                    self.assertStopped([*flags, "--since", "7d"], line)
+            path.write_text(saved)
+        for route in ("metrics", "langfuse"):
+            with self.subTest(route=route, store="restored"):
+                code, _, err = self.export(*self.routes[route], "--since", "7d")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(sorted(self.sent()), ["sess_a", "sess_c"])
+
+    def test_an_unusable_started_at_stops_the_batch(self):
+        # main gave a TypeError traceback for a text or null started_at, and
+        # left the session out for true or NaN.
+        cases = (
+            ("sess_a", "soon"), ("sess_a", None), ("sess_a", True), ("sess_a", float("nan")),
+            ("sess_b", "soon"),
+        )
+        for sid, value in cases:
+            path = self.store.base_dir / sid / "meta.json"
+            saved = path.read_text()
+            self.set_started_at(sid, value)
+            line = f"Error: cannot read session {sid}: started_at is not a usable time\n"
+            for route, flags in self.routes.items():
+                with self.subTest(session=sid, value=value, route=route):
+                    self.assertStopped([*flags, "--since", "7d"], line)
+            path.write_text(saved)
+
+    def test_the_batch_reads_only_session_directories(self):
+        base = self.store.base_dir
+        for name in ("datasets", ".approvals", "checkpoints", ".tenant-journal", "workspaces"):
+            (base / name).mkdir()
+            (base / name / "notes.json").write_text("{}")
+        with open(base / "sess_a" / "events.ndjson", "ab") as f:
+            f.write(b"\xff\xfe not UTF-8\n")
+        code, out, err = self.export(*self.routes["metrics"], "--since", "7d")
+        self.assertEqual((code, out), (0, ""), err)
+        names = self.sent()
+        self.assertEqual(sorted(names), ["sess_a", "sess_c"])
+        # docs/production.md: a session whose events cannot be read has no cost.
+        self.assertNotIn("agent_strace.session.cost_usd", names["sess_a"])
+        self.assertIn("agent_strace.session.cost_usd", names["sess_c"])
+        self.assertIn("agent_strace.session.tool_calls", names["sess_a"])
+        # main skipped any other entry and exported A and C.
+        (base / "notes").mkdir()
+        (base / "notes" / "todo.txt").write_text("x")
+        for route, flags in self.routes.items():
+            with self.subTest(entry="notes", route=route):
+                self.assertStopped(
+                    [*flags, "--since", "7d"],
+                    "Error: unrecognized or incomplete session directory: notes\n",
+                )
+        (base / "notes" / "todo.txt").unlink()
+        (base / "notes").rmdir()
+        try:
+            os.symlink(base / "sess_c", base / "lnk\x1b[2J", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"cannot create a symlink here: {exc}")
+        for route, flags in self.routes.items():
+            with self.subTest(entry="symlink", route=route):
+                self.assertStopped(
+                    [*flags, "--since", "7d"],
+                    "Error: unsafe symlinked trace store entry: lnk\\x1b[2J\n",
+                )
+
+    def test_langfuse_with_a_session_id_refuses_an_unusable_started_at(self):
+        # main sent nothing and gave a traceback from _iso, or sent a trace
+        # dated 1970 for true.
+        paths = (
+            ("--scores", "--backend", "langfuse"), ("--scores",), ("--backend", "langfuse"),
+            ("--metrics",),
+        )
+        for value in ("soon", None, True, float("nan")):
+            self.set_started_at("sess_a", value)
+            for path in paths:
+                with self.subTest(value=value, path=path):
+                    self.assertStopped(
+                        [*path, "sess_a", *self.keys],
+                        "Error: session started_at must be a Unix time in seconds\n",
+                    )
+        # OTLP metrics read no started_at, so --backend otlp still exports it.
+        code, out, err = self.export(*self.routes["metrics"], "sess_a")
+        self.assertEqual((code, out), (0, ""), err)
+        self.assertEqual(sorted(self.sent()), ["sess_a"])
 
 
 if __name__ == "__main__":

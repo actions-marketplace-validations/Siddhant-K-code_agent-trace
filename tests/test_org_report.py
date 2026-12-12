@@ -10,10 +10,10 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import warnings
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -25,7 +25,7 @@ from agent_trace.collector_client import (
     CollectorTraceStore,
     validate_collector_endpoint,
 )
-from agent_trace.lint import LintReport, LintResult
+from agent_trace.lint import LintReport, LintResult, RuleError
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.org_report import (
     MIN_ANOMALY_COVERAGE,
@@ -36,6 +36,7 @@ from agent_trace.org_report import (
     _build_anomalies,
     _write_atomic,
     build_org_report,
+    cmd_org_report,
     format_org_report_html,
     format_org_report_json,
     format_org_report_text,
@@ -44,6 +45,11 @@ from agent_trace.org_report import (
 from agent_trace.store import TraceStore
 from agent_trace.team_report import _fallback_author, session_engineer_attribution
 from agent_trace.tenancy import enumerate_trace_stores
+
+try:
+    from test_store import OTHER_SESSION, event_line, write_session_lines
+except ImportError:  # pragma: no cover - package-style test discovery
+    from tests.test_store import OTHER_SESSION, event_line, write_session_lines
 
 
 def _timestamp(year: int, month: int, day: int = 1) -> float:
@@ -197,7 +203,7 @@ class TestMonthAndLocalReport(unittest.TestCase):
             session_id="old", started_at=_timestamp(2026, 7, 31), team="blue"
         )
         store = _MemoryStore([inside, other_team, other_month])
-        with patch("agent_trace.org_report.estimate_cost", return_value=SimpleNamespace(total_cost=1.0)), patch(
+        with patch("agent_trace.org_report.session_cost", return_value=1.0), patch(
             "agent_trace.org_report.lint_session", return_value=LintReport("inside")
         ):
             report = build_org_report([store], "2026-08", team="tag:blue")
@@ -259,15 +265,17 @@ class TestMonthAndLocalReport(unittest.TestCase):
                 session_id="deep-local", started_at=_timestamp(2026, 8, 2)
             )
             store.create_session(meta)
+            deep = "[" * 10_000 + "0" + "]" * 10_000
             payload = (
                 '{"event_type":"user_prompt","timestamp":1,"event_id":"e",'
                 '"session_id":"deep-local","data":{"nested":'
-                + "[" * 10_000 + "0" + "]" * 10_000 + "}}\n"
+                + deep + "}}\n"
             )
             (store._session_dir(meta.session_id) / "events.ndjson").write_text(
                 payload, encoding="utf-8"
             )
-            with self.assertRaisesRegex(ValueError, "nesting exceeds"):
+            expected = "line 1 of events.ndjson is nested too deeply"
+            with self.assertRaisesRegex(ValueError, expected):
                 build_org_report([store], "2026-08")
 
     def test_tenants_are_tags_not_org_boundaries_and_are_not_emitted(self):
@@ -277,7 +285,7 @@ class TestMonthAndLocalReport(unittest.TestCase):
             SessionMeta(session_id="b", started_at=when, tenant_id="customer-other"),
         ]
         store = _MemoryStore(metas)
-        with patch("agent_trace.org_report.estimate_cost", return_value=SimpleNamespace(total_cost=0.5)), patch(
+        with patch("agent_trace.org_report.session_cost", return_value=0.5), patch(
             "agent_trace.org_report.lint_session", side_effect=lambda _s, sid: LintReport(sid)
         ):
             report = build_org_report([store], "2026-08")
@@ -294,11 +302,11 @@ class TestMonthAndLocalReport(unittest.TestCase):
         ]
         store = _MemoryStore(metas)
 
-        def cost(_store, session_id, model="sonnet"):
+        def cost(_events, model="sonnet", *, session_id=None):
             del model
             if session_id == "b":
                 raise ValueError("unknown")
-            return SimpleNamespace(total_cost=2.0)
+            return 2.0
 
         def lint(_store, session_id):
             findings = []
@@ -309,7 +317,7 @@ class TestMonthAndLocalReport(unittest.TestCase):
                 ]
             return LintReport(session_id, findings)
 
-        with patch("agent_trace.org_report.estimate_cost", side_effect=cost), patch(
+        with patch("agent_trace.org_report.session_cost", side_effect=cost), patch(
             "agent_trace.org_report.lint_session", side_effect=lint
         ):
             report = build_org_report([store], "2026-08")
@@ -319,6 +327,37 @@ class TestMonthAndLocalReport(unittest.TestCase):
         self.assertEqual(report.cost_estimate_coverage_percent, 50.0)
         self.assertEqual(team.lint_findings, 2)
         self.assertEqual(team.sessions_with_lint_signals, 1)
+
+    def test_lint_counts_exclude_sessions_whose_rules_could_not_run(self):
+        when = _timestamp(2026, 8, 2)
+        store = _MemoryStore([
+            SessionMeta(session_id="a", started_at=when, team="blue"),
+            SessionMeta(session_id="b", started_at=when, team="red"),
+        ])
+
+        def lint(_store, session_id):
+            if session_id == "a":
+                return LintReport(
+                    session_id,
+                    [LintResult("tool-loop", "WARN", "one")],
+                    [RuleError("no-output", "RuntimeError", "boom")],
+                )
+            return LintReport(session_id, [LintResult("tool-loop", "WARN", "one")])
+
+        with patch("agent_trace.org_report.session_cost", return_value=1.0), patch(
+            "agent_trace.org_report.lint_session", side_effect=lint
+        ):
+            report = build_org_report([store], "2026-08")
+        teams = {team.team: team for team in report.teams}
+        self.assertEqual(teams["blue"].lint_checked_sessions, 0)
+        self.assertIsNone(teams["blue"].lint_findings)
+        self.assertIsNone(teams["blue"].sessions_with_lint_signals)
+        self.assertEqual(teams["red"].lint_checked_sessions, 1)
+        self.assertEqual(teams["red"].lint_findings, 1)
+        payload = json.loads(format_org_report_json(report))
+        blue = next(team for team in payload["teams"] if team["team"] == "blue")
+        self.assertIsNone(blue["lint_findings"])
+        self.assertEqual(payload["lint_scope"], "lint-checked sessions only")
 
     def test_attribution_uses_persisted_fields_without_changing_legacy_fallback(self):
         explicit = SessionMeta(attribution={"actor_id": "stable-id"})
@@ -340,6 +379,7 @@ class TestAnomaliesAndFormats(unittest.TestCase):
             estimated_spend_usd=average * sessions,
             avg_estimated_cost_usd=average,
             active_attributed_identities=1,
+            lint_checked_sessions=sessions,
             lint_findings=0,
             sessions_with_lint_signals=0,
             lint_signals={},
@@ -389,11 +429,11 @@ class TestAnomaliesAndFormats(unittest.TestCase):
         ]
         store = _MemoryStore(metas)
 
-        def estimate(_store, sid, model="sonnet"):
+        def estimate(_events, model="sonnet", *, session_id=None):
             del model
-            return SimpleNamespace(total_cost=4.0 if int(sid[1:]) >= 9 else 1.0)
+            return 4.0 if int(session_id[1:]) >= 9 else 1.0
 
-        with patch("agent_trace.org_report.estimate_cost", side_effect=estimate), patch(
+        with patch("agent_trace.org_report.session_cost", side_effect=estimate), patch(
             "agent_trace.org_report.lint_session", side_effect=lambda _s, sid: LintReport(sid)
         ):
             first = build_org_report(
@@ -420,7 +460,7 @@ class TestAnomaliesAndFormats(unittest.TestCase):
             team='<script src="https://bad.example/x.js">x</script>',
         )
         store = _MemoryStore([meta])
-        with patch("agent_trace.org_report.estimate_cost", return_value=SimpleNamespace(total_cost=1)), patch(
+        with patch("agent_trace.org_report.session_cost", return_value=1), patch(
             "agent_trace.org_report.lint_session", return_value=LintReport("escape")
         ):
             report = build_org_report([store], "2026-08")
@@ -491,6 +531,16 @@ class TestCollectorClient(unittest.TestCase):
                 "http://localhost:8000", "secret", opener=unauthenticated
             ).list_sessions()
 
+    def test_load_events_keeps_a_raw_line_separator_inside_a_value(self):
+        body = self._event_bytes(data={"prompt": "a\u2028b"})
+        body = body.replace(b"\\u2028", "\u2028".encode("utf-8"))
+        opener = _RouteOpener([], {"remote": body})
+        client = CollectorClient("http://localhost:8000", "secret", opener=opener)
+
+        events = client.load_events(SessionMeta.from_json(json.dumps(self._meta())))
+
+        self.assertEqual([event.data["prompt"] for event in events], ["a\u2028b"])
+
     def test_redirect_size_and_truncation_fail_closed(self):
         class RedirectOpener:
             def open(self, request, timeout=0):
@@ -524,6 +574,8 @@ class TestCollectorClient(unittest.TestCase):
             b'[{"session_id":"x","session_id":"y","started_at":1}]',
             b'[{"session_id":"x","started_at":"now"}]',
             ('[{"session_id":"x","started_at":' + str(10**1000) + '}]').encode(),
+            b'[{"session_id":"x","started_at":true}]',
+            b'[{"session_id":"x","started_at":-5}]',
             b'[{"session_id":"x","started_at":1,"attribution":[]}]',
             ("[" * 10_000 + "0" + "]" * 10_000).encode(),
         ]
@@ -630,6 +682,79 @@ class TestCliAndOutput(unittest.TestCase):
         self.assertEqual(args.command, "org-report")
         self.assertIsNone(args.endpoint)
 
+    def test_local_store_with_an_unusable_started_at_fails_with_one_line(self):
+        started = _timestamp(2026, 5, 28)
+        with tempfile.TemporaryDirectory() as directory:
+            store = TraceStore(directory, use_workspace_env=False)
+            for session_id in ("p" * 16, "c" * 16, "b" * 16):
+                store.create_session(
+                    SessionMeta(session_id=session_id, started_at=started, tenant_id="t1")
+                )
+                store.append_event(session_id, TraceEvent(
+                    event_type=EventType.USER_PROMPT,
+                    session_id=session_id,
+                    timestamp=started,
+                    data={"prompt": "hi"},
+                ))
+            meta_file = store._session_dir("b" * 16) / "meta.json"
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            meta["started_at"] = "x"
+            meta_file.write_text(json.dumps(meta), encoding="utf-8")
+            args = build_parser().parse_args(
+                ["--trace-dir", directory, "org-report", "--month", "2026-05"]
+            )
+            with patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(cmd_org_report(args), 1)
+        self.assertEqual(
+            (stdout.getvalue(), stderr.getvalue()),
+            ("", "org-report failed: corrupt session in tenant store: " + "b" * 16 + "\n"),
+        )
+
+    def test_endpoint_refuses_a_session_the_collector_cannot_read(self):
+        from agent_trace.server import _make_handler
+
+        started = _timestamp(2026, 8, 2)
+        for name, lines in (
+            ("event session", [event_line(session_id=OTHER_SESSION)]),
+            ("unreadable line", [event_line(), "not json"]),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                store = TraceStore(directory, use_workspace_env=False)
+                write_session_lines(
+                    store, [event_line(timestamp=started + 1)], started_at=started
+                )
+                write_session_lines(store, lines, started_at=started + 60)
+                server = ThreadingHTTPServer(
+                    ("127.0.0.1", 0), _make_handler(store, threading.Lock(), auth_key="k1")
+                )
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                args = build_parser().parse_args([
+                    "org-report", "--month", "2026-08",
+                    "--endpoint", f"http://127.0.0.1:{server.server_port}",
+                ])
+                try:
+                    # The client leaves its 401 auth probe response open.
+                    with warnings.catch_warnings(), \
+                            patch.dict(os.environ, {"AGENT_STRACE_AUTH_KEY": "k1"}), \
+                            patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                            patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        warnings.simplefilter("ignore", ResourceWarning)
+                        code = cmd_org_report(args)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
+                errors = [
+                    line for line in stderr.getvalue().splitlines()
+                    if not line.startswith('[server] "')
+                ]
+                self.assertEqual(
+                    (code, stdout.getvalue(), errors),
+                    (1, "", ["org-report failed: collector request failed with HTTP 400"]),
+                )
+
     def test_atomic_output_rejects_symlink_and_preserves_existing_on_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -659,6 +784,42 @@ class TestCliAndOutput(unittest.TestCase):
                     _write_atomic(str(stable), "replacement")
             self.assertEqual(stable.read_text(encoding="utf-8"), "original")
             self.assertEqual(list(root.glob(".stable.txt.*")), [])
+
+
+class TestOrgReportUnpricedSessions(unittest.TestCase):
+    """Costs are `agent-strace cost` totals; refused sessions are not $0."""
+
+    def _report(self, side_effect):
+        when = _timestamp(2026, 8, 2)
+        store = _MemoryStore([SessionMeta(session_id="a", started_at=when, team="blue")])
+        with patch("agent_trace.org_report.session_cost", side_effect=side_effect), patch(
+            "agent_trace.org_report.lint_session", side_effect=lambda _s, sid: LintReport(sid)
+        ):
+            return build_org_report([store], "2026-08")
+
+    def test_no_priced_session_has_unknown_averages(self):
+        report = self._report(ValueError("refused"))
+        self.assertEqual(report.cost_estimated_sessions, 0)
+        self.assertEqual(report.cost_estimate_coverage_percent, 0.0)
+        self.assertIsNone(report.avg_estimated_cost_usd)
+        self.assertIsNone(report.median_estimated_cost_usd)
+        self.assertIsNone(report.teams[0].avg_estimated_cost_usd)
+        self.assertIsNone(report.task_types[0].avg_estimated_cost_usd)
+
+        payload = json.loads(format_org_report_json(report))
+        self.assertIsNone(payload["avg_estimated_cost_usd"])
+        self.assertIsNone(payload["median_estimated_cost_usd"])
+        self.assertIsNone(payload["teams"][0]["avg_estimated_cost_usd"])
+        self.assertIsNone(payload["task_types"][0]["avg_estimated_cost_usd"])
+
+        text = format_org_report_text(report)
+        self.assertIn("Average estimate/cost-estimated session: n/a", text)
+        self.assertIn("Median estimate/cost-estimated session: n/a", text)
+        self.assertIn('<div class="value">n/a</div>', format_org_report_html(report))
+
+    def test_pricing_bugs_are_not_hidden(self):
+        with self.assertRaises(TypeError):
+            self._report(TypeError("bug"))
 
 
 if __name__ == "__main__":

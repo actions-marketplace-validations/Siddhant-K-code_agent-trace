@@ -21,8 +21,10 @@ from agent_trace.compaction import (
     detect_compactions,
     format_compaction_report,
     write_checkpoint,
+    _behavior_metrics,
     _rule_post_compaction_regression,
 )
+from agent_trace.lint import DEFAULT_CONFIG, _rule_context_saturation
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.jsonl_import import import_jsonl
 from agent_trace.store import TraceStore
@@ -80,6 +82,45 @@ class CompactionDetectionTests(unittest.TestCase):
         self.assertAlmostEqual(event.drop_ratio, 168_000 / 180_000)
         self.assertAlmostEqual(event.estimated_cost_usd, 0.504)
         self.assertEqual(event.offset_seconds, 42.0)
+
+    def _dropped_context_cost(self, model: str) -> float:
+        # 150,000 then 20,000 input tokens drop 130,000 tokens.
+        events = [
+            _event(EventType.LLM_REQUEST, 1, model=model, input_tokens=150_000),
+            _event(EventType.LLM_REQUEST, 2, model=model, input_tokens=20_000),
+        ]
+        [compaction] = detect_compactions(events)
+        return compaction.estimated_cost_usd
+
+    def test_bedrock_id_prices_dropped_context_at_its_own_rate(self):
+        # Opus 4.1 input costs $15 per 1M tokens on every Bedrock endpoint.
+        for model in ("claude-opus-4-1-20250805", "us.anthropic.claude-opus-4-1-20250805-v1:0"):
+            with self.subTest(model=model):
+                self.assertAlmostEqual(self._dropped_context_cost(model), 1.95)
+
+    def test_bedrock_geography_profile_prices_dropped_context_with_the_premium(self):
+        direct = self._dropped_context_cost("claude-sonnet-4-5-20250929")
+        self.assertAlmostEqual(direct, 0.39)
+        for geography in ("us", "ca", "in"):
+            with self.subTest(geography=geography):
+                self.assertAlmostEqual(
+                    self._dropped_context_cost(
+                        f"{geography}.anthropic.claude-sonnet-4-5-20250929-v1:0"
+                    ),
+                    direct * 1.1,
+                )
+
+    def test_claude_name_with_a_dot_prices_dropped_context_at_its_own_rate(self):
+        # Input costs $5 per 1M tokens for Opus 4.5, $1 for Haiku 4.5 and $3.30
+        # for a us. profile of Sonnet 4.5. A model with no price uses $3.
+        cases = {
+            "claude-opus-4.5": 0.65,
+            "claude-haiku-4.5": 0.13,
+            "us.anthropic.claude-sonnet-4.5-v1:0": 0.429,
+        }
+        for model, cost in cases.items():
+            with self.subTest(model=model):
+                self.assertAlmostEqual(self._dropped_context_cost(model), cost)
 
     def test_exactly_fifty_percent_is_not_more_than_threshold(self):
         self.assertEqual(
@@ -200,9 +241,63 @@ class CompactionDetectionTests(unittest.TestCase):
         self.assertEqual(len(compactions), 1)
         self.assertEqual(compactions[0].stream_id, "sidechain:review")
 
+    def test_does_not_add_cache_counts_that_are_part_of_input_tokens(self):
+        # OpenAI and Codex count cached input inside input_tokens.
+        events = [
+            _event(
+                EventType.LLM_RESPONSE,
+                1,
+                model="synthetic-model",
+                token_usage={
+                    "input_tokens": 20_000,
+                    "cached_input_tokens": 19_000,
+                    "cache_write_input_tokens": 500,
+                },
+            ),
+            _event(
+                EventType.LLM_RESPONSE,
+                2,
+                model="synthetic-model",
+                token_usage={"input_tokens": 12_000, "cached_input_tokens": 0},
+            ),
+        ]
+
+        self.assertEqual(detect_compactions(events), [])
+
+    def test_codex_subagent_requests_are_their_own_context_stream(self):
+        def response(timestamp, tokens, **data):
+            return _event(
+                EventType.LLM_RESPONSE,
+                timestamp,
+                model="synthetic-model",
+                token_usage={"input_tokens": tokens},
+                **data,
+            )
+
+        events = [
+            response(1, 180_000),
+            response(2, 10_000, agent_id="child-1", agent_type="default"),
+            response(3, 185_000),
+        ]
+
+        self.assertEqual(detect_compactions(events), [])
+
+        events.append(response(4, 12_000))
+        compactions = detect_compactions(events)
+        self.assertEqual(len(compactions), 1)
+        self.assertEqual(compactions[0].stream_id, "main")
+
 
 class ImportedCompactionTests(unittest.TestCase):
     def test_imported_usage_and_compaction_summary_drive_the_report(self):
+        self._assert_imported_compaction_report(split_response=False)
+
+    def test_summary_stays_with_usage_of_a_response_split_over_lines(self):
+        # Claude Code writes a text block and a tool_use block of one response
+        # as two lines with the same message id, each repeating the usage.
+        self._assert_imported_compaction_report(split_response=True)
+
+    def _assert_imported_compaction_report(self, split_response: bool):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         source = Path(temporary.name) / "claude.jsonl"
@@ -268,6 +363,25 @@ class ImportedCompactionTests(unittest.TestCase):
                 },
             },
         ]
+        if split_response:
+            entries[-1]["message"]["id"] = "msg_after"
+            entries.append({
+                "type": "assistant",
+                "sessionId": "imported-session",
+                "timestamp": "2025-01-01T00:00:05Z",
+                "uuid": "a3",
+                "parentUuid": "a2",
+                "message": {
+                    "id": "msg_after",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4",
+                    "content": [{
+                        "type": "tool_use", "id": "toolu_1", "name": "Read",
+                        "input": {"file_path": "src/app.py"},
+                    }],
+                    "usage": {"input_tokens": 12_000, "output_tokens": 10},
+                },
+            })
         source.write_text(
             "".join(json.dumps(entry) + "\n" for entry in entries),
             encoding="utf-8",
@@ -420,6 +534,47 @@ class ContextAndBehaviorDiffTests(unittest.TestCase):
             "context-saturation" in reason for reason in behavior.regressions
         ))
 
+    def test_behavior_saturation_count_is_the_lint_rule_count(self):
+        prompt = _event(EventType.USER_PROMPT, 1, prompt="x" * 800_000)
+        cases = {
+            "count on session_end": (
+                [prompt, _event(EventType.SESSION_END, 2, input_tokens=5_000)],
+                1,
+            ),
+            "count of 100,000 for sonnet": (
+                [
+                    prompt,
+                    _event(
+                        EventType.LLM_RESPONSE, 2,
+                        model="claude-sonnet-4-5", input_tokens=100_000,
+                    ),
+                ],
+                0,
+            ),
+            "no count, opus window": (
+                [prompt, _event(EventType.LLM_REQUEST, 2, model="claude-opus-4-7")],
+                0,
+            ),
+            "count of 190,000 for sonnet": ([_request(1, 190_000)], 1),
+        }
+        for name, (events, count) in cases.items():
+            with self.subTest(name):
+                metrics = _behavior_metrics(events, 3, 5)
+                lint_count = len(_rule_context_saturation(
+                    events, dict(DEFAULT_CONFIG["context-saturation"]),
+                ))
+                self.assertEqual(
+                    (metrics.context_saturation_violations, lint_count), (count, count),
+                )
+
+    def test_behavior_diff_reads_a_count_too_large_for_a_float_as_missing(self):
+        events = [_request(1, 100_000), _request(2, 10_000), _request(3, 10**400)]
+
+        behavior = behavior_diff_for_compaction(events, detect_compactions(events)[0])
+
+        self.assertEqual(behavior.after.context_saturation_violations, 0)
+        self.assertEqual(behavior.lint_rules_not_run, ())
+
     def test_behavior_window_counts_events_from_only_the_compacted_stream(self):
         events = [
             _read(1, "src/a.py"),
@@ -537,6 +692,59 @@ class CheckpointTests(unittest.TestCase):
             usage={"input_tokens": 160_000},
         )
         self.assertEqual(context_fill_ratio(event), 0.8)
+
+    def test_context_fill_ratio_finds_the_limit_by_the_cost_name_rule(self):
+        # openai/gpt-4o has 128,000 tokens and gpt-5 has 272,000.
+        # gpt-4.5-preview has no known limit, so it gets the 200,000 default,
+        # not the 8,192 of gpt-4.
+        cases = {
+            "openai/gpt-4o": 0.5,
+            "gpt-5-2025-08-07": 64_000 / 272_000,
+            "gpt-4.5-preview-2025-02-27": 0.32,
+        }
+        for model, ratio in cases.items():
+            with self.subTest(model=model):
+                event = _event(EventType.LLM_REQUEST, 1, model=model, input_tokens=64_000)
+                self.assertAlmostEqual(context_fill_ratio(event), ratio)
+
+    def test_context_fill_ratio_uses_the_window_of_the_claude_model(self):
+        # Opus 4.7 and Sonnet 4.6 have 1,000,000 tokens. Haiku 4.5 has 200,000.
+        cases = {
+            "claude-opus-4-7": 0.16,
+            "anthropic/claude-sonnet-4.6": 0.16,
+            "claude-haiku-4-5-20251001": 0.8,
+        }
+        for model, ratio in cases.items():
+            with self.subTest(model=model):
+                event = _event(EventType.LLM_REQUEST, 1, model=model, input_tokens=160_000)
+                self.assertAlmostEqual(context_fill_ratio(event), ratio)
+
+    def test_recorded_context_window_wins_over_the_table(self):
+        # The table gives Opus 4.7 1,000,000 tokens. The request records 200,000.
+        event = _event(
+            EventType.LLM_REQUEST,
+            1,
+            model="claude-opus-4-7",
+            input_tokens=170_000,
+            context_window=200_000,
+        )
+        self.assertAlmostEqual(context_fill_ratio(event), 0.85)
+
+    def test_watcher_checkpoints_a_one_million_token_model_at_its_own_window(self):
+        temporary, store, session_id = _store(self.events[:-1])
+        self.addCleanup(temporary.cleanup)
+        watcher = CompactionCheckpointWatcher(store, session_id, checkpoint_at=0.8)
+
+        early = watcher.update(
+            _event(EventType.LLM_REQUEST, 138, model="claude-opus-4-7", input_tokens=170_000)
+        )
+        full = watcher.update(
+            _event(EventType.LLM_REQUEST, 140, model="claude-opus-4-7", input_tokens=800_000)
+        )
+
+        self.assertIsNone(early)
+        self.assertIsNotNone(full)
+        self.assertTrue(full.exists())
 
     def test_watcher_writes_once_then_rearms_after_compaction(self):
         temporary, store, session_id = _store(self.events[:-1])
@@ -678,6 +886,29 @@ class CompactionLintAndCommandTests(unittest.TestCase):
         events = [_request(1, 180_000), _request(2, 10_000)]
         self.assertEqual(_rule_post_compaction_regression(events, {}), [])
 
+    def test_lint_rule_that_raises_is_not_compared_as_zero(self):
+        events = [_request(1, 180_000), _request(2, 10_000)]
+
+        def broken(events, cfg):
+            raise RuntimeError("boom")
+
+        with patch.dict("agent_trace.lint._RULES", {"error-retry-loop": broken}):
+            behavior = behavior_diff_for_compaction(events, detect_compactions(events)[0])
+            output = io.StringIO()
+            format_compaction_report(
+                analyze_compactions(events, "s"), output, show_behavior_diff=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "could not run .*: error-retry-loop$"):
+                _rule_post_compaction_regression(events, {})
+
+        self.assertEqual(behavior.lint_rules_not_run, ("error-retry-loop",))
+        self.assertNotIn("error-retry-loop", [rule for rule, _, _ in behavior.lint_deltas])
+        self.assertFalse(behavior.regressed)
+        self.assertIn("  error-retry-loop: could not run, not compared\n", output.getvalue())
+        self.assertIn(
+            "Verdict: behavior not fully compared after compaction #1\n", output.getvalue()
+        )
+
     def test_cmd_compaction_resolves_prefix_and_prints_report(self):
         temporary, _store_instance, _session_id = _store([
             _request(1, 180_000), _request(2, 10_000),
@@ -697,6 +928,55 @@ class CompactionLintAndCommandTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertIn("Compaction events - session session-1", output.getvalue())
+
+    def test_cmd_compaction_reads_a_count_too_large_for_a_float_as_missing(self):
+        temporary, _store_instance, session_id = _store([
+            _request(1, 100_000), _request(2, 10_000), _request(3, 10**400),
+        ])
+        self.addCleanup(temporary.cleanup)
+        # The report builds the behavior diff with or without --behavior-diff.
+        for behavior_diff in (False, True):
+            with self.subTest(behavior_diff=behavior_diff):
+                args = argparse.Namespace(
+                    trace_dir=temporary.name,
+                    session_id=session_id,
+                    compaction_threshold=0.5,
+                    diff=False,
+                    behavior_diff=behavior_diff,
+                )
+                output = io.StringIO()
+                with patch("sys.stdout", output):
+                    self.assertEqual(cmd_compaction(args), 0)
+                self.assertEqual(
+                    "  context-saturation: 0 -> 0\n" in output.getvalue(), behavior_diff,
+                )
+
+    def test_cmd_compaction_prices_a_claude_name_with_a_dot(self):
+        # 150,000 then 20,000 input tokens drop 130,000 tokens.
+        for model, cost in (
+            ("claude-opus-4.5", "$0.6500"),
+            ("claude-haiku-4.5", "$0.1300"),
+            ("claude-opus-4-5", "$0.6500"),
+        ):
+            with self.subTest(model=model):
+                temporary, _store_instance, session_id = _store([
+                    _event(EventType.LLM_REQUEST, 1, model=model, input_tokens=150_000),
+                    _event(EventType.LLM_REQUEST, 2, model=model, input_tokens=20_000),
+                ])
+                self.addCleanup(temporary.cleanup)
+                args = argparse.Namespace(
+                    trace_dir=temporary.name,
+                    session_id=session_id,
+                    compaction_threshold=0.5,
+                    diff=False,
+                    behavior_diff=False,
+                )
+                output = io.StringIO()
+                with patch("sys.stdout", output):
+                    self.assertEqual(cmd_compaction(args), 0)
+                self.assertIn(
+                    f"Estimated cost of dropped context: {cost}\n", output.getvalue(),
+                )
 
 
 if __name__ == "__main__":

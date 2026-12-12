@@ -6,6 +6,9 @@ import hashlib
 import io
 import json
 import os
+import secrets
+import stat
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -17,7 +20,10 @@ from agent_trace.cli import build_parser
 from agent_trace.compliance_report import (
     ComplianceReportError,
     _atomic_write_private,
+    _discover_snapshots,
+    _load_approvals,
     _pdf_safe_text,
+    _read_regular_file,
     build_compliance_report,
     cmd_compliance_report,
     compliance_report_to_sarif,
@@ -25,6 +31,7 @@ from agent_trace.compliance_report import (
     load_framework_manifest,
     resolve_report_window,
 )
+from agent_trace.fileutil import trusted_symlink_target
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 
@@ -274,6 +281,213 @@ class TestWindowSnapshotAndCorrelation(unittest.TestCase):
                 _report(store)
 
 
+class TestReadRegularFile(unittest.TestCase):
+    """Run on Windows CI too: reads must return the exact bytes on disk."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def _read(self, path: Path) -> bytes:
+        return _read_regular_file(path, label="test file", max_bytes=1024)
+
+    def test_crlf_and_ctrl_z_bytes_are_read_unchanged(self):
+        raw = b'{"a":"one\x1atwo"}\r\n{"b":"three"}\r\n\x1a{"c":"four"}\r\n'
+        path = self.root / "events.ndjson"
+        path.write_bytes(raw)
+        self.assertEqual(self._read(path), raw)
+
+    def test_open_asks_for_binary_mode(self):
+        path = self.root / "meta.json"
+        path.write_bytes(b"{}")
+        binary = 0x40000000
+        real_open = os.open
+        seen: list[int] = []
+
+        def recording_open(name, flags, *args, **kwargs):
+            seen.append(flags)
+            return real_open(name, flags & ~binary, *args, **kwargs)
+
+        with patch.object(os, "O_BINARY", binary, create=True), \
+                patch("os.open", recording_open):
+            self.assertEqual(self._read(path), b"{}")
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0] & binary)
+
+    def test_symlink_is_refused(self):
+        target = self.root / "target.json"
+        target.write_bytes(b"{}")
+        link = self.root / "link.json"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        with self.assertRaisesRegex(ComplianceReportError, "could not be opened safely"):
+            self._read(link)
+
+    def test_reparse_point_is_refused(self):
+        path = self.root / "meta.json"
+        path.write_bytes(b"{}")
+        real = os.lstat(path)
+        reparse = SimpleNamespace(
+            st_mode=real.st_mode, st_dev=real.st_dev, st_ino=real.st_ino,
+            st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+        )
+        with patch("os.lstat", return_value=reparse):
+            with self.assertRaisesRegex(ComplianceReportError, "could not be opened safely"):
+                self._read(path)
+
+    def test_file_swapped_after_lstat_is_refused(self):
+        path = self.root / "meta.json"
+        path.write_bytes(b"{}")
+        other = self.root / "other.json"
+        other.write_bytes(b"[]")
+        real_open = os.open
+
+        def swapped_open(name, flags, *args, **kwargs):
+            if Path(name) == path:
+                name = other
+            return real_open(name, flags, *args, **kwargs)
+
+        with patch("os.open", swapped_open):
+            with self.assertRaisesRegex(ComplianceReportError, "changed while it was read"):
+                self._read(path)
+
+    def test_directory_is_refused_before_open(self):
+        with patch("os.open", side_effect=AssertionError("opened")):
+            with self.assertRaisesRegex(ComplianceReportError, "must be a regular file"):
+                self._read(self.root)
+
+
+class TestJunctionsAreRefused(unittest.TestCase):
+    """Run on Windows CI too: a junction is refused where a symlink is."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(os.path.realpath(temp.name))
+        self.store = _store(str(self.root / "store"))
+
+    @staticmethod
+    def _mark_reparse_point(*marked: Path):
+        # Windows lstat reports a junction as a directory with this attribute.
+        real_lstat = os.lstat
+        names = {os.path.normcase(str(path)) for path in marked}
+
+        def fake_lstat(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if os.path.normcase(os.fspath(path)) not in names:
+                return info
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_size=info.st_size,
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            )
+
+        return patch("os.lstat", fake_lstat)
+
+    def _junction(self, link: Path, target: Path) -> None:
+        if os.name != "nt":
+            self.skipTest("directory junctions are Windows only")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        # Remove the junction before the tree, so cleanup never follows it.
+        self.addCleanup(os.rmdir, link)
+
+    def test_plain_store_and_output_are_accepted(self):
+        snapshots = _discover_snapshots([self.store])
+        self.assertEqual([item[2].session_id for item in snapshots], ["session"])
+        (self.root / "store" / ".approvals").mkdir()
+        self.assertEqual(_load_approvals(self.store)[2], 0)
+        output = self.root / "new" / "report.json"
+        _atomic_write_private(output, b"report")
+        self.assertEqual(output.read_bytes(), b"report")
+
+    def test_reparse_point_store_is_refused(self):
+        with self._mark_reparse_point(self.root / "store"):
+            with self.assertRaisesRegex(
+                ComplianceReportError, "trace store cannot be symlinked"
+            ):
+                _discover_snapshots([self.store])
+
+    def test_reparse_point_above_store_is_followed_like_a_symlink(self):
+        with self._mark_reparse_point(self.root):
+            self.assertEqual(len(_discover_snapshots([self.store])), 1)
+
+    def test_reparse_point_session_entry_is_refused(self):
+        with self._mark_reparse_point(self.root / "store" / "session"):
+            with self.assertRaisesRegex(
+                ComplianceReportError, "trace store contains a symlinked entry"
+            ):
+                _discover_snapshots([self.store])
+
+    def test_reparse_point_approval_directory_is_refused(self):
+        approvals = self.root / "store" / ".approvals"
+        approvals.mkdir()
+        with self._mark_reparse_point(approvals):
+            with self.assertRaisesRegex(
+                ComplianceReportError, "approval storage is not a safe directory"
+            ):
+                _load_approvals(self.store)
+
+    def test_reparse_point_approval_record_is_refused(self):
+        approvals = self.root / "store" / ".approvals"
+        approvals.mkdir()
+        record = approvals / "request.json"
+        record.write_bytes(b"{}")
+        with self._mark_reparse_point(record):
+            with self.assertRaisesRegex(
+                ComplianceReportError, "approval storage contains a symlink"
+            ):
+                _load_approvals(self.store)
+
+    def test_reparse_point_output_directory_is_refused(self):
+        directory = self.root / "out"
+        directory.mkdir()
+        with self._mark_reparse_point(directory):
+            with self.assertRaisesRegex(
+                ComplianceReportError, "refusing a symlinked output path"
+            ):
+                _atomic_write_private(directory / "new" / "report.json", b"unsafe")
+        self.assertFalse((directory / "new").exists())
+
+    def test_reparse_point_output_file_is_refused(self):
+        output = self.root / "report.json"
+        output.write_bytes(b"safe")
+        with self._mark_reparse_point(output):
+            with self.assertRaisesRegex(
+                ComplianceReportError, "output must be a non-symlinked regular file"
+            ):
+                _atomic_write_private(output, b"unsafe")
+        self.assertEqual(output.read_bytes(), b"safe")
+
+    def test_real_junction_store_is_refused(self):
+        link = self.root / "linked-store"
+        self._junction(link, self.root / "store")
+        store = TraceStore(link, use_workspace_env=False, read_only=True)
+        with self.assertRaisesRegex(ComplianceReportError, "trace store cannot be symlinked"):
+            _discover_snapshots([store])
+
+    def test_real_junction_session_is_refused(self):
+        other = TraceStore(self.root / "elsewhere", use_workspace_env=False)
+        other.create_session(SessionMeta(session_id="other", started_at=1))
+        self._junction(self.root / "store" / "other", self.root / "elsewhere" / "other")
+        with self.assertRaisesRegex(
+            ComplianceReportError, "trace store contains a symlinked entry"
+        ):
+            _discover_snapshots([self.store])
+
+    def test_real_junction_output_directory_is_refused(self):
+        real = self.root / "real"
+        real.mkdir()
+        self._junction(self.root / "link", real)
+        with self.assertRaisesRegex(ComplianceReportError, "refusing a symlinked output path"):
+            _atomic_write_private(self.root / "link" / "report.json", b"unsafe")
+        self.assertFalse((real / "report.json").exists())
+
+
 class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
     def test_namespaced_authorization_digest_survives_store_redaction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -466,6 +680,17 @@ class TestAuthorizationPrivacyAndDetectors(unittest.TestCase):
             self.assertIn("Identity-001", rendered)
 
 
+    def test_read_content_hash_is_not_a_secret_signal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = _store(directory, redact=True)
+            _append_call(store, 10, "call", tool_name="Read", arguments={"file_path": "a.py"})
+            store.append_event("session", _event(
+                EventType.TOOL_RESULT, 11, "result", parent_id="call",
+                data={"tool_name": "Read", "read": {"path": "a.py", "sha256": "ab" * 32}},
+            ))
+            privacy = _report(store)["coverage"]["privacy"]
+            self.assertEqual(privacy["secret_or_redaction_signals"], 0)
+
 class TestFormatsOutputAndCLI(unittest.TestCase):
     def test_sarif_has_source_notices_and_stable_location_free_fingerprint(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -532,6 +757,59 @@ class TestFormatsOutputAndCLI(unittest.TestCase):
             with self.assertRaises(ComplianceReportError):
                 _atomic_write_private(link / "child" / "report.json", b"unsafe")
             self.assertFalse((child / "report.json").exists())
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "symlink"), "POSIX symlink resolution")
+    def test_atomic_write_follows_only_trusted_parent_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(os.path.realpath(directory))
+            real = root / "real"
+            real.mkdir()
+            (root / "other").mkdir()
+            trusted_link = root / "trusted"
+            trusted_link.symlink_to(real, target_is_directory=True)
+            (real / "inner").symlink_to(root / "other", target_is_directory=True)
+            info = os.lstat(trusted_link)
+            trusted = {(info.st_dev, info.st_ino)}
+
+            def is_trusted(link_stat, dir_stat):
+                return (link_stat.st_dev, link_stat.st_ino) in trusted
+
+            with patch("agent_trace.fileutil._trusts_root_owned_symlinks", return_value=True), \
+                    patch("agent_trace.fileutil._symlink_is_trusted", side_effect=is_trusted):
+                _atomic_write_private(trusted_link / "report.json", b"direct")
+                _atomic_write_private(trusted_link / "made" / "report.json", b"made")
+                with self.assertRaisesRegex(
+                    ComplianceReportError, "refusing a symlinked output path"
+                ):
+                    _atomic_write_private(trusted_link / "inner" / "report.json", b"unsafe")
+                with self.assertRaisesRegex(
+                    ComplianceReportError, "output must be a non-symlinked regular file"
+                ):
+                    _atomic_write_private(trusted_link, b"unsafe")
+            self.assertEqual((real / "report.json").read_bytes(), b"direct")
+            self.assertEqual((real / "made" / "report.json").read_bytes(), b"made")
+            self.assertFalse((root / "other" / "report.json").exists())
+
+    def test_atomic_write_accepts_root_owned_tmp_on_macos(self):
+        if sys.platform != "darwin" or trusted_symlink_target("/tmp") is None:
+            self.skipTest("needs the root-owned /tmp symlink of macOS")
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            self.assertTrue(directory.startswith("/tmp/"))
+            nested = Path(directory) / "new" / "report.json"
+            _atomic_write_private(nested, b"nested")
+            self.assertEqual(nested.read_bytes(), b"nested")
+            self.assertEqual(nested.stat().st_mode & 0o777, 0o600)
+            link = Path(directory) / "link"
+            link.symlink_to(nested.parent, target_is_directory=True)
+            with self.assertRaisesRegex(ComplianceReportError, "refusing a symlinked output path"):
+                _atomic_write_private(link / "report.json", b"unsafe")
+        direct = Path("/tmp") / f"agent-strace-test-{secrets.token_hex(8)}.json"
+        try:
+            _atomic_write_private(direct, b"direct")
+            self.assertEqual(direct.read_bytes(), b"direct")
+        finally:
+            if direct.exists():
+                direct.unlink()
 
     def test_pdf_dependency_error_is_actionable(self):
         real_import = __import__

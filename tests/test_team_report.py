@@ -6,6 +6,7 @@ import argparse
 import csv
 import io
 import json
+import shutil
 import tempfile
 import time
 import unittest
@@ -13,15 +14,29 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_trace.cli import build_parser
+from agent_trace.cost import estimate_cost
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 from agent_trace.team_report import (
+    SessionAttribution,
+    TeamReport,
     build_team_report,
     cmd_team_report,
     format_team_report_csv,
     format_team_report_json,
     format_team_report_text,
 )
+
+try:
+    import _escapes
+except ImportError:
+    from tests import _escapes
+
+
+try:
+    from test_cost import _codex_events
+except ImportError:  # pragma: no cover - package-style test discovery
+    from tests.test_cost import _codex_events
 
 
 def _make_store() -> tuple[TraceStore, str]:
@@ -240,6 +255,203 @@ class TestTeamReportCLI(unittest.TestCase):
         self.assertEqual(args.command, "team-report")
         self.assertEqual(args.by, "branch")
         self.assertEqual(args.export, "csv")
+
+
+def _add_codex_session(
+    store: TraceStore, started_at: float, branch: str, prompt_data=None
+) -> str:
+    """A session with recorded token usage; list prompt data makes `cost` refuse it."""
+    meta = SessionMeta(agent_name="codex", command="codex")
+    meta.started_at = started_at
+    meta.attribution = {"git_branch": branch, "working_dir": str(store.base_dir)}
+    store.create_session(meta)
+    events = _codex_events(meta.session_id)
+    if prompt_data is not None:
+        events[0].data = prompt_data
+    for event in events:
+        store.append_event(meta.session_id, event)
+    return meta.session_id
+
+
+class TestTeamReportUnpricedSessions(unittest.TestCase):
+    """Costs are the `agent-strace cost` totals; refused sessions are not $0."""
+
+    def setUp(self):
+        self.store, tmp = _make_store()
+        self.now = time.time()
+
+    def _report(self):
+        with patch("agent_trace.team_report._git", _fake_git({})):
+            return build_team_report(
+                self.store, self.now - 86400, self.now, group_by="branch"
+            )
+
+    def test_unpriceable_sessions_are_left_out_of_totals(self):
+        priced = _add_codex_session(self.store, self.now - 300, "main")
+        _add_codex_session(self.store, self.now - 200, "feat/x", prompt_data=[])
+        broken = _add_codex_session(self.store, self.now - 100, "feat/x")
+        with open(self.store.base_dir / broken / "events.ndjson", "a") as f:
+            f.write("not json\n")
+        want = estimate_cost(self.store, priced).total_cost
+
+        report = self._report()
+        costs = {s.session_id: s.cost for s in report.sessions}
+        self.assertEqual(costs.pop(priced), want)
+        self.assertEqual(list(costs.values()), [None, None])
+        self.assertEqual(report.unpriced_sessions, 2)
+        self.assertEqual(report.total_cost, want)
+        self.assertEqual(report.avg_cost, want)
+        self.assertEqual(report.rows["main"]["cost"], want)
+        self.assertEqual(report.rows["main"]["avg_session"], want)
+        self.assertIsNone(report.rows["feat/x"]["cost"])
+        self.assertIsNone(report.rows["feat/x"]["avg_session"])
+        self.assertEqual(report.rows["feat/x"]["unpriced_sessions"], 2.0)
+        self.assertEqual(list(report.rows), ["main", "feat/x"])
+
+        out = io.StringIO()
+        format_team_report_text(report, out)
+        lines = out.getvalue().splitlines()
+        row = next(line for line in lines if line.startswith("feat/x"))
+        self.assertEqual(row.split()[-2:], ["n/a", "n/a"])
+        total = next(line for line in lines if line.startswith("Total"))
+        self.assertTrue(total.endswith(f"${want:.2f} (2 not priced)"), total)
+
+        csv_rows = {
+            r["group"]: r
+            for r in csv.DictReader(io.StringIO(format_team_report_csv(report)))
+        }
+        csv_row = csv_rows["feat/x"]
+        self.assertEqual((csv_row["cost"], csv_row["avg_session"]), ("", ""))
+        self.assertEqual(csv_row["unpriced_sessions"], "2.000")
+
+        data = json.loads(format_team_report_json(report))
+        self.assertEqual(data["unpriced_sessions"], 2)
+        self.assertEqual(data["total_cost"], want)
+        by_group = {r["group"]: r for r in data["rows"]}
+        self.assertIsNone(by_group["feat/x"]["cost"])
+        self.assertIsNone(by_group["feat/x"]["avg_session"])
+
+    def test_no_priced_session_has_unknown_total_and_average(self):
+        _add_codex_session(self.store, self.now - 100, "main", prompt_data=[])
+        report = self._report()
+        self.assertIsNone(report.total_cost)
+        self.assertIsNone(report.avg_cost)
+        self.assertEqual(report.outliers, [])
+        out = io.StringIO()
+        format_team_report_text(report, out)
+        total = next(line for line in out.getvalue().splitlines() if line.startswith("Total"))
+        self.assertEqual(total.split()[-5:], ["n/a", "n/a", "(1", "not", "priced)"])
+        self.assertNotIn("$", total)
+        self.assertIsNone(json.loads(format_team_report_json(report))["total_cost"])
+
+    def test_pricing_bugs_are_not_hidden(self):
+        _add_codex_session(self.store, self.now - 100, "main")
+        with patch("agent_trace.team_report.session_cost", side_effect=TypeError("bug")):
+            with self.assertRaises(TypeError):
+                self._report()
+
+
+def _team_report(group="alice@example.com", branch="main", author="alice@example.com",
+                 cost=1.0, group_by="author", threshold=10.0):
+    session = SessionAttribution("s1", 0.0, branch, author, cost, 1)
+    row = {
+        "group": group,
+        "sessions": 1.0,
+        "tool_calls": 1.0,
+        "cost": cost,
+        "unpriced_sessions": 1.0 if cost is None else 0.0,
+        "avg_session": cost,
+        "authors": [author],
+        "branches": [branch],
+    }
+    return TeamReport(group_by, 0.0, 86400.0, {group: row}, [session],
+                      outlier_threshold=threshold)
+
+
+def _render_team(report):
+    out = io.StringIO()
+    format_team_report_text(report, out)
+    return out.getvalue()
+
+
+# (label, kind, build): build(value) returns a report with value in the place
+# the label names. The kinds are in tests/_escapes.py. A threshold of 0.5 makes
+# the only session an outlier.
+TEAM_TEXT_CASES = [
+    ("group", "text", lambda v: _team_report(group=v)),
+    ("top branch", "text", lambda v: _team_report(branch=v)),
+    ("top branch, not priced", "text", lambda v: _team_report(branch=v, cost=None)),
+    ("outlier author", "text", lambda v: _team_report(author=v, threshold=0.5)),
+    ("outlier branch", "text",
+     lambda v: _team_report(branch=v, group="main", group_by="branch", threshold=0.5)),
+]
+
+
+class TestTraceTextShowsAsText(unittest.TestCase):
+    """An author or a branch in the session meta or in git can hold escape
+    codes and line breaks. team-report shows them as text. The JSON and the CSV
+    keep the raw text, except that the CSV writes a lone surrogate as its
+    escape."""
+
+    def test_each_value_shows_escapes_as_text(self):
+        _escapes.check_each_value(self, TEAM_TEXT_CASES, _render_team)
+
+    def test_plain_text_prints_unchanged(self):
+        _escapes.check_plain_text_unchanged(self, TEAM_TEXT_CASES, _render_team)
+
+    def test_sgr_code_shows_as_text(self):
+        output = _render_team(_team_report(group="a\x1b[8mhidden"))
+        self.assertIn(r"a\x1b[8mhidden", output)
+        self.assertNotIn("\x1b", output)
+
+    def _run(self, export, by="author", branch=_escapes.PAYLOAD, author=_escapes.PAYLOAD):
+        store, tmp = _make_store()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _add_session(store, time.time() - 3600, branch=branch, files=["a.py"])
+        args = argparse.Namespace(trace_dir=tmp, by=by, export=export, since=None,
+                                  until=None, outlier_threshold=0.5)
+        captured = _escapes.strict_utf8_stream()
+        with patch("agent_trace.team_report._git", _fake_git({"a.py": author})):
+            with patch("sys.stdout", captured):
+                self.assertEqual(cmd_team_report(args), 0)
+        return _escapes.written_text(captured)
+
+    def test_meta_and_git_text_shows_as_text(self):
+        for by in ("author", "branch", "pr"):
+            with self.subTest(by=by):
+                output = self._run("text", by)
+                self.assertIn(_escapes.PAYLOAD_TEXT, output)
+                self.assertNotIn("\x1b", output)
+                for line in output.split("\n"):
+                    self.assertTrue(line.isprintable(), ascii(line))
+
+    def test_json_keeps_the_raw_text(self):
+        data = json.loads(self._run("json"))
+        row = data["rows"][0]
+        self.assertEqual(row["group"], _escapes.PAYLOAD)
+        self.assertEqual(row["authors"], [_escapes.PAYLOAD])
+        self.assertEqual(row["branches"], [_escapes.PAYLOAD])
+        self.assertEqual(data["outliers"][0]["author"], _escapes.PAYLOAD)
+        self.assertEqual(data["outliers"][0]["branch"], _escapes.PAYLOAD)
+
+    def test_csv_keeps_the_raw_text(self):
+        rows = list(csv.DictReader(io.StringIO(self._run("csv"), newline="")))
+        self.assertEqual(rows[0]["group"], _escapes.PAYLOAD)
+        self.assertEqual(rows[0]["authors"], _escapes.PAYLOAD)
+        self.assertEqual(rows[0]["branches"], _escapes.PAYLOAD)
+
+    def test_csv_writes_a_lone_surrogate_as_its_escape(self):
+        # The branch comes from the meta attribution, the author from git.
+        branch = "feat/" + _escapes.LONE_SURROGATE
+        shown = "feat/" + _escapes.LONE_SURROGATE_SHOWN
+        for by, group in (("author", _escapes.PLAIN), ("branch", shown), ("pr", shown)):
+            with self.subTest(by=by):
+                output = self._run("csv", by, branch=branch, author=_escapes.PLAIN)
+                row, = csv.DictReader(io.StringIO(output, newline=""))
+                self.assertEqual(
+                    (row["group"], row["authors"], row["branches"]),
+                    (group, _escapes.PLAIN, shown),
+                )
 
 
 if __name__ == "__main__":

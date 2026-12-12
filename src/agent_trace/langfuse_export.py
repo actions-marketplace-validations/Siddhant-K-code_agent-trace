@@ -22,12 +22,40 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any
 
-from .event_data import require_object_event_data
-from .models import EventType, SessionMeta, TraceEvent
-from .store import TraceStore
+from .compliance import _export_sessions
+from .cost import TokenUsage, infer_provider
+from .event_data import (
+    UnusableTimestampError,
+    event_id_of,
+    require_object_event_data,
+    require_usable_timestamps,
+    str_field,
+)
+from .inert import inert
+from .models import (
+    SINCE_DAYS_FORM,
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    parse_since_days,
+    usable_count,
+    usable_number,
+    usable_text,
+    usable_time,
+)
+from .failures import llm_failure, session_errors
+from .http_post import no_redirect_opener, post_error_detail
+from .otlp import model_request_usage
+from .pairing import (
+    LLM_REQUEST_TYPES,
+    TOOL_REQUEST_TYPES,
+    Pairer,
+    event_model,
+    llm_pairer,
+    tool_pairer,
+)
+from .store import TraceStore, refusal_reason
 
 
 # ---------------------------------------------------------------------------
@@ -110,9 +138,11 @@ def _lf_post(config: LangfuseConfig, path: str, body: dict) -> bool:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with no_redirect_opener().open(req, timeout=30) as resp:
             return resp.status in (200, 201, 202)
-    except (urllib.error.URLError, urllib.error.HTTPError):
+    except (urllib.error.URLError, urllib.error.HTTPError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
         return False
 
 
@@ -121,41 +151,154 @@ def _session_to_langfuse_trace(
     events: list[TraceEvent],
 ) -> dict:
     """Build a Langfuse Trace ingestion body."""
-    duration_s = meta.total_duration_ms / 1000 if meta.total_duration_ms else None
+    total_ms = usable_number(meta.total_duration_ms)
+    duration_s = total_ms / 1000 if total_ms else None
+    agent_name = usable_text(meta.agent_name)
     return {
         "id": meta.session_id,
-        "name": f"agent-session ({meta.agent_name or 'agent'})",
+        "name": f"agent-session ({agent_name or 'agent'})",
         "timestamp": _iso(meta.started_at),
         "metadata": {
-            "agent_name": meta.agent_name or "",
-            "command": meta.command or "",
-            "tool_calls": meta.tool_calls,
-            "llm_requests": meta.llm_requests,
-            "errors": meta.errors,
-            "total_tokens": meta.total_tokens,
+            "agent_name": agent_name,
+            "command": usable_text(meta.command),
+            "tool_calls": usable_count(meta.tool_calls),
+            "llm_requests": usable_count(meta.llm_requests),
+            "errors": usable_count(meta.errors),
+            "total_tokens": usable_count(meta.total_tokens),
         },
         "tags": ["agent-strace"],
         **({"duration": duration_s} if duration_s else {}),
     }
 
 
+# The Langfuse export turns the timestamps of these events into span and
+# generation times: each tool result with its paired call, each LLM response
+# with its paired request, and each error linked to a request. The check
+# covers every event of these types, also an unpaired call or request and an
+# error that is not exported.
+LANGFUSE_TIMESTAMP_EVENT_TYPES = frozenset({
+    EventType.TOOL_CALL,
+    EventType.TOOL_RESULT,
+    EventType.LLM_REQUEST,
+    EventType.LLM_RESPONSE,
+    EventType.ERROR,
+})
+
+
 def langfuse_data_indexes(events: list[TraceEvent]) -> list[int]:
     """Return the positions of the events whose data the Langfuse export reads.
 
     Every tool result and LLM response is read. A tool call or LLM request is
-    read only when a later result or response names it as its parent.
+    read only when a later result or response pairs with it under the
+    pairing.py rules. An error whose parent_id names a pending LLM request
+    ends that request (see Pairer.match_parent), and both are read. Any other
+    error is not read, but it can pair with a tool call, which then is not
+    read either.
     """
     indexes = []
-    pending: dict[str, int] = {}
+    calls: Pairer[int] = tool_pairer()
+    requests: Pairer[int] = llm_pairer()
     for index, event in enumerate(events):
-        if event.event_type in (EventType.TOOL_CALL, EventType.LLM_REQUEST):
-            pending[event.event_id] = index
+        if event.event_type in TOOL_REQUEST_TYPES:
+            calls.add(event, index)
+        elif event.event_type in LLM_REQUEST_TYPES:
+            requests.add(event, index)
+        elif event.event_type == EventType.ERROR:
+            request_index = requests.match_parent(event)
+            if request_index is not None:
+                indexes.extend((index, request_index))
+            else:
+                calls.match(event)
         elif event.event_type in (EventType.TOOL_RESULT, EventType.LLM_RESPONSE):
             indexes.append(index)
-            parent = pending.pop(event.parent_id, None)
+            pairer = calls if event.event_type == EventType.TOOL_RESULT else requests
+            parent = pairer.match(event)
             if parent is not None:
                 indexes.append(parent)
     return indexes
+
+
+_ONE_HOUR_CACHE_PROVIDERS = frozenset({"Anthropic", "AWS Bedrock"})
+
+
+def _usage_details(usage: TokenUsage, model: str) -> dict[str, int]:
+    """Return Langfuse ``usageDetails`` for a request that read or wrote a cache.
+
+    Langfuse prices each usage type with the model price of the same key and
+    expects exclusive buckets, so ``input`` is the uncached input and the
+    cache reads and writes are separate keys. Langfuse lays these keys over
+    the legacy ``usage`` object, which still carries the whole input for
+    older servers. A request without cache usage returns ``{}`` so its
+    generation is unchanged.
+    """
+    if not usage.cache_read_tokens and not usage.cache_write_tokens:
+        return {}
+    details = {"input": usage.uncached_input_tokens}
+    if usage.cache_read_tokens:
+        details["input_cached_tokens"] = usage.cache_read_tokens
+    long_writes = 0
+    if infer_provider(model) in _ONE_HOUR_CACHE_PROVIDERS:
+        # Anthropic and Bedrock price 1-hour cache writes separately.
+        # OpenAI's long lifetime is 12 hours, which Langfuse has no key for.
+        long_writes = min(usage.cache_write_long_tokens, usage.cache_write_tokens)
+    if usage.cache_write_tokens - long_writes:
+        details["input_cache_creation"] = usage.cache_write_tokens - long_writes
+    if long_writes:
+        details["input_cache_creation_1h"] = long_writes
+    details["output"] = usage.output_tokens
+    details["total"] = usage.input_tokens + usage.output_tokens
+    return details
+
+
+def _generation(
+    session_id: str,
+    req_ev: TraceEvent | None,
+    ev: TraceEvent,
+) -> dict:
+    """Build the GENERATION for one model request.
+
+    ``ev`` ends the request: an LLM response, or an error linked to
+    ``req_ev``. A failed or cancelled request gets level ERROR and a status
+    message; a completed one has neither.
+    """
+    start_ts = req_ev.timestamp if req_ev else ev.timestamp
+    usage, _, _ = model_request_usage(req_ev.data if req_ev else {}, ev.data)
+    if req_ev:
+        model = req_ev.data.get("model", "") or ""
+    else:
+        # A response with no request (Codex records each model
+        # request this way) carries its own model and input count.
+        model = event_model(ev.data)
+    generation = {
+        "id": event_id_of(ev) or None,
+        "traceId": session_id,
+        "type": "GENERATION",
+        "name": "llm-call",
+        "startTime": _iso(start_ts),
+        "endTime": _iso(ev.timestamp),
+        "model": model or None,
+        "usage": {
+            "input": usage.input_tokens,
+            "output": usage.output_tokens,
+            "total": usage.input_tokens + usage.output_tokens,
+        },
+        "input": req_ev.data.get("prompt") if req_ev else None,
+        "output": ev.data.get("text"),
+    }
+    usage_details = _usage_details(usage, model)
+    if usage_details:
+        generation["usageDetails"] = usage_details
+    failure = llm_failure(ev)
+    if failure is not None:
+        generation["level"] = "ERROR"
+        if failure.message:
+            generation["statusMessage"] = failure.message
+        elif failure.cancelled:
+            generation["statusMessage"] = "cancelled"
+        else:
+            generation["statusMessage"] = "failed"
+        generation["metadata"] = {"error.type": failure.error_type}
+    return generation
 
 
 def _events_to_langfuse_observations(
@@ -164,21 +307,32 @@ def _events_to_langfuse_observations(
 ) -> list[dict]:
     """Convert trace events to Langfuse Span/Generation observations."""
     observations = []
-    pending_calls: dict[str, TraceEvent] = {}
+    calls: Pairer[TraceEvent] = tool_pairer()
+    requests: Pairer[TraceEvent] = llm_pairer()
 
     for ev in events:
         if ev.event_type == EventType.TOOL_CALL:
-            pending_calls[ev.event_id] = ev
+            calls.add(ev)
+
+        elif ev.event_type == EventType.ERROR:
+            req_ev = requests.match_parent(ev)
+            if req_ev is not None:
+                # An error linked to an LLM request ends that request as a
+                # failed generation.
+                observations.append(_generation(session_id, req_ev, ev))
+            else:
+                # Other errors are not exported, but an error ends its tool call.
+                calls.match(ev)
 
         elif ev.event_type == EventType.TOOL_RESULT:
-            call = pending_calls.pop(ev.parent_id, None)
+            call = calls.match(ev)
             tool_name = ev.data.get("tool_name") or (
                 call.data.get("tool_name", "tool") if call else "tool"
             )
             start_ts = call.timestamp if call else ev.timestamp
             end_ts = ev.timestamp
             observations.append({
-                "id": ev.event_id,
+                "id": event_id_of(ev) or None,
                 "traceId": session_id,
                 "type": "SPAN",
                 "name": f"tool/{tool_name}",
@@ -190,30 +344,10 @@ def _events_to_langfuse_observations(
             })
 
         elif ev.event_type == EventType.LLM_REQUEST:
-            pending_calls[ev.event_id] = ev
+            requests.add(ev)
 
         elif ev.event_type == EventType.LLM_RESPONSE:
-            req_ev = pending_calls.pop(ev.parent_id, None)
-            start_ts = req_ev.timestamp if req_ev else ev.timestamp
-            input_tokens = (req_ev.data.get("input_tokens", 0) if req_ev else 0) or 0
-            output_tokens = ev.data.get("output_tokens", 0) or 0
-            model = (req_ev.data.get("model", "") if req_ev else "") or ""
-            observations.append({
-                "id": ev.event_id,
-                "traceId": session_id,
-                "type": "GENERATION",
-                "name": "llm-call",
-                "startTime": _iso(start_ts),
-                "endTime": _iso(ev.timestamp),
-                "model": model or None,
-                "usage": {
-                    "input": input_tokens,
-                    "output": output_tokens,
-                    "total": input_tokens + output_tokens,
-                },
-                "input": req_ev.data.get("prompt") if req_ev else None,
-                "output": ev.data.get("text"),
-            })
+            observations.append(_generation(session_id, requests.match(ev), ev))
 
     return [o for o in observations if o]  # drop None entries
 
@@ -246,7 +380,7 @@ def export_session_to_langfuse(
         meta = store.load_meta(session_id)
         events = store.load_events(session_id)
     except Exception as exc:
-        sys.stderr.write(f"Failed to load session {session_id}: {exc}\n")
+        sys.stderr.write(f"Failed to load session {session_id}: {refusal_reason(exc)}\n")
         return False
 
     # Batch ingestion endpoint
@@ -308,14 +442,23 @@ def _session_metrics(
     store: TraceStore,
     meta: SessionMeta,
 ) -> dict[str, float]:
-    """Extract behavioral metrics for a session."""
+    """Extract behavioral metrics for a session.
+
+    ``agent_strace.session.cost_usd`` is the `agent-strace cost` total. It is
+    left out when the session cannot be priced: its events cannot be read,
+    or that command refuses the session.
+    """
+    from .cost import session_cost
+
+    loaded = True
     try:
         events = store.load_events(meta.session_id)
     except Exception:
         events = []
+        loaded = False
 
     tool_calls = 0
-    errors = 0
+    errors = session_errors(events).errors
     retries = 0
     files_written: set[str] = set()
     prev_tool: str | None = None
@@ -332,24 +475,29 @@ def _session_metrics(
             else:
                 prev_tool = name
                 run = 0
-        elif ev.event_type == EventType.ERROR:
-            errors += 1
         elif ev.event_type == EventType.FILE_WRITE:
-            path = ev.data.get("path") or ev.data.get("file_path") or ""
+            path = str_field(ev.data, "path", "") or str_field(ev.data, "file_path", "")
             if path:
                 files_written.add(path)
 
-    cost = meta.total_tokens / 1_000_000 * 3.0
-    duration_s = meta.total_duration_ms / 1000 if meta.total_duration_ms else 0.0
+    metrics: dict[str, float] = {}
+    if loaded:
+        try:
+            metrics["agent_strace.session.cost_usd"] = session_cost(
+                events, session_id=meta.session_id
+            )
+        except ValueError:
+            pass
+    duration_s = (usable_number(meta.total_duration_ms) or 0.0) / 1000
 
-    return {
-        "agent_strace.session.cost_usd": cost,
+    metrics.update({
         "agent_strace.session.error_rate": errors / max(tool_calls, 1),
         "agent_strace.session.retry_rate": retries / max(tool_calls, 1),
         "agent_strace.session.blast_radius": float(len(files_written)),
         "agent_strace.session.duration_s": duration_s,
         "agent_strace.session.tool_calls": float(tool_calls),
-    }
+    })
+    return metrics
 
 
 def export_metrics_to_otlp(
@@ -370,7 +518,7 @@ def export_metrics_to_otlp(
 
         attrs = {
             "session_id": sid[:12],
-            "agent_name": meta.agent_name or "unknown",
+            "agent_name": usable_text(meta.agent_name) or "unknown",
         }
 
         session_m = _session_metrics(store, meta)
@@ -408,10 +556,15 @@ def export_metrics_to_otlp(
 
     req = urllib.request.Request(url, data=payload, headers=req_headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with no_redirect_opener().open(req, timeout=30) as resp:
             ok = resp.status in (200, 202)
-    except (urllib.error.URLError, urllib.error.HTTPError) as exc:
-        sys.stderr.write(f"OTLP metrics export failed: {exc}\n")
+    except (urllib.error.URLError, ValueError) as exc:
+        # http.client refuses a header with a newline by a ValueError that
+        # repeats it, and a header can be a secret; post_error_detail gives
+        # only its class name.
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        sys.stderr.write(f"OTLP metrics export failed: {post_error_detail(exc)}\n")
         return False
 
     if ok:
@@ -446,27 +599,45 @@ def _loadable_events(store: TraceStore, session_ids: list[str]):
         yield sid, events
 
 
+def _require_usable_started_at(meta: SessionMeta, *, session_id: str | None = None) -> None:
+    """Raise UnusableTimestampError if started_at is not a Unix time in seconds.
+
+    Langfuse reads started_at for the trace timestamp. It reads no ended_at,
+    so ended_at is not checked. The message never includes the value.
+    """
+    if usable_time(meta.started_at) is None:
+        subject = f"session {session_id}" if session_id else "session"
+        raise UnusableTimestampError(f"{subject} started_at must be a Unix time in seconds")
+
+
 def cmd_export_scores(args) -> int:
     """Handle: agent-strace export --scores --backend langfuse|otlp"""
     import os
     store = TraceStore(args.trace_dir)
     backend = getattr(args, "backend", "langfuse") or "langfuse"
     include_scores = getattr(args, "scores", False)
-    include_metrics = getattr(args, "metrics", False)
     since_raw = getattr(args, "since", None)
     session_arg = getattr(args, "session_id", None)
 
     # Resolve sessions
     if session_arg:
         found = store.find_session(session_arg)
-        session_ids = [found] if found else []
-    elif since_raw:
-        days = float(since_raw.rstrip("d"))
+        if not found:
+            sys.stderr.write(f"Session not found: {session_arg}\n")
+            return 1
+        session_ids = [found]
+    elif since_raw is not None:
+        days = parse_since_days(since_raw)
+        if days is None:
+            sys.stderr.write(f"invalid --since value: {SINCE_DAYS_FORM}\n")
+            return 1
         cutoff = time.time() - days * 86400
-        session_ids = [
-            m.session_id for m in store.list_sessions()
-            if m.started_at >= cutoff
-        ]
+        try:
+            sessions = _export_sessions(store, validate_events=False)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {inert(str(exc))}\n")
+            return 1
+        session_ids = [m.session_id for m in sessions if m.started_at >= cutoff]
     else:
         latest = store.get_latest_session_id()
         session_ids = [latest] if latest else []
@@ -474,7 +645,7 @@ def cmd_export_scores(args) -> int:
     if not session_ids:
         sys.stderr.write("No sessions found.\n")
         return 1
-    multi = not session_arg and bool(since_raw)
+    multi = not session_arg and since_raw is not None
 
     if backend == "langfuse":
         config = LangfuseConfig(
@@ -505,6 +676,12 @@ def cmd_export_scores(args) -> int:
                 indexes=langfuse_data_indexes(events),
                 session_id=sid if multi else None,
             )
+            require_usable_timestamps(
+                events,
+                event_types=LANGFUSE_TIMESTAMP_EVENT_TYPES,
+                session_id=sid if multi else None,
+            )
+            _require_usable_started_at(store.load_meta(sid), session_id=sid if multi else None)
         success = 0
         for sid in session_ids:
             if export_session_to_langfuse(store, sid, config, include_scores=include_scores):

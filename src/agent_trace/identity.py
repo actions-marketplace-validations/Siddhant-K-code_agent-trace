@@ -107,7 +107,7 @@ def load_or_create_identity(agent_name: str = "") -> AgentIdentity:
             pass
     identity = AgentIdentity(agent_name=agent_name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(identity.to_json())
+    path.write_text(identity.to_json(), newline="\n")
     return identity
 
 
@@ -154,7 +154,7 @@ def _load_sig(store: TraceStore, session_id: str) -> dict | None:
 def _save_sig(store: TraceStore, session_id: str, sig_data: dict) -> None:
     p = _sig_path(store, session_id)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(sig_data, indent=2))
+    p.write_text(json.dumps(sig_data, indent=2), encoding="utf-8", newline="\n")
 
 
 def sign_session(store: TraceStore, session_id: str,
@@ -237,7 +237,7 @@ def cmd_identity(args: argparse.Namespace) -> int:
             sys.stdout.write(f"Identity will be created at: {_identity_path()}\n")
             identity = load_or_create_identity()
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(identity.created_at))
-        sys.stdout.write(f"\nAgent identity\n\n")
+        sys.stdout.write("\nAgent identity\n\n")
         sys.stdout.write(f"  ID:         {identity.identity_id}\n")
         sys.stdout.write(f"  Name:       {identity.agent_name or '(unnamed)'}\n")
         sys.stdout.write(f"  Created:    {ts}\n")

@@ -8,75 +8,316 @@ Each line is a JSON object with fields like:
 
 This module parses those logs and converts them into agent-trace's
 TraceEvent/SessionMeta format, so they can be replayed, exported,
-and analyzed with all existing agent-trace commands.
+and analyzed with all existing agent-trace commands. It also routes the
+other logs ``agent-strace import`` reads: gh-aw ``aw_session.jsonl`` files,
+GitHub Copilot ``events.jsonl`` files and Codex rollouts.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
+import stat
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from .models import EventType, SessionMeta, TraceEvent
-from .store import TraceStore, resolve_trace_dir
+from .inert import inert
+from .models import EventType, SessionMeta, TraceEvent, usable_number, usable_time
+from .pairing import KeyedPairer, link_response
+from .redact import redact_data
+from .store import TraceStore, resolve_trace_dir, validate_session_id
+from .transcript_import import transcript_format
+
+# Record types that only a Claude Code transcript writes. A log without one
+# is not a Claude transcript, whatever the file is called.
+_CLAUDE_RECORD_TYPES = ("user", "assistant", "system", "summary")
+
+_TOKEN_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
 
 
-def cmd_import(args: argparse.Namespace) -> int:
-    """Import a Claude Code JSONL session log (CLI handler)."""
-    store = TraceStore(args.trace_dir)
+def _token_count(value: object) -> int:
+    """Return ``value`` if it is an int >= 0 and not a bool, else 0.
 
-    if args.discover:
-        sessions = discover_claude_sessions(args.claude_dir)
-        if not sessions:
-            sys.stderr.write("No Claude Code sessions found.\n")
-            return 1
+    This is the hook's rule (``hooks._token_count``).
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
 
+
+# A line nested more than this many levels deep is skipped, the limit
+# collector_client.py uses. The store's redactor needs 2 frames per level on
+# Python 3.12 and later and 3 on 3.10 and 3.11, so on 3.10 and 3.11 data about
+# 328 levels deep fails, after the session is created.
+MAX_LINE_DEPTH = 64
+
+
+def _too_deep(entry: dict[str, Any]) -> bool:
+    """Return True if ``entry`` nests objects and arrays more than MAX_LINE_DEPTH levels deep.
+
+    ``entry`` is level 1. The walk uses a stack, not recursion: on 3.12 and
+    later, json.loads parses lines far deeper than Python can recurse.
+    """
+    stack = [(entry, 1)]
+    while stack:
+        node, depth = stack.pop()
+        for child in node.values() if isinstance(node, dict) else node:
+            if isinstance(child, (dict, list)):
+                if depth == MAX_LINE_DEPTH:
+                    return True
+                stack.append((child, depth + 1))
+    return False
+
+
+def _redact_text(text: str, redact: bool) -> tuple[str, bool]:
+    """Return ``text`` with its secrets redacted when ``redact`` is set, and whether any were.
+
+    Call this on the whole text before cutting it, as the hooks do: a secret
+    cut in half no longer matches its pattern, so the store cannot find it.
+    """
+    if not redact or not text:
+        return text, False
+    redacted = redact_data(text)
+    return redacted, redacted != text
+
+
+def _usable_session_id(value: object) -> str:
+    """Return ``value`` if it is a string the store accepts as a session ID, else ""."""
+    if not isinstance(value, str):
+        return ""
+    try:
+        return validate_session_id(value)
+    except ValueError:
+        return ""
+
+
+def _resolve(path: str | Path) -> Path:
+    try:
+        return Path(path).expanduser().resolve()
+    except RuntimeError:
+        # Python 3.12 and older raise this on a symlink loop.
+        return Path(os.path.abspath(Path(path).expanduser()))
+
+
+class _UnreadableLog(OSError):
+    """The session log exists but cannot be opened or read."""
+
+
+_IMPORT_FORMATS = (
+    "Claude Code transcripts, gh-aw aw_session.jsonl files, GitHub Copilot "
+    "events.jsonl files and Codex rollouts"
+)
+
+
+class NotClaudeTranscript(ValueError):
+    """No line of the log is a Claude Code transcript record.
+
+    ``format`` is always ``""``: a Codex rollout or a Copilot ``events.jsonl``
+    is imported by :mod:`agent_trace.agent_transcript_import` instead.
+    """
+
+    def __init__(self, fmt: str = "") -> None:
+        self.format = fmt
+        super().__init__(
+            f"no Claude Code transcript records; import reads {_IMPORT_FORMATS} only"
+        )
+
+
+def _log_lines(path: Path) -> Iterator[str]:
+    """Yield the lines of the log. Only errors from opening and reading it are converted."""
+    try:
+        # A byte that is not UTF-8 becomes a lone surrogate, so one bad line
+        # does not stop the read. The caller skips that line.
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            yield from f
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Session log not found: {path}") from None
+    except OSError as e:
+        raise _UnreadableLog(e.errno, e.strerror or str(e), e.filename) from e
+
+
+def _aw_session_record(raw: dict[str, Any]) -> bool:
+    """Return whether a log's first record shows a gh-aw aw_session.jsonl file.
+
+    That file starts with a ``session.format`` header. A first record shaped
+    like one of its events also counts, so a file that lost its header is
+    refused by the aw_session reader, not read as a Claude transcript.
+    """
+    from .aw_session_import import HEADER_TYPE, looks_like_aw_record
+
+    return raw.get("type") == HEADER_TYPE or looks_like_aw_record(raw)
+
+
+def _discover(args: argparse.Namespace) -> int:
+    from .agent_transcript_import import discover_transcripts
+
+    sessions = discover_claude_sessions(args.claude_dir)
+    others = discover_transcripts(
+        getattr(args, "copilot_dir", None), getattr(args, "codex_dir", None),
+    )
+    if not sessions and not others:
+        sys.stderr.write("No Claude Code, GitHub Copilot or Codex sessions found.\n")
+        return 1
+
+    if sessions:
         sys.stdout.write(f"\nFound {len(sessions)} Claude Code sessions:\n\n")
         for s in sessions:
             sys.stdout.write(
                 f"  {s['session_id'][:12]}  {s['size_kb']:>6} KB  {s['project']}\n"
             )
-        sys.stdout.write("\nImport with: agent-strace import <path-to-session.jsonl>\n")
-        return 0
+    for fmt, title in (("copilot", "GitHub Copilot sessions"), ("codex", "Codex rollouts")):
+        found = [entry for entry in others if entry["format"] == fmt]
+        if not found:
+            continue
+        sys.stdout.write(f"\nFound {len(found)} {title}:\n\n")
+        for entry in found:
+            where = inert(entry["cwd"]) if entry["cwd"] else inert(str(entry["path"]))
+            sys.stdout.write(
+                f"  {inert(entry['session_id'][:12]):<12}  {entry['size_kb']:>6} KB  {where}\n"
+            )
+            if entry["cwd"]:
+                sys.stdout.write(f"  {'':12}  {'':>9}  {inert(str(entry['path']))}\n")
+    sys.stdout.write("\nImport with: agent-strace import <path-to-session.jsonl>\n")
+    return 0
 
-    if not args.path:
-        sys.stderr.write("Usage: agent-strace import <session.jsonl>\n")
-        sys.stderr.write("       agent-strace import --discover\n")
-        return 1
+
+def _enrich(args: argparse.Namespace, store: TraceStore) -> int:
+    from .agent_transcript_import import TranscriptImportError, enrich_session
 
     try:
-        session_id = import_jsonl(args.path, store=store)
+        session_id, added, notes = enrich_session(
+            store, args.path, with_text=bool(getattr(args, "with_text", False)),
+        )
     except FileNotFoundError as e:
         sys.stderr.write(f"{e}\n")
         return 1
+    except _UnreadableLog as e:
+        sys.stderr.write(f"Cannot read session log {args.path}: {e.strerror}\n")
+        return 1
+    except (TranscriptImportError, ValueError) as e:
+        sys.stderr.write(f"Cannot enrich from {args.path}: {e}\n")
+        return 1
+    noun = "event" if added == 1 else "events"
+    sys.stderr.write(f"Enriched session {session_id}: added {added} {noun}\n")
+    for note in notes:
+        sys.stderr.write(f"  Note: {note}\n")
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    """Import a session log (CLI handler): see :data:`_IMPORT_FORMATS`."""
+    from .agent_transcript_import import import_summary as transcript_summary
+    from .aw_session_import import import_summary
+
+    if getattr(args, "entire", None) is not None or getattr(args, "commits", None) is not None:
+        from .entire_checkpoint import cmd_import_entire
+
+        return cmd_import_entire(args)
+
+    store = TraceStore(args.trace_dir)
+
+    if args.discover:
+        return _discover(args)
+
+    if not args.path:
+        sys.stderr.write("Usage: agent-strace import <session.jsonl>\n")
+        sys.stderr.write("       agent-strace import --enrich [--with-text] <events.jsonl>\n")
+        sys.stderr.write("       agent-strace import --discover\n")
+        sys.stderr.write("       agent-strace import --entire [CHECKPOINT_ID ...] [--commits RANGE]\n")
+        return 1
+
+    with_text = getattr(args, "with_text", False)
+    if getattr(args, "enrich", False):
+        return _enrich(args, store)
+    if with_text:
+        sys.stderr.write("--with-text needs --enrich\n")
+        return 1
+
+    try:
+        session_id, written = _import_jsonl(args.path, store)
+    except FileNotFoundError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+    except _UnreadableLog as e:
+        sys.stderr.write(f"Cannot read session log {args.path}: {e.strerror}\n")
+        return 1
+    except ValueError as e:
+        sys.stderr.write(f"Cannot import {args.path}: {e}\n")
+        return 1
+
+    if not written:
+        hint = ""
+        try:
+            fmt = _first_line_format(args.path)
+        except OSError:
+            fmt = ""
+        if fmt == "copilot":
+            hint = (
+                "  The Copilot hooks may have captured it. To add the transcript's token usage "
+                "and missing tool outcomes:\n"
+                f"  agent-strace import --enrich {shlex.quote(str(args.path))}\n"
+            )
+        elif fmt == "codex":
+            hint = "  The Codex hooks may have captured it.\n"
+        sys.stderr.write(
+            f"Session {session_id} is already imported; nothing written.\n"
+            f"{hint}"
+            f"  To import it again, delete {store.base_dir / session_id} first.\n"
+        )
+        return 0
 
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
+    extra = transcript_summary(events)
+    if extra:
+        counts = f"  {meta.tool_calls} tool calls, {meta.total_tokens} tokens\n"
+    else:
+        counts = (
+            f"  {meta.tool_calls} tool calls, "
+            f"{meta.llm_requests} LLM requests, "
+            f"{meta.total_tokens} tokens\n"
+        )
 
     sys.stderr.write(
         f"Imported session {session_id}\n"
-        f"  {meta.tool_calls} tool calls, "
-        f"{meta.llm_requests} LLM requests, "
-        f"{meta.total_tokens} tokens\n"
+        f"{counts}"
         f"  {len(events)} events\n"
+        f"{extra or import_summary(events)}"
         f"  Replay with: agent-strace replay {session_id}\n"
     )
     return 0
 
 
-def _parse_iso_timestamp(ts: str) -> float:
-    """Convert ISO 8601 timestamp to Unix epoch seconds."""
+def _first_line_format(path: str | Path) -> str:
+    from .agent_transcript_import import _first_record
+
+    return transcript_format(_first_record(_resolve(path)))
+
+
+def _parse_iso_timestamp(ts: object) -> float:
+    """Convert an ISO 8601 timestamp to Unix epoch seconds.
+
+    Returns 0.0 for a value that is not a non-empty string, for text that does
+    not parse, and for a time that is not a Unix time in seconds, such as a
+    time before 1970.
+    """
     from datetime import datetime
 
-    if not ts:
+    if not isinstance(ts, str) or not ts:
         return 0.0
     try:
         # Handle Z suffix
         ts = ts.replace("Z", "+00:00")
         dt = datetime.fromisoformat(ts)
-        return dt.timestamp()
+        return usable_time(dt.timestamp()) or 0.0
     except (ValueError, OSError):
         return 0.0
 
@@ -113,14 +354,40 @@ def _extract_tool_results(content: list[dict]) -> list[dict[str, Any]]:
             elif isinstance(bc, list):
                 for sub in bc:
                     if isinstance(sub, dict) and sub.get("type") == "text":
-                        text_parts.append(sub.get("text", ""))
+                        text = sub.get("text", "")
+                        text_parts.append(text if isinstance(text, str) else "")
             results.append(
                 {
                     "tool_use_id": block.get("tool_use_id", ""),
                     "content": "\n".join(text_parts),
+                    "is_error": block.get("is_error") is True,
                 }
             )
     return results
+
+
+def _tool_use_key(context_stream: str, tool_use_id: object) -> tuple[str, str] | None:
+    """Return the key that pairs a tool_result with its tool_use, if it has one.
+
+    A result pairs only with a call of the same ID in the same context stream,
+    so a sidechain's result never takes a call of the main conversation or of
+    another sidechain.
+    """
+    if isinstance(tool_use_id, str) and tool_use_id:
+        return (context_stream, tool_use_id)
+    return None
+
+
+def _link_tool_result(result: TraceEvent, call: TraceEvent) -> None:
+    """Record on ``result`` that it answers ``call``, as the hooks do."""
+    link_response(result, call.event_id, call.timestamp)
+    # A line whose timestamp did not parse is stored at 0, and a result
+    # stamped before its call has no real duration.
+    if not (result.timestamp and call.timestamp) or (result.duration_ms or 0) < 0:
+        result.duration_ms = None
+    tool_name = call.data.get("tool_name")
+    if isinstance(tool_name, str) and tool_name:
+        result.data["tool_name"] = tool_name
 
 
 def _extract_text(content: Any) -> str:
@@ -131,7 +398,8 @@ def _extract_text(content: Any) -> str:
         parts = []
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
+                text = block.get("text", "")
+                parts.append(text if isinstance(text, str) else "")
         return "\n".join(parts)
     return ""
 
@@ -140,14 +408,14 @@ def _explicit_sidechain_id(raw: dict[str, Any]) -> str:
     """Return a provider-supplied sidechain identity when one is available."""
     for key in ("agentId", "agent_id", "sidechainId", "sidechain_id"):
         value = raw.get(key)
-        if value:
-            return str(value)
+        if isinstance(value, str) and value:
+            return value
     return ""
 
 
 def _is_compaction_summary(raw: dict[str, Any], text: str, pending: bool) -> bool:
     """Recognise Claude Code's synthetic post-compaction user message."""
-    if raw.get("isCompactSummary") or raw.get("isCompactionSummary"):
+    if raw.get("isCompactSummary") is True or raw.get("isCompactionSummary") is True:
         return True
     lowered = text.lstrip().lower()
     if lowered.startswith(
@@ -161,8 +429,26 @@ def import_jsonl(
     path: str | Path,
     store: TraceStore | None = None,
     trace_dir: str | None = None,
+    *,
+    merge: bool = False,
+    agent_transcripts: bool = True,
 ) -> str:
     """Import a Claude Code JSONL session log into agent-trace format.
+
+    A gh-aw ``aw_session.jsonl`` file, whose first record is a
+    ``session.format`` header, is read by
+    :func:`agent_trace.aw_session_import.import_aw_session` instead, and a
+    GitHub Copilot ``events.jsonl`` or a Codex rollout by
+    :func:`agent_trace.agent_transcript_import.import_transcript`.
+
+    If the store already holds a session with the log's ID, nothing is
+    written and that ID is returned, so importing a file again does not
+    duplicate its events. With ``merge=True`` the existing session's
+    metadata is replaced and this log's events are appended to it instead;
+    ``skills --from-claude`` uses this to merge transcripts that share a
+    session ID. With ``agent_transcripts=False`` a Copilot ``events.jsonl``
+    or a Codex rollout raises :class:`NotClaudeTranscript` instead of being
+    imported, so ``skills --from-claude`` reads only Claude Code sessions.
 
     Parameters
     ----------
@@ -178,50 +464,126 @@ def import_jsonl(
     -------
     str
         The session ID of the imported session.
-    """
-    path = Path(path).expanduser().resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"Session log not found: {path}")
 
+    Raises
+    ------
+    FileNotFoundError
+        The log does not exist.
+    OSError
+        The log cannot be opened or read.
+    NotClaudeTranscript
+        A ``ValueError``: no line is a Claude Code transcript record, and
+        the log is no other format import reads. Nothing is written.
+    TranscriptImportError
+        A ``ValueError``: the log is a Copilot ``events.jsonl`` or a Codex
+        rollout that cannot be imported, such as a Codex Guardian review
+        thread. Nothing is written.
+    AwSessionFormatError
+        A ``ValueError``: the log is an aw_session file whose
+        ``session.format`` header is missing, malformed, or names a version
+        this agent-strace cannot read. Nothing is written.
+    ValueError
+        Neither the log nor its file name holds a usable session ID, or the
+        store refuses the session.
+    """
     if store is None:
         store = TraceStore(resolve_trace_dir(trace_dir))
+    return _import_jsonl(path, store, merge=merge, agent_transcripts=agent_transcripts)[0]
+
+
+def _import_jsonl(
+    path: str | Path, store: TraceStore, *, merge: bool = False,
+    agent_transcripts: bool = True,
+) -> tuple[str, bool]:
+    """Import ``path`` into ``store``; returns ``(session_id, written)``.
+
+    Events are built in memory and written only after the whole log has been
+    converted, so a log that fails to parse leaves no partial session behind.
+    """
+    path = _resolve(path)
 
     # First pass: extract metadata from first entry
     session_id = ""
+    cwd = ""
     extra_meta: dict[str, str] = {}
     first_ts = 0.0
     last_ts = 0.0
     entries: list[dict[str, Any]] = []
+    first_record = True
+    other_format = ""
+    aw_session = False
+    claude_records = False
 
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                raw = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    for line in _log_lines(path):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            line.encode("utf-8")
+        except UnicodeEncodeError:
+            continue  # Not UTF-8, such as a last line cut mid-character.
+        try:
+            raw = json.loads(line)
+        except (ValueError, RecursionError):
+            continue  # Not JSON, nested too deep, or a number too long to convert.
+        if not isinstance(raw, dict) or _too_deep(raw):
+            continue
 
-            # Skip queue operations
-            if raw.get("type") in ("queue-operation",):
-                continue
+        if first_record:
+            first_record = False
+            aw_session = _aw_session_record(raw)
+            if aw_session:
+                break
+            other_format = transcript_format(raw)
+            if other_format:
+                break
+        if raw.get("type") in _CLAUDE_RECORD_TYPES:
+            claude_records = True
 
-            entries.append(raw)
+        # Skip queue operations
+        if raw.get("type") in ("queue-operation",):
+            continue
 
-            ts = _parse_iso_timestamp(raw.get("timestamp", ""))
-            if first_ts == 0.0 and ts > 0:
-                first_ts = ts
-            if ts > 0:
-                last_ts = ts
+        entries.append(raw)
 
-            if not session_id:
-                session_id = raw.get("sessionId", "")
-                extra_meta["git_branch"] = raw.get("gitBranch", "")
-                extra_meta["version"] = raw.get("version", "")
+        ts = _parse_iso_timestamp(raw.get("timestamp", ""))
+        if first_ts == 0.0 and ts > 0:
+            first_ts = ts
+        if ts > 0:
+            last_ts = ts
 
+        if not cwd and isinstance(raw.get("cwd"), str):
+            cwd = raw["cwd"]
+
+        if not session_id:
+            session_id = _usable_session_id(raw.get("sessionId"))
+            extra_meta["git_branch"] = raw.get("gitBranch", "")
+            extra_meta["version"] = raw.get("version", "")
+
+    if aw_session:
+        from .aw_session_import import import_aw_session
+
+        return import_aw_session(path, store, merge=merge)
+
+    if other_format and not agent_transcripts:
+        raise NotClaudeTranscript()
+    if other_format:
+        from .agent_transcript_import import import_transcript
+
+        return import_transcript(path, store, other_format, merge=merge)
+
+    # Refused before the file-name fallback, so a log that is not a Claude
+    # transcript never becomes a session named after its file, like "events".
+    if not claude_records:
+        raise NotClaudeTranscript()
+
+    # Only Claude's own sessionId becomes gen_ai.conversation.id; the file-name
+    # fallback below is not a native conversation ID.
+    conversation_id = session_id
     if not session_id:
-        session_id = path.stem
+        session_id = _usable_session_id(path.stem)
+    if not session_id:
+        raise ValueError("no usable session ID in the log or the file name")
 
     # Create session
     meta = SessionMeta(
@@ -229,17 +591,51 @@ def import_jsonl(
         started_at=first_ts,
         agent_name="claude-code",
         command=f"imported from {path.name} (branch: {extra_meta.get('git_branch', '')}, v{extra_meta.get('version', '')})",
+        conversation_id=conversation_id,
     )
-    store.create_session(meta)
+    events: list[TraceEvent] = []
+
+    # Always open the session, since a session_end is always written below.
+    start_data: dict[str, Any] = {"mode": "claude-jsonl-import", "provider": "claude"}
+    if cwd:
+        start_data["cwd"] = cwd
+    events.append(
+        TraceEvent(
+            event_type=EventType.SESSION_START,
+            timestamp=first_ts,
+            session_id=meta.session_id,
+            data=start_data,
+        ),
+    )
 
     # UUID ancestry keeps separate Claude sidechains separate even when the
     # source version does not include an explicit agentId on every entry.
     stream_by_uuid: dict[str, str] = {}
+    # Events whose text was redacted before it was cut. The store cannot flag
+    # them itself when the cut lands inside a redaction marker.
+    redacted_events: list[TraceEvent] = []
     pending_compaction: set[str] = set()
     pending_context: dict[str, str] = {}
+    # tool_use calls that no tool_result has answered yet, by _tool_use_key.
+    pending_calls: KeyedPairer[TraceEvent] = KeyedPairer()
+
+    # Claude Code writes one line per content block of a response, and each
+    # line repeats the response's usage. Count it once, on the last line.
+    usage_line: dict[str, int] = {}
+    for index, raw in enumerate(entries):
+        msg = raw.get("message")
+        if raw.get("type") != "assistant" or not isinstance(msg, dict):
+            continue
+        message_id = msg.get("id")
+        usage = msg.get("usage")
+        if (
+            isinstance(message_id, str) and message_id
+            and isinstance(usage, dict) and usage
+        ):
+            usage_line[message_id] = index
 
     # Second pass: convert entries to TraceEvents
-    for raw in entries:
+    for index, raw in enumerate(entries):
         entry_type = raw.get("type", "")
         ts = _parse_iso_timestamp(raw.get("timestamp", ""))
         msg = raw.get("message", {})
@@ -248,10 +644,23 @@ def import_jsonl(
 
         content = msg.get("content", "")
         usage = msg.get("usage", {})
+        if not isinstance(usage, dict):
+            usage = {}
+        message_id = msg.get("id")
+        usage_deferred = (
+            isinstance(message_id, str) and usage_line.get(message_id, index) != index
+        )
+        if usage_deferred:
+            usage = {}
         model = msg.get("model", "")
-        is_sidechain = bool(raw.get("isSidechain", False))
-        raw_uuid = str(raw.get("uuid", ""))
-        parent_uuid = str(raw.get("parentUuid", ""))
+        is_sidechain = raw.get("isSidechain") is True
+        raw_uuid = raw.get("uuid", "")
+        if not isinstance(raw_uuid, str):
+            raw_uuid = ""
+        # Claude Code writes "parentUuid": null on the first entry of a conversation.
+        parent_uuid = raw.get("parentUuid", "")
+        if not isinstance(parent_uuid, str):
+            parent_uuid = ""
         if is_sidechain:
             explicit_id = _explicit_sidechain_id(raw)
             inherited = stream_by_uuid.get(parent_uuid, "")
@@ -285,7 +694,7 @@ def import_jsonl(
             if isinstance(content, list):
                 tool_results = _extract_tool_results(content)
                 for tr in tool_results:
-                    _c = tr["content"]
+                    _c, hit = _redact_text(tr["content"], store.redact)
                     preview = (_c[:2000] + "..." if len(_c) > 2000 else _c) if _c else ""
                     event = TraceEvent(
                         event_type=EventType.TOOL_RESULT,
@@ -293,19 +702,37 @@ def import_jsonl(
                         session_id=meta.session_id,
                         data={
                             "tool_use_id": tr["tool_use_id"],
+                            # The text under the key the hooks and the
+                            # exporters use, and under the key earlier
+                            # imports wrote.
+                            "result": preview,
                             "content_preview": preview,
+                            **({"is_error": True} if tr["is_error"] else {}),
                             **provenance,
                         },
                     )
-                    store.append_event(meta.session_id, event)
+                    call = pending_calls.match(
+                        _tool_use_key(context_stream, tr["tool_use_id"]),
+                    )
+                    if call is not None:
+                        _link_tool_result(event, call)
+                    if hit:
+                        redacted_events.append(event)
+                    events.append(event)
 
                 # Also check toolUseResult — only if no content-block tool_results
                 # were already emitted to avoid duplicate TOOL_RESULT events.
                 tr_data = raw.get("toolUseResult")
                 if tr_data and isinstance(tr_data, dict) and not tool_results:
-                    stdout = tr_data.get("stdout", "") or ""
-                    stderr = tr_data.get("stderr", "") or ""
+                    stdout = tr_data.get("stdout", "")
+                    if not isinstance(stdout, str):
+                        stdout = ""
+                    stderr = tr_data.get("stderr", "")
+                    if not isinstance(stderr, str):
+                        stderr = ""
                     if stdout or stderr:
+                        stdout, out_hit = _redact_text(stdout, store.redact)
+                        stderr, err_hit = _redact_text(stderr, store.redact)
                         result_text = stdout[:500]
                         if stderr:
                             result_text += f" [stderr: {stderr[:200]}]"
@@ -319,14 +746,17 @@ def import_jsonl(
                                 **provenance,
                             },
                         )
-                        store.append_event(meta.session_id, event)
+                        if out_hit or err_hit:
+                            redacted_events.append(event)
+                        events.append(event)
 
             if text and not text.startswith("{"):
                 is_summary = _is_compaction_summary(
                     raw, text, context_stream in pending_compaction,
                 )
+                prompt, hit = _redact_text(text, store.redact)
                 prompt_data: dict[str, Any] = {
-                    "prompt": text[:2000],
+                    "prompt": prompt[:2000],
                     **provenance,
                 }
                 if is_summary:
@@ -342,7 +772,9 @@ def import_jsonl(
                     session_id=meta.session_id,
                     data=prompt_data,
                 )
-                store.append_event(meta.session_id, event)
+                if hit:
+                    redacted_events.append(event)
+                events.append(event)
 
         # Assistant entry
         elif entry_type == "assistant":
@@ -358,13 +790,16 @@ def import_jsonl(
                         "request_id": tc["id"],
                         **provenance,
                     }
+                    # The model's ID for the call, under the hooks' key.
+                    if isinstance(tc["id"], str) and tc["id"]:
+                        tool_data["tool_use_id"] = tc["id"]
                     caller = tc.get("caller", {})
-                    if caller.get("type"):
+                    if isinstance(caller, dict) and caller.get("type"):
                         tool_data["caller_type"] = caller["type"]
                     # Extract subagent info from Agent tool
                     if tc["name"] == "Agent":
                         inp = tc["input"]
-                        if inp.get("subagent_type"):
+                        if isinstance(inp, dict) and inp.get("subagent_type"):
                             tool_data["subagent_type"] = inp["subagent_type"]
 
                     event = TraceEvent(
@@ -373,22 +808,33 @@ def import_jsonl(
                         session_id=meta.session_id,
                         data=tool_data,
                     )
-                    store.append_event(meta.session_id, event)
+                    events.append(event)
+                    pending_calls.add(_tool_use_key(context_stream, tc["id"]), event)
                     meta.tool_calls += 1
 
             # Log assistant text whenever present, including messages that also
             # contain tool calls (Claude Code often emits reasoning text alongside
             # a tool_use block in the same message).
             if text or usage:
+                hit = False
                 response_data: dict[str, Any] = {
                     "model": model,
                     **provenance,
                 }
+                if isinstance(message_id, str) and message_id:
+                    response_data["message_id"] = message_id
+                stop_reason = msg.get("stop_reason")
+                if isinstance(stop_reason, str) and stop_reason:
+                    response_data["stop_reason"] = stop_reason
                 if text:
-                    response_data["text"] = text[:2000]
+                    response_text, hit = _redact_text(text, store.redact)
+                    response_data["text"] = response_text[:2000]
                 if isinstance(usage, dict) and usage:
                     response_data["usage"] = dict(usage)
-                summary = pending_context.pop(context_stream, "")
+                # A post-compaction summary belongs with the response's usage.
+                summary = (
+                    "" if usage_deferred else pending_context.pop(context_stream, "")
+                )
                 if summary:
                     response_data["context_summary"] = summary
                 event = TraceEvent(
@@ -397,27 +843,27 @@ def import_jsonl(
                     session_id=meta.session_id,
                     data=response_data,
                 )
-                store.append_event(meta.session_id, event)
+                if hit:
+                    redacted_events.append(event)
+                events.append(event)
 
             # Track token usage
             if usage:
-                input_tokens = usage.get("input_tokens", 0)
-                output_tokens = usage.get("output_tokens", 0)
-                meta.total_tokens += (
-                    input_tokens
-                    + output_tokens
-                    + usage.get("cache_creation_input_tokens", 0)
-                    + usage.get("cache_read_input_tokens", 0)
-                )
+                meta.total_tokens += sum(_token_count(usage.get(key)) for key in _TOKEN_KEYS)
                 meta.llm_requests += 1
 
         # System entry (e.g., turn duration)
         elif entry_type == "system":
             subtype = raw.get("subtype", "")
+            if not isinstance(subtype, str):
+                subtype = ""
             if subtype == "turn_duration":
                 duration_ms = raw.get("durationMs", 0)
-                if duration_ms:
-                    meta.total_duration_ms += duration_ms
+                if usable_number(duration_ms):
+                    total = meta.total_duration_ms + duration_ms
+                    # Skip a duration that would make the total too large to store.
+                    if usable_number(total) is not None:
+                        meta.total_duration_ms = total
             elif subtype in {"compact_boundary", "compaction_boundary"}:
                 summary = _extract_text(raw.get("content", ""))
                 if not summary:
@@ -434,8 +880,7 @@ def import_jsonl(
         meta.total_duration_ms = (meta.ended_at - meta.started_at) * 1000
 
     # Add session end event
-    store.append_event(
-        meta.session_id,
+    events.append(
         TraceEvent(
             event_type=EventType.SESSION_END,
             timestamp=meta.ended_at,
@@ -449,9 +894,15 @@ def import_jsonl(
             },
         ),
     )
-    store.update_meta(meta)
-
-    return meta.session_id
+    if merge:
+        store.create_session(meta)
+    elif store.create_session(meta, if_missing=True) is None:
+        return meta.session_id, False
+    for event in redacted_events:
+        event.redacted = True
+        sys.stderr.write("agent-strace: redacted secrets from trace event\n")
+    store.append_events(meta.session_id, events)
+    return meta.session_id, True
 
 
 def discover_claude_sessions(
@@ -469,26 +920,37 @@ def discover_claude_sessions(
     list[dict]
         List of session info dicts with 'path', 'project', 'session_id'.
     """
-    claude_dir = Path(claude_dir).expanduser().resolve()
-    projects_dir = claude_dir / "projects"
-    if not projects_dir.exists():
+    projects_dir = _resolve(claude_dir) / "projects"
+    try:
+        project_dirs = sorted(projects_dir.iterdir())
+    except OSError:
         return []
 
     sessions = []
-    for project_dir in sorted(projects_dir.iterdir()):
-        if not project_dir.is_dir():
+    for project_dir in project_dirs:
+        try:
+            if not project_dir.is_dir():
+                continue
+            jsonl_files = sorted(project_dir.glob("*.jsonl"))
+        except OSError:
             continue
 
         project_name = _decode_project_path(project_dir.name)
 
-        for jsonl_file in sorted(project_dir.glob("*.jsonl")):
+        for jsonl_file in jsonl_files:
+            try:
+                st = jsonl_file.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
             # Claude Code names files <session-uuid>.jsonl, so the stem is the ID.
             sessions.append(
                 {
                     "path": jsonl_file,
                     "project": project_name,
                     "session_id": jsonl_file.stem,
-                    "size_kb": jsonl_file.stat().st_size // 1024,
+                    "size_kb": st.st_size // 1024,
                 }
             )
 

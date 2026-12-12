@@ -11,13 +11,26 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_trace.cli import _gemini_config_dir, cmd_setup
+try:  # keeps product telemetry off in this process and its children
+    import _no_telemetry  # noqa: F401
+except ImportError:  # pragma: no cover - run as a package module
+    from tests import _no_telemetry  # noqa: F401
+
+from agent_trace import __version__
+from agent_trace.cli import (
+    _gemini_config_dir,
+    _gemini_extension_manifest,
+    cmd_setup,
+)
 from agent_trace.hooks import _read_active_session, hook_main
 from agent_trace.models import EventType
 from agent_trace.store import TraceStore
 
 
 class TestGeminiHooks(unittest.TestCase):
+    def test_generated_extension_uses_core_version(self):
+        self.assertEqual(_gemini_extension_manifest()["version"], __version__)
+
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         os.environ["AGENT_TRACE_DIR"] = self.tmpdir
@@ -203,6 +216,14 @@ class TestGeminiSetup(unittest.TestCase):
         printed_hooks = json.loads(out.getvalue())
 
         self.assertEqual(manifest["name"], "agent-strace")
+        server = manifest["mcpServers"]["agent-strace"]
+        self.assertEqual(server["args"], ["mcp"])
+        # The MCP server and the hooks must resolve the same trace store:
+        # hooks run in the workspace and receive declared settings as env.
+        self.assertEqual(server["cwd"], "${workspacePath}")
+        self.assertEqual(server["env"], {"AGENT_TRACE_DIR": "${AGENT_TRACE_DIR:-}"})
+        self.assertEqual([s["envVar"] for s in manifest["settings"]], ["AGENT_TRACE_DIR"])
+        self.assertFalse(manifest["settings"][0]["sensitive"])
         self.assertIn("BeforeTool", hooks["hooks"])
         self.assertIn("AfterTool", hooks["hooks"])
         self.assertIn("BeforeAgent", hooks["hooks"])

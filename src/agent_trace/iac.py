@@ -5,17 +5,18 @@ configuration to a local store or a hosted collector via HTTP.
 
 Supported config sections:
     workspaces:   list of workspace IDs to create
-    policies:     named policy files to register (path on disk)
     identities:   agent identities (name, team, workspace)
     team_budgets: team spending limits
     rbac:         role assignments
 
 CLI:
-    agent-strace apply [--config .agent-strace.yaml] [--server URL] [--dry-run]
-    agent-strace config-diff [--config .agent-strace.yaml] [--server URL]
+    agent-strace apply [--config FILE] [--server URL] [--auth-key KEY] [--dry-run] [--dir DIR]
+    agent-strace config-diff [--config FILE] [--dir DIR]
 
 When ``--server`` is omitted the config is applied to the local store only
-(workspaces and RBAC are written to disk; policies are validated).
+(workspaces, RBAC, identities and team budgets are written to disk). With
+``--server`` only workspaces and RBAC are pushed to the collector.
+``config-diff`` compares workspaces and RBAC against the local store.
 
 Example ``.agent-strace.yaml``:
 
@@ -47,6 +48,7 @@ Example ``.agent-strace.yaml``:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import urllib.error
@@ -54,6 +56,15 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .fileutil import file_lock, write_atomic
+from .http_post import (
+    no_redirect_opener,
+    origin_redirect_hint,
+    printable_ascii,
+    redirect_hint,
+    same_origin_opener,
+)
+from .inert import inert
 from .store import resolve_trace_dir
 from .workspace import create_workspace, list_workspaces
 from .rbac import RBACStore
@@ -77,7 +88,6 @@ def _parse_yaml(text: str) -> dict:
     Does NOT support: anchors, multi-line strings, flow style, nested dicts.
     """
     result: dict[str, Any] = {}
-    current_key: str | None = None
     current_list: list | None = None
     current_item: dict | None = None
 
@@ -97,11 +107,9 @@ def _parse_yaml(text: str) -> dict:
                 v = v.strip()
                 if v:
                     result[k] = _coerce(v)
-                    current_key = None
                     current_list = None
                     current_item = None
                 else:
-                    current_key = k
                     current_list = []
                     result[k] = current_list
                     current_item = None
@@ -203,32 +211,39 @@ def _apply_rbac(cfg: dict, base_dir: str, dry_run: bool) -> list[str]:
     return changes
 
 
+def _update_lock(path: Path, dry_run: bool):
+    """Lock a read-modify-write of *path*. A dry run writes nothing, so skip it."""
+    if dry_run:
+        return contextlib.nullcontext()
+    return file_lock(path)
+
+
 def _apply_identities(cfg: dict, base_dir: str, dry_run: bool) -> list[str]:
     """Write identity entries to <base_dir>/identities.json."""
     changes = []
     identities_path = Path(base_dir) / "identities.json"
-    existing: dict = {}
-    if identities_path.exists():
-        try:
-            existing = json.loads(identities_path.read_text())
-        except Exception:
-            existing = {}
+    with _update_lock(identities_path, dry_run):
+        existing: dict = {}
+        if identities_path.exists():
+            try:
+                existing = json.loads(identities_path.read_text())
+            except Exception:
+                existing = {}
 
-    for entry in cfg.get("identities", []):
-        name = entry.get("name", "")
-        if not name:
-            continue
-        if existing.get(name) == entry:
-            changes.append(f"  identity: {name} (no change)")
-        else:
-            action = "+" if name not in existing else "~"
-            if not dry_run:
-                existing[name] = entry
-            changes.append(f"{action} identity: {name}")
+        for entry in cfg.get("identities", []):
+            name = entry.get("name", "")
+            if not name:
+                continue
+            if existing.get(name) == entry:
+                changes.append(f"  identity: {name} (no change)")
+            else:
+                action = "+" if name not in existing else "~"
+                if not dry_run:
+                    existing[name] = entry
+                changes.append(f"{action} identity: {name}")
 
-    if not dry_run and changes:
-        identities_path.parent.mkdir(parents=True, exist_ok=True)
-        identities_path.write_text(json.dumps(existing, indent=2))
+        if not dry_run and changes:
+            write_atomic(identities_path, json.dumps(existing, indent=2), allow_symlinks=True)
     return changes
 
 
@@ -236,29 +251,29 @@ def _apply_team_budgets(cfg: dict, base_dir: str, dry_run: bool) -> list[str]:
     """Write team budget entries to <base_dir>/team_budgets.json."""
     changes = []
     budgets_path = Path(base_dir) / "team_budgets.json"
-    existing: dict = {}
-    if budgets_path.exists():
-        try:
-            existing = json.loads(budgets_path.read_text())
-        except Exception:
-            existing = {}
+    with _update_lock(budgets_path, dry_run):
+        existing: dict = {}
+        if budgets_path.exists():
+            try:
+                existing = json.loads(budgets_path.read_text())
+            except Exception:
+                existing = {}
 
-    for entry in cfg.get("team_budgets", []):
-        team = entry.get("team", "")
-        if not team:
-            continue
-        key = f"{team}/{entry.get('workspace', '')}"
-        if existing.get(key) == entry:
-            changes.append(f"  team_budget: {key} (no change)")
-        else:
-            action = "+" if key not in existing else "~"
-            if not dry_run:
-                existing[key] = entry
-            changes.append(f"{action} team_budget: {key} monthly={entry.get('monthly', '?')}")
+        for entry in cfg.get("team_budgets", []):
+            team = entry.get("team", "")
+            if not team:
+                continue
+            key = f"{team}/{entry.get('workspace', '')}"
+            if existing.get(key) == entry:
+                changes.append(f"  team_budget: {key} (no change)")
+            else:
+                action = "+" if key not in existing else "~"
+                if not dry_run:
+                    existing[key] = entry
+                changes.append(f"{action} team_budget: {key} monthly={entry.get('monthly', '?')}")
 
-    if not dry_run and changes:
-        budgets_path.parent.mkdir(parents=True, exist_ok=True)
-        budgets_path.write_text(json.dumps(existing, indent=2))
+        if not dry_run and changes:
+            write_atomic(budgets_path, json.dumps(existing, indent=2), allow_symlinks=True)
     return changes
 
 
@@ -272,10 +287,11 @@ def _http_get(url: str, auth_key: str = "") -> Any:
         headers["Authorization"] = f"Bearer {auth_key}"
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with same_origin_opener().open(req, timeout=10) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"GET {url} → {e.code}") from e
+        e.close()
+        raise RuntimeError(f"GET {url} → {e.code}{origin_redirect_hint(e)}") from e
 
 
 def _http_post(url: str, data: dict, auth_key: str = "") -> Any:
@@ -285,22 +301,44 @@ def _http_post(url: str, data: dict, auth_key: str = "") -> Any:
         headers["Authorization"] = f"Bearer {auth_key}"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with no_redirect_opener().open(req, timeout=10) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"POST {url} → {e.code}") from e
+        e.close()
+        raise RuntimeError(f"POST {url} → {e.code}{redirect_hint(e)}") from e
+
+
+_LIST_FAILED = "! workspaces: could not list them on the server, so nothing was applied: "
+
+
+def _is_workspace_list(reply: Any) -> bool:
+    """Tell whether *reply* is a list of objects that each have a string name."""
+    return isinstance(reply, list) and all(
+        isinstance(item, dict) and isinstance(item.get("name"), str) for item in reply
+    )
 
 
 def _apply_remote(cfg: dict, server: str, auth_key: str, dry_run: bool) -> list[str]:
-    """Push config sections to a hosted collector via HTTP."""
+    """Push config sections to a hosted collector via HTTP.
+
+    When the config declares a workspace with a name, the server's workspaces
+    are listed first. If that GET fails, or its reply is not a list of
+    workspaces with names, no POST is sent and the only change is one ``!``
+    line.
+    """
     changes = []
     base = server.rstrip("/")
 
     # Workspaces
-    try:
-        remote_ws = {w["name"] for w in _http_get(f"{base}/api/workspaces", auth_key)}
-    except Exception:
-        remote_ws = set()
+    remote_ws: set[str] = set()
+    if any(ws.get("name", "") for ws in cfg.get("workspaces", [])):
+        try:
+            listing = _http_get(f"{base}/api/workspaces", auth_key)
+        except Exception as exc:
+            return [f"{_LIST_FAILED}{inert(exc)}"]
+        if not _is_workspace_list(listing):
+            return [f"{_LIST_FAILED}the reply is not a list of workspaces with names"]
+        remote_ws = {item["name"] for item in listing}
 
     for ws in cfg.get("workspaces", []):
         name = ws.get("name", "")
@@ -313,7 +351,7 @@ def _apply_remote(cfg: dict, server: str, auth_key: str, dry_run: bool) -> list[
                 try:
                     _http_post(f"{base}/api/workspaces", {"name": name}, auth_key)
                 except Exception as exc:
-                    changes.append(f"! workspace: {name}: {exc}")
+                    changes.append(f"! workspace: {name}: {inert(exc)}")
                     continue
             changes.append(f"+ workspace: {name}")
 
@@ -333,7 +371,7 @@ def _apply_remote(cfg: dict, server: str, auth_key: str, dry_run: bool) -> list[
                     "workspace_id": workspace_id,
                 }, auth_key)
             except Exception as exc:
-                changes.append(f"! rbac: {principal} → {role}: {exc}")
+                changes.append(f"! rbac: {principal} → {role}: {inert(exc)}")
                 continue
         changes.append(f"+ rbac: {principal} → {role}")
 
@@ -388,6 +426,12 @@ def cmd_apply(args: argparse.Namespace) -> int:
     auth_key = getattr(args, "auth_key", "") or ""
     base_dir = getattr(args, "dir", None) or resolve_trace_dir(getattr(args, "trace_dir", None))
 
+    if server and auth_key and not printable_ascii(auth_key):
+        sys.stderr.write(
+            "--auth-key holds a character that is not printable ASCII, such as a newline\n"
+        )
+        return 1
+
     cfg = load_config(config_path)
     if not cfg:
         sys.stderr.write(f"No config found at {config_path}\n")
@@ -409,9 +453,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
     for line in all_changes:
         sys.stdout.write(f"  {line}\n")
 
-    added = sum(1 for l in all_changes if l.strip().startswith("+"))
-    changed = sum(1 for l in all_changes if l.strip().startswith("~"))
-    errors = sum(1 for l in all_changes if l.strip().startswith("!"))
+    added = sum(1 for change in all_changes if change.strip().startswith("+"))
+    changed = sum(1 for change in all_changes if change.strip().startswith("~"))
+    errors = sum(1 for change in all_changes if change.strip().startswith("!"))
 
     sys.stdout.write(
         f"\n{prefix}Done. +{added} added, ~{changed} updated, !{errors} errors\n"

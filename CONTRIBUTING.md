@@ -1,0 +1,84 @@
+# Contributing
+
+## Before you start
+
+- Search existing issues and pull requests.
+- Open an issue before a large behavior or architecture change.
+- Read the relevant ADRs. Runtime code in `src/agent_trace/` must use only the
+  Python standard library.
+- Keep storage changes backward compatible.
+
+## Development setup
+
+```bash
+python -m pip install -e .
+python -m unittest discover -s tests -v
+```
+
+The `Tests` workflow also lints `src/` and `fuzz/` with
+[ruff](https://docs.astral.sh/ruff/), using the rules in `pyproject.toml`. ruff
+is not a dependency of agent-strace. To run it locally:
+
+```bash
+python -m pip install --require-hashes -r .github/requirements/lint.txt
+ruff check
+```
+
+VS Code extension changes also require:
+
+```bash
+cd vscode-extension
+npm ci
+npm test
+```
+
+## Docs site
+
+The `Docs` workflow builds `docs/` into the
+[docs site](https://siddhant-k-code.github.io/agent-trace/) with
+[Zensical](https://zensical.org/) and deploys it from `main`. The build is
+strict, so a link to a missing page or anchor fails the pull request. Add a new
+page to `nav` in `zensical.toml`, and link files outside `docs/` by their
+GitHub URL; `tests/test_docs_site.py` checks both. Zensical is not a
+dependency of agent-strace. To preview the site locally:
+
+```bash
+python -m pip install --require-hashes -r .github/requirements/docs.txt
+zensical serve
+```
+
+## Fuzzing
+
+`fuzz/` holds [atheris](https://github.com/google/atheris) harnesses for code
+that reads untrusted input: the trace store, `validate`, secret redaction and
+the shell command parser. atheris is not a dependency of agent-strace. The
+`Fuzz` workflow runs each harness weekly and on pull requests that change the
+fuzzed code, and the normal test suite replays the seeds in `fuzz/corpus/`
+through every harness.
+
+atheris ships wheels for CPython 3.12 to 3.14 on Linux x86_64. Elsewhere, build
+it from source with a clang that includes libFuzzer (on macOS, Homebrew's
+`llvm`). To run a harness, fuzz a copy of its corpus:
+
+```bash
+python -m pip install --require-hashes -r .github/requirements/fuzz.txt
+cp -r fuzz/corpus/redact /tmp/redact-corpus
+PYTHONPATH=src python fuzz/fuzz_redact.py /tmp/redact-corpus -max_total_time=60
+```
+
+The store and `validate` harnesses use `fuzz/corpus/trace`, and
+`fuzz_shell_split.py` uses `fuzz/corpus/shell_split`. A failure saves the input
+as `crash-<sha1>`. Pass that file instead of a directory to reproduce it. After
+the fix, add the input to the corpus so the test suite keeps checking it.
+
+## Pull requests
+
+- Keep changes focused and include tests for behavior changes.
+- Update user-facing documentation when commands, configuration, or release
+  behavior changes.
+- Do not include secrets, generated trace data, or unrelated formatting.
+- Confirm the full Python suite passes. Run the extension suite when its files
+  or publishing workflow change.
+
+Maintainers handle version changes and releases using
+[the release runbook](docs/releases.md).

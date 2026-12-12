@@ -17,7 +17,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..cost import estimate_cost
-from ..models import EventType, TraceEvent
+from ..event_data import object_field, str_field
+from ..failures import count_session_errors
+from ..http_post import no_redirect_opener, post_error_detail
+from ..models import EventType, TraceEvent, usable_time
+from ..session_outcome import SESSION_END_REASON_KEYS, final_session_end, session_end_status
 from ..store import TraceStore
 
 
@@ -28,6 +32,9 @@ class ScoreResult:
     threshold: float      # minimum passing score
     passed: bool
     reason: str = ""
+    # True when the scorer could not judge the session (bad config, a
+    # failed request, an exception), so the score is not a verdict.
+    error: bool = False
 
     @property
     def status(self) -> str:
@@ -67,50 +74,40 @@ def measure_cost_usd(store: TraceStore, session_id: str) -> float:
 
 
 def measure_error_count(events: list[TraceEvent]) -> int:
-    """Return the number of explicit error events."""
+    """Return the session error count: error events plus failed model requests.
 
-    return sum(1 for event in events if event.event_type == EventType.ERROR)
+    A request counts once, and a cancelled request is not an error. See
+    :mod:`agent_trace.failures`.
+    """
+
+    return count_session_errors(events)
 
 
 def measure_session_status(events: list[TraceEvent], meta: object | None = None) -> str:
-    """Classify a session as completed, killed, or timeout."""
+    """Classify a session as completed, killed, or timeout.
 
-    end_event = next(
-        (event for event in reversed(events) if event.event_type == EventType.SESSION_END),
-        None,
-    )
+    The final ``session_end`` decides, by the rules of
+    :func:`~agent_trace.session_outcome.session_end_status`, with ``killed``
+    for ``terminated``. Unlike ``recorded_session_status``, it also reads a
+    text exit code such as ``"1"`` and a reason that is not text. With no
+    ``session_end``, or when a later ``session_start`` (a resume) reopened
+    the session, it is completed when its metadata has a usable
+    ``ended_at`` other than 0.
+    """
+
+    end_event = final_session_end(events)
     if end_event is None:
-        return "completed" if getattr(meta, "ended_at", None) else "killed"
+        return "completed" if usable_time(getattr(meta, "ended_at", None)) else "killed"
 
     data = end_event.data
     explicit = data.get("status") or data.get("session_status")
-    if explicit:
-        normalized = str(explicit).strip().lower().replace("-", "_")
-        if normalized in {"completed", "complete", "success", "succeeded"}:
-            return "completed"
-        if normalized in {"timeout", "timed_out"}:
-            return "timeout"
-        if normalized in {
-            "killed", "cancelled", "canceled", "interrupted", "terminated",
-            "failed", "failure", "aborted", "error",
-        }:
-            return "killed"
-
-    reason = " ".join(
-        str(data.get(key, ""))
-        for key in ("reason", "stop_reason", "termination_reason")
-    ).lower()
-    if "timeout" in reason or "timed out" in reason:
-        return "timeout"
-    if any(word in reason for word in ("kill", "cancel", "interrupt", "terminate")):
-        return "killed"
-
-    exit_code = _as_number(data.get("exit_code"))
-    if exit_code == 124:
-        return "timeout"
-    if exit_code is not None and exit_code != 0:
-        return "killed"
-    return "completed"
+    reason = " ".join(str(data.get(key, "")) for key in SESSION_END_REASON_KEYS)
+    exit_code = data.get("exit_code")
+    # An int too large for a float is still a nonzero exit code.
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        exit_code = _as_number(exit_code)
+    status = session_end_status(str(explicit) if explicit else None, reason, exit_code)
+    return "killed" if status == "terminated" else status
 
 
 def _read_path(event: TraceEvent) -> str:
@@ -229,16 +226,32 @@ def measure_context_fill_ratio(
     return maximum
 
 
-def measure_duration_seconds(events: list[TraceEvent], meta: object | None = None) -> float:
-    """Return wall-clock session duration in seconds."""
-
+def _meta_duration_seconds(meta: object | None) -> float | None:
     duration_ms = _as_number(getattr(meta, "total_duration_ms", None))
     if duration_ms is not None and duration_ms > 0:
         return duration_ms / 1000.0
-    started_at = _as_number(getattr(meta, "started_at", None))
-    ended_at = _as_number(getattr(meta, "ended_at", None))
+    started_at = usable_time(getattr(meta, "started_at", None))
+    ended_at = usable_time(getattr(meta, "ended_at", None))
     if started_at is not None and ended_at is not None and ended_at >= started_at:
         return ended_at - started_at
+    return None
+
+
+def duration_reads_event_times(events: list[TraceEvent], meta: object | None = None) -> bool:
+    """Return True if measure_duration_seconds reads the event timestamps.
+
+    It does when the metadata holds no usable duration and there are 2 or
+    more events. It then reads every event's timestamp.
+    """
+    return _meta_duration_seconds(meta) is None and len(events) >= 2
+
+
+def measure_duration_seconds(events: list[TraceEvent], meta: object | None = None) -> float:
+    """Return wall-clock session duration in seconds."""
+
+    duration = _meta_duration_seconds(meta)
+    if duration is not None:
+        return duration
     if len(events) < 2:
         return 0.0
     timestamps = [event.timestamp for event in events]
@@ -246,11 +259,19 @@ def measure_duration_seconds(events: list[TraceEvent], meta: object | None = Non
 
 
 def measure_lint_violations(store: TraceStore, session_id: str) -> int:
-    """Return the total number of findings from all enabled lint rules."""
+    """Return the total number of findings from all enabled lint rules.
+
+    Raises MetricError when a rule could not run, since the count would be
+    incomplete.
+    """
 
     from ..lint import lint_session
 
-    return len(lint_session(store, session_id).findings)
+    report = lint_session(store, session_id)
+    if report.rule_errors:
+        rules = ", ".join(sorted({error.rule for error in report.rule_errors}))
+        raise MetricError(f"lint could not run rule(s): {rules}")
+    return len(report.findings)
 
 
 BUILTIN_METRICS = {
@@ -369,12 +390,14 @@ def score_regex(
     try:
         et = EventType(event_type)
     except ValueError:
-        return ScoreResult("regex", 0.0, threshold, False, f"unknown event_type: {event_type}")
+        return ScoreResult(
+            "regex", 0.0, threshold, False, f"unknown event_type: {event_type}", error=True,
+        )
 
     try:
         compiled = re.compile(pattern)
     except re.error as exc:
-        return ScoreResult("regex", 0.0, threshold, False, f"invalid pattern: {exc}")
+        return ScoreResult("regex", 0.0, threshold, False, f"invalid pattern: {exc}", error=True)
 
     for event in events:
         if event.event_type != et:
@@ -397,7 +420,10 @@ def score_cost_under(
         result = estimate_cost(store, session_id)
         actual = result.total_cost
     except Exception as exc:
-        return ScoreResult("cost_under", 0.0, threshold, False, f"cost estimation failed: {exc}")
+        return ScoreResult(
+            "cost_under", 0.0, threshold, False, f"cost estimation failed: {exc}",
+            error=True,
+        )
 
     if actual <= max_dollars:
         score = 1.0
@@ -423,10 +449,10 @@ def score_files_scoped(
     for event in events:
         if event.event_type != EventType.TOOL_CALL:
             continue
-        name = event.data.get("tool_name", "").lower()
+        name = str_field(event.data, "tool_name", "").lower()
         if name not in ("read", "write", "edit", "view", "create"):
             continue
-        args = event.data.get("arguments", {}) or {}
+        args = object_field(event.data, "arguments", {}) or {}
         path = str(args.get("file_path") or args.get("path") or "")
         if not path:
             continue
@@ -440,8 +466,9 @@ def score_files_scoped(
     total_ops = sum(
         1 for e in events
         if e.event_type == EventType.TOOL_CALL
-        and e.data.get("tool_name", "").lower() in ("read", "write", "edit", "view", "create")
-        and (e.data.get("arguments") or {}).get("file_path") or (e.data.get("arguments") or {}).get("path")
+        and str_field(e.data, "tool_name", "").lower() in ("read", "write", "edit", "view", "create")
+        and object_field(e.data, "arguments", {}).get("file_path")
+        or object_field(e.data, "arguments", {}).get("path")
     )
     score = max(0.0, 1.0 - len(violations) / max(1, total_ops))
     reason = f"{len(violations)} file(s) outside allowed paths: {', '.join(violations[:3])}"
@@ -477,7 +504,7 @@ def score_custom(
         score = float(fn(events))
         score = max(0.0, min(1.0, score))
     except Exception as exc:
-        return ScoreResult(name, 0.0, threshold, False, f"scorer raised: {exc}")
+        return ScoreResult(name, 0.0, threshold, False, f"scorer raised: {exc}", error=True)
     return ScoreResult(name, score, threshold, score >= threshold, "custom scorer")
 
 
@@ -501,7 +528,7 @@ def score_llm_judge(
 
     if not base_url or not api_key:
         return ScoreResult("llm_judge", 0.0, threshold, False,
-                           "base_url and api_key required for llm_judge scorer")
+                           "base_url and api_key required for llm_judge scorer", error=True)
 
     # Build a compact session summary for the LLM
     tool_calls = [e for e in events if e.event_type == EventType.TOOL_CALL]
@@ -542,7 +569,7 @@ def score_llm_judge(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with no_redirect_opener().open(req, timeout=30) as resp:
             data = _json.loads(resp.read())
             content = data["choices"][0]["message"]["content"].strip()
             # Strip markdown fences if present
@@ -555,9 +582,17 @@ def score_llm_judge(
             reason = str(result.get("reason", ""))[:200]
             return ScoreResult("llm_judge", score, threshold, score >= threshold, reason)
     except (urllib.error.URLError, urllib.error.HTTPError) as exc:
-        return ScoreResult("llm_judge", 0.0, threshold, False, f"LLM request failed: {exc}")
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        return ScoreResult(
+            "llm_judge", 0.0, threshold, False, f"LLM request failed: {post_error_detail(exc)}",
+            error=True,
+        )
     except (_json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-        return ScoreResult("llm_judge", 0.0, threshold, False, f"LLM response parse error: {exc}")
+        return ScoreResult(
+            "llm_judge", 0.0, threshold, False, f"LLM response parse error: {exc}",
+            error=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -587,7 +622,10 @@ def run_scorer(
 
     if name == "cost_under":
         if store is None or not session_id:
-            return ScoreResult(name, 0.0, threshold, False, "store/session_id required for cost_under")
+            return ScoreResult(
+                name, 0.0, threshold, False, "store/session_id required for cost_under",
+                error=True,
+            )
         return score_cost_under(store, session_id, max_dollars=float(config.get("max_dollars", 10.0)), threshold=threshold)
 
     if name == "files_scoped":
@@ -611,8 +649,8 @@ def run_scorer(
             prompt=config.get("prompt", "Did the agent complete the task correctly?"),
             base_url=config.get("base_url", "") or os.environ.get("OPENAI_BASE_URL", "") or os.environ.get("AGENT_STRACE_LLM_URL", ""),
             api_key=config.get("api_key", "") or os.environ.get("OPENAI_API_KEY", "") or os.environ.get("AGENT_STRACE_LLM_KEY", ""),
-            model=config.get("model", "gpt-4o-mini"),
+            model=config.get("model", "") or os.environ.get("AGENT_STRACE_LLM_MODEL", "") or "gpt-4o-mini",
             threshold=threshold,
         )
 
-    return ScoreResult(name, 0.0, threshold, False, f"unknown scorer: {name}")
+    return ScoreResult(name, 0.0, threshold, False, f"unknown scorer: {name}", error=True)

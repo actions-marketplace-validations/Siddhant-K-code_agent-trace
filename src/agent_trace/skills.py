@@ -18,7 +18,6 @@ reported.
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import math
 import os
@@ -32,11 +31,38 @@ from pathlib import Path
 from typing import Any, Iterable, TextIO
 
 from .cost import parse_since
-from .models import EventType, SessionMeta, TraceEvent
-from .review import is_test_command
+from .event_data import (
+    EDIT_TOOLS as _EDIT_TOOLS,
+    PATH_KEYS as _PATH_KEYS,
+    event_arguments,
+    event_paths,
+    is_editor_view,
+)
+from .inert import inert
+from .models import EventType, SessionMeta, TraceEvent, usable_time
+from .review import is_test_argv
+from .shell_split import is_break, split_tokens
 from .store import TraceStore
 
 SCHEMA_VERSION = 1
+
+# ``skills eval`` runs each case in ``<tmp>/<prefix><case id>-<random>/workspace``.
+# The agent records that directory as the session's working directory, which
+# is how ``skills --from-*`` tells eval runs from real use.
+SKILLS_EVAL_DIR_PREFIX = "agent-strace-skills-eval-"
+_SKILLS_EVAL_DIR = re.compile(
+    "^" + re.escape(SKILLS_EVAL_DIR_PREFIX) + r"[A-Za-z0-9][A-Za-z0-9._-]*-[a-z0-9_]{8}$"
+)
+
+
+def is_skills_eval_workspace(path: str) -> bool:
+    """True when ``path`` is, or is inside, a ``skills eval`` run workspace."""
+    parts = re.split(r"[\\/]+", path or "")
+    return any(
+        _SKILLS_EVAL_DIR.match(part) and parts[index + 1] == "workspace"
+        for index, part in enumerate(parts[:-1])
+    )
+
 
 REPO_SKILL_DIRS = (
     ".github/skills",
@@ -130,35 +156,40 @@ NEVER_LOADED_CAVEATS = (
 
 HINT_KINDS = ("description_alias", "forwarder")
 
+_AVAILABILITY_NOTES = {
+    "recorded": "Availability is the skill list each session recorded when it ran. "
+    "Definitions (commands, resources, invocation settings) are read from SKILL.md on disk now.",
+    "mixed": "Availability is the skill list each session recorded when it ran; sessions that "
+    "recorded none use skill directories on disk now. Definitions are read from SKILL.md on disk now.",
+}
+_AVAILABILITY_CAVEATS = {
+    "recorded": "Availability is the list each session recorded, so skills installed later are "
+    "not counted for earlier sessions.",
+    "mixed": "Sessions that recorded no skill list use today's filesystem, so for those sessions "
+    "skills installed later are over-counted as available.",
+}
+
+
+def _not_measurable(basis: str) -> list[str]:
+    lines = list(NOT_MEASURABLE)
+    if basis in _AVAILABILITY_NOTES:
+        lines[0] = _AVAILABILITY_NOTES[basis]
+    return lines
+
+
+def _never_loaded_caveats(basis: str) -> list[str]:
+    lines = list(NEVER_LOADED_CAVEATS)
+    if basis in _AVAILABILITY_CAVEATS:
+        lines[1] = _AVAILABILITY_CAVEATS[basis]
+    return lines
+
 _SKILL_FILE = "SKILL.md"
 _MAX_RESOURCE_FILES = 500
 _MAX_REPORTED_PATHS = 10
 _MAX_COMMAND_CHARS = 100_000
-_MAX_ARGUMENT_CHARS = 200_000
 
 _SKILL_TOOLS = {"skill": ("skill", "command", "name"), "activate_skill": ("name", "skill")}
-_EDIT_TOOLS = frozenset({
-    "apply_patch",
-    "create",
-    "delete_file",
-    "edit",
-    "edit_file",
-    "file_edit",
-    "insert",
-    "multiedit",
-    "notebookedit",
-    "patch",
-    "replace",
-    "search_replace",
-    "str_replace_based_edit_tool",
-    "str_replace_editor",
-    "write",
-    "write_file",
-    "write_to_file",
-})
-_PATH_KEYS = ("file_path", "path", "absolute_path", "filePath", "target_file", "notebook_path", "uri")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell", "zsh", "console", "shell-session", "text"})
-_SHELL_PUNCT = ";&|()<>\n"
 _LEADING_KEYWORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "time", "done", "fi", "esac"})
 _SKIPPED_KEYWORDS = frozenset({"for", "case", "select", "function"})
 _LOW_SIGNAL_PROGRAMS = frozenset({
@@ -174,7 +205,6 @@ _READ_PROGRAMS = frozenset({"awk", "bat", "cat", "head", "less", "more", "nl", "
 _GIT_PAGER_FLAGS = frozenset({"--no-pager", "-P", "--paginate"})
 _RESOURCE_PROGRAMS = _READ_PROGRAMS | frozenset({"cp", "diff", "egrep", "grep", "jq", "rg", "rsync", "wc", "yq"})
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _INTERPRETER_VERSION = re.compile(r"^(python|ruby|perl|node)[0-9.]*$")
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)")
 _FENCE_CLOSE = re.compile(r"\s*(`{3,}|~{3,})\s*")
@@ -216,6 +246,8 @@ class SkillDefinition:
     # Used only to compute hints; never emitted.
     description: str = field(default="", repr=False, compare=False)
     forward_lines: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    # False for a skill a transcript listed whose SKILL.md is not on disk now.
+    found: bool = field(default=True, repr=False, compare=False)
 
     def summary(self) -> dict[str, object]:
         return {
@@ -247,7 +279,7 @@ class SkillCatalog:
     )
 
     def by_file(self) -> dict[str, SkillDefinition]:
-        return {_real(defn.skill_file): defn for defn in self.skills.values()}
+        return {_real(defn.skill_file): defn for defn in self.skills.values() if defn.skill_file}
 
     def hints(self) -> dict[str, tuple[tuple[str, str], ...]]:
         """Return ``name -> ((kind, target), ...)``; computed once per catalog."""
@@ -655,81 +687,8 @@ def context_files(workspace: str | os.PathLike[str] | None) -> list[dict[str, ob
 # --------------------------------------------------------------------------- #
 
 
-def _strip_heredocs(command: str) -> str:
-    kept: list[str] = []
-    pending: list[str] = []
-    for line in command.split("\n"):
-        if pending:
-            if line.strip() == pending[0]:
-                pending.pop(0)
-            continue
-        kept.append(line)
-        pending.extend(match.group(2) for match in _HEREDOC.finditer(line))
-    return "\n".join(kept)
-
-
-_WORD_BOUNDARY = frozenset(" \t\r\n;&|()<>")
-
-
-def _strip_comments(command: str) -> str:
-    """Drop ``# ...`` comments the way a shell does, keeping the newline.
-
-    ``#`` starts a comment only at the start of a word and outside quotes;
-    shlex's own comment handling also swallows the newline and fires mid-word.
-    """
-    out: list[str] = []
-    quote = ""
-    i = 0
-    length = len(command)
-    while i < length:
-        char = command[i]
-        if quote:
-            out.append(char)
-            if char == "\\" and quote == '"' and i + 1 < length:
-                out.append(command[i + 1])
-                i += 2
-                continue
-            if char == quote:
-                quote = ""
-        elif char == "\\" and i + 1 < length:
-            out.append(char)
-            out.append(command[i + 1])
-            i += 2
-            continue
-        elif char in "'\"":
-            quote = char
-            out.append(char)
-        elif char == "#" and (i == 0 or command[i - 1] in _WORD_BOUNDARY):
-            end = command.find("\n", i)
-            if end == -1:
-                break
-            i = end
-            continue
-        else:
-            out.append(char)
-        i += 1
-    return "".join(out)
-
-
 def _tokenize(command: str) -> list[str]:
-    command = command[:_MAX_COMMAND_CHARS].replace("\\\n", " ")
-    command = _strip_comments(_strip_heredocs(command))
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_PUNCT)
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        return list(lexer)
-    except ValueError:
-        return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", command)
-
-
-def _is_break(token: str) -> bool:
-    # shlex groups adjacent punctuation ("&&\n", ";\n", "\n\n", ");"), so a
-    # token is a command separator if it is punctuation-only and contains one.
-    if not token or not set(token) <= set(_SHELL_PUNCT):
-        return False
-    return token in ("&", "&&") or any(char in token for char in ";|()\n")
+    return split_tokens(command[:_MAX_COMMAND_CHARS])[0]
 
 
 def _segments(command: str) -> list[list[str]]:
@@ -741,7 +700,7 @@ def _segments(command: str) -> list[list[str]]:
     segments: list[list[str]] = []
     current: list[str] = []
     for token in _tokenize(command):
-        if _is_break(token):
+        if is_break(token):
             if current:
                 segments.append(current)
             current = []
@@ -833,43 +792,14 @@ def _looks_like_path(token: str) -> bool:
 # --------------------------------------------------------------------------- #
 
 
-def _parse_mapping(value: str) -> Mapping[str, Any] | None:
-    text = value.strip()
-    if not text.startswith("{") or len(text) > _MAX_ARGUMENT_CHARS:
-        return None
-    try:
-        parsed = json.loads(text)
-    except (ValueError, RecursionError, MemoryError):
-        try:
-            parsed = ast.literal_eval(text)
-        except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
-            return None
-    return parsed if isinstance(parsed, Mapping) else None
-
-
-def event_arguments(event: TraceEvent) -> Mapping[str, Any]:
-    """Return tool arguments from ``arguments`` or ``tool_input``.
-
-    Some adapters store arguments as a serialized mapping (JSON or a Python
-    literal); those are parsed without evaluating code.
-    """
-    data = event.data if isinstance(event.data, Mapping) else {}
-    for key in ("arguments", "tool_input"):
-        value = data.get(key)
-        if isinstance(value, Mapping):
-            return value
-        if isinstance(value, str):
-            parsed = _parse_mapping(value)
-            if parsed is not None:
-                return parsed
-    return {}
-
-
 def _coerce_timestamp(value: object) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
     elif isinstance(value, str):
         try:
             number = float(value)
@@ -959,6 +889,55 @@ def _session_cwd(events: list[TraceEvent]) -> str:
     return ""
 
 
+# Lower-cased names of tools that read the files their path arguments name.
+READ_TOOLS = frozenset({"get_file_contents", "open_file", "read", "read_file", "view"})
+
+
+def shell_reads(command: str, cwd: str) -> list[tuple[str, str]]:
+    """Return ``(word, resolved)`` for each file a shell command reads, once each.
+
+    The command is parsed the way a skill load is. A simple command that runs
+    a read program reads each word after the program that is not an option.
+    ``sed -i`` edits, so it reads nothing. ``cd`` changes the directory that
+    later words resolve against.
+    """
+    reads: list[tuple[str, str]] = []
+    effective = cwd
+    for words in _segments(command):
+        program = _program_name(words[0])
+        if program == "cd" and len(words) > 1:
+            effective = _resolve(words[1], effective) or effective
+            continue
+        if program not in _READ_PROGRAMS:
+            continue
+        if program == "sed" and any(word.startswith("-i") for word in words[1:]):
+            continue
+        for word in words[1:]:
+            if word and not word.startswith("-"):
+                reads.append((word, _resolve(word, effective)))
+    return list(dict.fromkeys(read for read in reads if read[1]))
+
+
+def file_reads(event: TraceEvent, cwd: str) -> list[tuple[str, str]]:
+    """Return ``(as_stored, resolved)`` for each file *event* reads, once each.
+
+    An event reads the path of a FILE_READ event, each path argument of a
+    call to a READ_TOOLS tool or of an editor call whose command is "view",
+    and each file a shell read in its command names (see :func:`shell_reads`).
+    Relative paths resolve against *cwd*.
+    """
+    if not isinstance(event.data, Mapping):
+        return []
+    name = _tool_name(event).lower()
+    reads: list[tuple[str, str]] = []
+    if event.event_type == EventType.FILE_READ or (
+        event.event_type == EventType.TOOL_CALL and (name in READ_TOOLS or is_editor_view(event, name))
+    ):
+        reads.extend((raw, _resolve(raw, cwd)) for raw in event_paths(event, name))
+    reads.extend(shell_reads(_event_command(event), cwd))
+    return list(dict.fromkeys(read for read in reads if read[1]))
+
+
 def _linked_results(events: list[TraceEvent]) -> dict[str, TraceEvent]:
     linked: dict[str, TraceEvent] = {}
     for event in events:
@@ -996,6 +975,40 @@ def _load_succeeded(result: TraceEvent | None) -> bool | None:
 # --------------------------------------------------------------------------- #
 
 
+def _skill_call_argument(event: TraceEvent) -> str:
+    """Return the skill argument of a dedicated skill tool call, as stored.
+
+    The call is a ``tool_call`` of a tool in ``_SKILL_TOOLS``: Claude Code's
+    and GitHub Copilot CLI's ``Skill``/``skill`` or Gemini CLI's
+    ``activate_skill``. The argument is the first of the tool's keys whose
+    value is a string that is not blank. Anything else gives "".
+    """
+    if event.event_type != EventType.TOOL_CALL or not isinstance(event.data, Mapping):
+        return ""
+    keys = _SKILL_TOOLS.get(_tool_name(event).lower())
+    if keys is None:
+        return ""
+    args = event_arguments(event)
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def skill_call_name(event: TraceEvent) -> str:
+    """Return the skill a dedicated skill tool call names, or "".
+
+    The name is the call's skill argument (see ``_skill_call_argument``)
+    without surrounding spaces or a leading ``/`` or ``$``, as the
+    ``skills`` report reads it. A plugin skill keeps its ``plugin:`` prefix:
+    no skill catalog is read. The name comes from the call alone, so a call
+    whose skill failed to load still has it.
+    """
+    value = _skill_call_argument(event)
+    return _match_skill_name(value, ()).strip() if value else ""
+
+
 def _match_skill_name(raw: str, known: Iterable[str]) -> str:
     candidate = raw.strip().lstrip("/$")
     known_set = set(known)
@@ -1008,9 +1021,17 @@ def _match_skill_name(raw: str, known: Iterable[str]) -> str:
     return candidate
 
 
+# Claude Code transcripts store "/name args" as <command-name>/name</command-name>.
+_CLAUDE_COMMAND_NAME = re.compile(r"<command-name>\s*(/[^<\s]+)\s*</command-name>")
+
+
 def _prompt_loads(prompt: str, names: Iterable[str]) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     stripped = prompt.lstrip()
+    if stripped.startswith("<command-"):
+        tagged = _CLAUDE_COMMAND_NAME.search(stripped)
+        if tagged:
+            stripped = tagged.group(1)
     first = re.match(r"^/(?:[A-Za-z0-9_.-]+:)?([A-Za-z0-9_.-]+)(?=\s|$)", stripped)
     for name in sorted(names):
         if first and first.group(1) == name:
@@ -1024,8 +1045,12 @@ def _find_loads(
     ordered: list[tuple[int, TraceEvent]],
     catalog: SkillCatalog,
     cwd: str,
+    recorded: bool = False,
 ) -> list[tuple[str, str, str, str, int, TraceEvent]]:
-    """Return (name, method, invoked_by, detail, index, event) tuples."""
+    """Return (name, method, invoked_by, detail, index, event) tuples.
+
+    ``recorded`` means the catalog is the skill list the session recorded.
+    """
     loads = []
     by_file = catalog.by_file()
     names = list(catalog.skills)
@@ -1039,36 +1064,52 @@ def _find_loads(
 
         tool = _tool_name(event).lower()
         if event.event_type == EventType.TOOL_CALL and tool in _SKILL_TOOLS:
-            args = event_arguments(event)
-            for key in _SKILL_TOOLS[tool]:
-                value = args.get(key)
-                if isinstance(value, str) and value.strip():
-                    name = _match_skill_name(value, names)
-                    loads.append((name, "skill_tool", "model", tool, index, event))
-                    break
+            value = _skill_call_argument(event)
+            if value:
+                name = _match_skill_name(value, names)
+                loads.append((name, "skill_tool", "model", tool, index, event))
             continue
 
         for raw in _event_paths(event):
             if _is_skill_file(raw):
-                loads.append((_skill_name_for_path(raw, cwd, by_file), "file_read", "model", "read_tool", index, event))
+                name = _skill_name_for_path(raw, cwd, by_file, catalog, recorded)
+                if name is not None:
+                    loads.append((name, "file_read", "model", "read_tool", index, event))
                 break
         else:
             command = _event_command(event)
             if command:
-                for name in _shell_skill_reads(command, cwd, by_file):
+                for name in _shell_skill_reads(command, cwd, by_file, catalog, recorded):
                     loads.append((name, "file_read", "model", "shell_read", index, event))
     return loads
 
 
-def _skill_name_for_path(raw: str, cwd: str, by_file: Mapping[str, SkillDefinition]) -> str:
+def _skill_name_for_path(
+    raw: str, cwd: str, by_file: Mapping[str, SkillDefinition], catalog: SkillCatalog, recorded: bool,
+) -> str | None:
+    """Name the skill a SKILL.md read loads, or ``None`` when it loads none.
+
+    When the session recorded its skill list, only a listed skill counts: a
+    SKILL.md read by its recorded path, or by directory name when no path is
+    known.  Other SKILL.md reads (for example, editing skills in a repo) are
+    file reads, not loads.  Unresolved paths such as ``$d/SKILL.md`` load none.
+    """
     resolved = _resolve(raw, cwd)
     if resolved in by_file:
         return by_file[resolved].name
-    parent = os.path.basename(os.path.dirname(os.path.normpath(_expanduser(raw))))
-    return parent or "SKILL.md"
+    source = resolved or os.path.normpath(_expanduser(raw))
+    parent = os.path.basename(os.path.dirname(source))
+    if not parent or re.search(r"[$*?{}\[\]`]", parent):
+        return None
+    if recorded:
+        definition = catalog.skills.get(parent)
+        return parent if definition is not None and not definition.skill_file else None
+    return parent
 
 
-def _shell_skill_reads(command: str, cwd: str, by_file: Mapping[str, SkillDefinition]) -> list[str]:
+def _shell_skill_reads(
+    command: str, cwd: str, by_file: Mapping[str, SkillDefinition], catalog: SkillCatalog, recorded: bool,
+) -> list[str]:
     names: list[str] = []
     effective = cwd
     for words in _segments(command):
@@ -1082,8 +1123,8 @@ def _shell_skill_reads(command: str, cwd: str, by_file: Mapping[str, SkillDefini
             continue
         for word in words[1:]:
             if _is_skill_file(word) and not word.startswith("-"):
-                name = _skill_name_for_path(word, effective, by_file)
-                if name not in names:
+                name = _skill_name_for_path(word, effective, by_file, catalog, recorded)
+                if name is not None and name not in names:
                     names.append(name)
     return names
 
@@ -1143,7 +1184,7 @@ def _prepare_event(event: TraceEvent, cwd: str, *, resolve: bool) -> _Prepared:
         command = _event_command(event)
         effective = cwd
         for words in _segments(command) if command else []:
-            if not is_test and is_test_command(" ".join(words)):
+            if not is_test and is_test_argv(words):
                 is_test = True
             if not resolve:
                 continue
@@ -1254,22 +1295,115 @@ def _outcome(
     tests = [prepared.event for prepared in after if prepared.is_test]
     last_test = None
     if tests:
+        from .reviewability import runner_summaries
+
         last = tests[-1]
-        last_test = {"event_id": last.event_id, **_result_facts(linked.get(last.event_id))}
+        result = linked.get(last.event_id)
+        last_test = {
+            "event_id": last.event_id,
+            **_result_facts(result),
+            "runner_summary": runner_summaries(_event_command(last), result),
+        }
     return {
         "tests_run": len(tests),
         "last_test": last_test,
-        "errors": sum(1 for prepared in after if prepared.event.event_type == EventType.ERROR),
+        "errors": sum(1 for prepared in after if _is_error(prepared.event)),
         "session_end_recorded": any(prepared.event.event_type == EventType.SESSION_END for prepared in after),
     }
+
+
+def _is_error(event: TraceEvent) -> bool:
+    """An error event, or a failed tool result as transcript readers record it.
+
+    Hooks record a failed tool call as an ERROR event; transcripts record it as
+    a TOOL_RESULT with ``success: false``, ``is_error: true`` or a non-zero exit.
+    """
+    if event.event_type == EventType.ERROR:
+        return True
+    if event.event_type != EventType.TOOL_RESULT:
+        return False
+    data = event.data
+    exit_code = data.get("exit_code")
+    return (
+        data.get("success") is False
+        or data.get("is_error") is True
+        or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
+    )
 
 
 def _session_facts(prepared: list[_Prepared]) -> dict[str, bool]:
     return {
         "tests_run": any(item.is_test for item in prepared),
-        "errors": any(item.event.event_type == EventType.ERROR for item in prepared),
+        "errors": any(_is_error(item.event) for item in prepared),
         "session_end_recorded": any(item.event.event_type == EventType.SESSION_END for item in prepared),
     }
+
+
+def _recorded_skills(events: Iterable[TraceEvent]) -> list[Mapping[str, Any]] | None:
+    """Return the skill list a transcript importer recorded, or ``None``."""
+    for event in events:
+        if event.event_type != EventType.SESSION_START or event.data.get("availability") != "recorded":
+            continue
+        entries = event.data.get("available_skills")
+        if isinstance(entries, list):
+            return [
+                entry for entry in entries
+                if isinstance(entry, Mapping) and isinstance(entry.get("name"), str) and entry["name"].strip()
+            ]
+    return None
+
+
+def _recorded_catalog(
+    entries: list[Mapping[str, Any]],
+    fs_catalog: SkillCatalog,
+    cache: dict[str, SkillDefinition | None],
+) -> SkillCatalog:
+    """Build a catalog of exactly the recorded skills.
+
+    Each entry is matched to a SKILL.md by its recorded path, else by name
+    against the skill directories on disk, so follow signals still work.
+    An entry with no SKILL.md on disk now is kept with ``found=False``.
+    """
+    by_file = fs_catalog.by_file()
+    catalog = SkillCatalog(scanned=list(fs_catalog.scanned))
+    for entry in entries:
+        name = entry["name"].strip()
+        if name in catalog.skills:
+            continue
+        recorded_source = str(entry.get("source") or "recorded")
+        raw_path = entry.get("path")
+        path = _real(raw_path) if isinstance(raw_path, str) and raw_path.strip() else ""
+        if path and os.path.isdir(path):
+            path = os.path.join(path, _SKILL_FILE)
+        definition: SkillDefinition | None = None
+        if path:
+            definition = by_file.get(path)
+            if definition is None:
+                if path not in cache:
+                    cache[path] = _load_definition(
+                        Path(path), recorded_source, _display_path(os.path.dirname(os.path.dirname(path))),
+                    ) if os.path.isfile(path) else None
+                definition = cache[path]
+        else:
+            definition = fs_catalog.skills.get(name) or fs_catalog.skills.get(name.rsplit(":", 1)[-1])
+        if definition is None:
+            definition = SkillDefinition(
+                name=name,
+                skill_dir=os.path.dirname(path) if path else "",
+                skill_file=path,
+                source=recorded_source,
+                source_dir=_display_path(os.path.dirname(os.path.dirname(path))) if path else "",
+                commands=(),
+                resources=(),
+                found=False,
+            )
+        else:
+            definition = replace(definition, name=name)
+        if entry.get("listed") is True and not definition.model_invocable:
+            # The agent listed it to the model, so the model could load it.
+            definition = replace(definition, model_invocable=True)
+        catalog.skills[name] = definition
+    return catalog
 
 
 def analyze_session(
@@ -1281,6 +1415,7 @@ def analyze_session(
     extra_dirs: Iterable[str] = (),
     user_dirs: Iterable[str] = USER_SKILL_DIRS,
     catalog: SkillCatalog | None = None,
+    definition_cache: dict[str, SkillDefinition | None] | None = None,
 ) -> dict[str, Any]:
     """Build the available -> loaded -> followed -> outcome report for one session."""
     events, skipped = _sanitize_events(events)
@@ -1290,13 +1425,24 @@ def analyze_session(
     cwd_source = "session_start" if session_cwd else ("--workspace" if workspace else "current_directory")
     if catalog is None:
         catalog = discover_skills(cwd, extra_dirs, user_dirs=user_dirs)
+    basis = "filesystem_now"
+    recorded = _recorded_skills(event for _, event in ordered)
+    if recorded is not None:
+        catalog = _recorded_catalog(recorded, catalog, definition_cache if definition_cache is not None else {})
+        basis = "recorded"
     base = _real(cwd) or cwd
 
     candidates = [event.timestamp for _, event in ordered]
-    meta_start = _coerce_timestamp(started_at) if started_at else None
+    meta_start = usable_time(started_at)
     if meta_start:
         candidates.append(meta_start)
     start = min(candidates) if candidates else 0.0
+    resume_starts = [
+        (pos, event.timestamp)
+        for pos, (_, event) in enumerate(ordered)
+        if event.event_type == EventType.SESSION_START
+        and event.data.get("source") == "resume"
+    ]
     first_edit = next((pos for pos, (_, event) in enumerate(ordered) if _is_edit(event)), None)
     linked = _linked_results([event for _, event in ordered])
     position = {index: pos for pos, (index, _) in enumerate(ordered)}
@@ -1304,8 +1450,12 @@ def analyze_session(
     grouped: dict[str, list[SkillLoad]] = {}
     first_pos: dict[str, int] = {}
     first_event: dict[str, TraceEvent] = {}
-    for name, method, invoked_by, detail, index, event in _find_loads(ordered, catalog, base):
+    for name, method, invoked_by, detail, index, event in _find_loads(ordered, catalog, base, basis == "recorded"):
         pos = position[index]
+        activation_start = next(
+            (timestamp for start_pos, timestamp in reversed(resume_starts) if start_pos <= pos),
+            start,
+        )
         load = SkillLoad(
             name=name,
             method=method,
@@ -1313,7 +1463,7 @@ def analyze_session(
             detail=detail,
             event_id=event.event_id,
             timestamp=event.timestamp,
-            seconds_since_start=max(0.0, event.timestamp - start),
+            seconds_since_start=max(0.0, event.timestamp - activation_start),
             loaded_before_first_edit=None if first_edit is None else pos < first_edit,
             load_succeeded=_load_succeeded(linked.get(event.event_id)) if method != "user_prompt" else None,
         )
@@ -1330,16 +1480,17 @@ def analyze_session(
     loaded = []
     for name in sorted(grouped, key=lambda n: first_pos[n]):
         definition = catalog.skills.get(name)
+        found = definition is not None and definition.found
         after = prepared[first_pos[name] + 1:]
         loaded.append({
             "name": name,
-            "definition_found": definition is not None,
+            "definition_found": found,
             "source": definition.source if definition else None,
             "dir": definition.source_dir if definition else None,
             "model_invocable": definition.model_invocable if definition else None,
             "user_invocable": definition.user_invocable if definition else None,
             "loads": [load.to_dict() for load in grouped[name]],
-            "follow": _follow_signals(definition, first_event[name], after),
+            "follow": _follow_signals(definition if found else None, first_event[name], after),
             "outcome_after_load": _outcome(after, linked),
         })
 
@@ -1347,6 +1498,8 @@ def analyze_session(
     available = []
     for name in sorted(catalog.skills):
         entry = catalog.skills[name].summary()
+        if basis == "recorded":
+            entry["definition_found"] = catalog.skills[name].found
         entry["also_in"] = list(catalog.also_in.get(name, []))
         entry["hints"] = [
             {"kind": kind, "target": target, "target_loaded": target in grouped}
@@ -1360,7 +1513,7 @@ def analyze_session(
         "session_id": session_id,
         "workspace": _display_path(cwd),
         "workspace_source": cwd_source,
-        "availability_basis": "filesystem_now",
+        "availability_basis": basis,
         "scanned_dirs": [
             {"dir": scanned.display, "source": scanned.source, "exists": scanned.exists, "skills": scanned.skills}
             for scanned in catalog.scanned
@@ -1372,7 +1525,7 @@ def analyze_session(
         "first_edit_recorded": first_edit is not None,
         "session_facts": _session_facts(prepared),
         "events_skipped_malformed": skipped,
-        "not_measurable": list(NOT_MEASURABLE),
+        "not_measurable": _not_measurable(basis),
     }
 
 
@@ -1468,7 +1621,8 @@ def aggregate_reports(
             "follow_signals": _ratio(follow, follow_n),
             "follow_signal_kinds": {kind: _ratio(count, follow_n) for kind, count in kinds.items()},
             "tests_after_load": _ratio(tests_after, len(loaded_entries)),
-            "definition_found": any(entry["definition_found"] for _, entry in loaded_entries) or bool(available_sessions),
+            "definition_found": any(entry["definition_found"] for _, entry in loaded_entries)
+            or any(entry.get("definition_found", True) for entry in definitions),
             "model_invocable": _any_known(entry.get("model_invocable") for entry in definitions),
             "user_invocable": _any_known(entry.get("user_invocable") for entry in definitions),
             "hints": [],
@@ -1505,17 +1659,25 @@ def aggregate_reports(
     def _order(item: Mapping[str, Any]) -> tuple[int, str]:
         return (-item["sessions_available"], item["name"])
 
+    basis_counts: dict[str, int] = {}
+    for report in reports:
+        key = str(report.get("availability_basis", "filesystem_now"))
+        basis_counts[key] = basis_counts.get(key, 0) + 1
+    basis = next(iter(basis_counts)) if len(basis_counts) == 1 else ("mixed" if basis_counts else "filesystem_now")
+
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": "aggregate",
         "sessions": len(reports),
         "min_sessions": min_sessions,
-        "availability_basis": "filesystem_now",
+        "events_skipped_malformed": sum(report.get("events_skipped_malformed", 0) for report in reports),
+        "availability_basis": basis,
+        "availability_basis_sessions": basis_counts,
         "skills": skills,
         "never_loaded": sorted(never_loaded, key=_order),
         "user_only_not_invoked": sorted(user_only, key=_order),
-        "caveats": {"never_loaded": list(NEVER_LOADED_CAVEATS)},
-        "not_measurable": list(NOT_MEASURABLE),
+        "caveats": {"never_loaded": _never_loaded_caveats(basis)},
+        "not_measurable": _not_measurable(basis),
     }
 
 
@@ -1527,6 +1689,7 @@ def build_session_report(
     extra_dirs: Iterable[str] = (),
     user_dirs: Iterable[str] = USER_SKILL_DIRS,
     catalogs: dict[str, SkillCatalog] | None = None,
+    definition_cache: dict[str, SkillDefinition | None] | None = None,
 ) -> dict[str, Any]:
     meta: SessionMeta | None
     try:
@@ -1542,13 +1705,14 @@ def build_session_report(
         if catalog is None:
             catalog = catalogs[cwd] = discover_skills(cwd, extra_dirs, user_dirs=user_dirs)
     return analyze_session(
-        clean,
+        events,
         session_id=session_id,
         started_at=meta.started_at if meta else None,
         workspace=workspace,
         extra_dirs=extra_dirs,
         user_dirs=user_dirs,
         catalog=catalog,
+        definition_cache=definition_cache,
     )
 
 
@@ -1560,26 +1724,52 @@ def build_aggregate_report(
     extra_dirs: Iterable[str] = (),
     user_dirs: Iterable[str] = USER_SKILL_DIRS,
     min_sessions: int = 5,
+    exclude_skills_eval: bool = False,
 ) -> dict[str, Any]:
+    """Aggregate the sessions that started at or after ``since``.
+
+    A session whose start time is not usable counts as unreadable or
+    malformed. With ``exclude_skills_eval``, sessions that ran in a
+    ``skills eval`` workspace are left out and counted in
+    ``sessions_excluded``.
+    """
     catalogs: dict[str, SkillCatalog] = {}
+    definitions: dict[str, SkillDefinition | None] = {}
     extra = list(extra_dirs)
     reports = []
-    skipped = 0
-    for meta in store.list_sessions():
+    skipped = before_window = eval_runs = 0
+    listed = store.list_sessions()
+    for meta in listed:
         try:
-            started = _coerce_timestamp(meta.started_at)
-            if started is not None and started < since:
+            started = usable_time(meta.started_at)
+            if started is None:
+                skipped += 1
                 continue
-            reports.append(build_session_report(
+            if started < since:
+                before_window += 1
+                continue
+            report = build_session_report(
                 store, meta.session_id, workspace=workspace, extra_dirs=extra,
-                user_dirs=user_dirs, catalogs=catalogs,
-            ))
+                user_dirs=user_dirs, catalogs=catalogs, definition_cache=definitions,
+            )
         except Exception:  # one unreadable or malformed session must not abort the report
             skipped += 1
             continue
+        if (exclude_skills_eval and report.get("workspace_source") == "session_start"
+                and is_skills_eval_workspace(str(report.get("workspace") or ""))):
+            eval_runs += 1
+            continue
+        reports.append(report)
     report = aggregate_reports(reports, min_sessions=min_sessions)
     report["since"] = since
     report["sessions_skipped_unreadable"] = skipped
+    report["sessions_total"] = len(listed)
+    report["sessions_excluded"] = {
+        "before_window": before_window,
+        "unreadable": skipped,
+    }
+    if exclude_skills_eval:
+        report["sessions_excluded"]["skills_eval"] = eval_runs
     return report
 
 
@@ -1612,6 +1802,9 @@ def _describe_result(facts: Mapping[str, object] | None) -> str:
         parts.append(f"exit_code={facts['exit_code']}")
     if facts.get("success") is not None:
         parts.append(f"success={str(facts['success']).lower()}")
+    summaries = facts.get("runner_summary")
+    if isinstance(summaries, Mapping):
+        parts.extend(f"{runner} summary {outcome}" for runner, outcome in summaries.items())
     return ", ".join(parts) if parts else "result recorded without exit status"
 
 
@@ -1637,30 +1830,44 @@ def _invocation_label(model_invocable: object, user_invocable: object) -> str:
 
 def _write_hints(out: TextIO, hints: Iterable[Mapping[str, Any]], indent: str, scope: str) -> None:
     for hint in hints:
-        phrase = _HINT_PHRASES.get(str(hint["kind"]), str(hint["kind"]))
+        kind = str(hint["kind"])
+        # An unknown kind is its own phrase, and a phrase is free text.
+        phrase = inert(" ".join(_HINT_PHRASES.get(kind, kind).split()))
+        target = inert(hint["target"])
         loaded = "was loaded" if hint["target_loaded"] else "was not loaded"
-        out.write(f"{indent}hint ({hint['kind']}): {phrase} {hint['target']}; {hint['target']} {loaded} {scope}\n")
+        out.write(f"{indent}hint ({inert(kind)}): {phrase} {target}; {target} {loaded} {scope}\n")
 
 
 def format_session_text(report: Mapping[str, Any], out: TextIO | None = None) -> None:
+    """Write the skills report for one session.
+
+    Paths, skill names, load details and signals come from the trace and
+    from skill files, so each goes through inert() and an escape code or a
+    line break in it shows as text. In a follow reason, a hint phrase and a
+    test result, each run of whitespace becomes one space first.
+    """
     out = out or sys.stdout
     w = out.write
     w(f"Skills - session {str(report['session_id'])[:16]}\n")
-    w(f"Workspace: {report['workspace']} (from {report['workspace_source']})\n")
+    w(f"Workspace: {inert(report['workspace'])} (from {inert(report['workspace_source'])})\n")
     if report.get("events_skipped_malformed"):
         w(f"Skipped {report['events_skipped_malformed']} event(s) without a usable timestamp.\n")
     existing = [d for d in report["scanned_dirs"] if d["exists"]]
-    w(f"Scanned {len(report['scanned_dirs'])} skill directories ({len(existing)} exist). "
-      "Availability reflects the filesystem now, not session time.\n\n")
+    if report.get("availability_basis") == "recorded":
+        w(f"Availability is the skill list this session recorded. Definitions are read from SKILL.md on disk "
+          f"now ({len(report['scanned_dirs'])} skill directories scanned, {len(existing)} exist).\n\n")
+    else:
+        w(f"Scanned {len(report['scanned_dirs'])} skill directories ({len(existing)} exist). "
+          "Availability reflects the filesystem now, not session time.\n\n")
 
     w("Context files (auto-injected by most agents; load not observable from hooks):\n")
     for item in report["context_files"]:
-        w(f"  {item['path']:<34} {'present' if item['present'] else 'absent'}\n")
+        w(f"  {inert(item['path']):<34} {'present' if item['present'] else 'absent'}\n")
 
     w(f"\nAvailable skills ({len(report['available'])}):\n")
     for entry in report["available"]:
         label = _invocation_label(entry.get("model_invocable"), entry.get("user_invocable"))
-        w(f"  {entry['name']:<28} {entry['dir']}{'  [' + label + ']' if label else ''}\n")
+        w(f"  {inert(entry['name']):<28} {inert(entry['dir'])}{'  [' + label + ']' if label else ''}\n")
         _write_hints(out, entry.get("hints", ()), "    ", "in this session")
     if not report["available"]:
         w("  (none found)\n")
@@ -1669,39 +1876,68 @@ def format_session_text(report: Mapping[str, Any], out: TextIO | None = None) ->
     if not report["loaded"]:
         w("  (no load recorded)\n")
     for entry in report["loaded"]:
-        w(f"  {entry['name']}\n")
+        w(f"  {inert(entry['name'])}\n")
         for load in entry["loads"]:
-            w(f"    load: {load['method']} by {load['invoked_by']} ({load['detail']}) at +{_fmt_seconds(load['seconds_since_start'])}"
+            w(f"    load: {inert(load['method'])} by {inert(load['invoked_by'])} ({inert(load['detail'])}) "
+              f"at +{_fmt_seconds(load['seconds_since_start'])}"
               f"; before first edit: {_yes_no(load['loaded_before_first_edit'], 'no edit recorded')}"
               f"; load result: {_yes_no(load['load_succeeded'], 'not recorded')}\n")
         if not entry["definition_found"]:
             w("    definition: not found in scanned directories (use --skills-dir)\n")
         follow = entry["follow"]
-        reason = f" ({follow['reason']})" if follow.get("reason") else ""
+        reason = f" ({inert(' '.join(str(follow['reason']).split()))})" if follow.get("reason") else ""
         timing = ""
         if follow.get("seconds_to_first_signal") is not None:
             turn = "same turn" if follow["first_signal_before_next_prompt"] else "after a later prompt"
             timing = f"; first signal +{_fmt_seconds(follow['seconds_to_first_signal'])} after load ({turn})"
-        w(f"    follow: {follow['status']}{reason}{timing}\n")
+        w(f"    follow: {inert(follow['status'])}{reason}{timing}\n")
         signals = follow["signals"]
         if signals["resource_read"]["count"]:
-            w(f"      resource_read x{signals['resource_read']['count']}: {', '.join(signals['resource_read']['paths'])}\n")
+            paths = ", ".join(inert(path) for path in signals["resource_read"]["paths"])
+            w(f"      resource_read x{signals['resource_read']['count']}: {paths}\n")
         if signals["script_run"]["count"]:
-            w(f"      script_run x{signals['script_run']['count']}: {', '.join(signals['script_run']['paths'])}\n")
+            paths = ", ".join(inert(path) for path in signals["script_run"]["paths"])
+            w(f"      script_run x{signals['script_run']['count']}: {paths}\n")
         if signals["command_match"]["count"]:
-            matched = ", ".join(f"{sig} x{n}" for sig, n in signals["command_match"]["by_signature"].items())
+            matched = ", ".join(f"{inert(sig)} x{n}" for sig, n in signals["command_match"]["by_signature"].items())
             w(f"      command_match in {signals['command_match']['count']} command(s): {matched}\n")
         outcome = entry["outcome_after_load"]
-        last = _describe_result(outcome["last_test"]) if outcome["last_test"] else "n/a"
+        last = inert(" ".join(_describe_result(outcome["last_test"]).split())) if outcome["last_test"] else "n/a"
         w(f"    after load: tests run {outcome['tests_run']} (last: {last}); "
           f"errors {outcome['errors']}; session_end recorded: {_yes_no(outcome['session_end_recorded'])}\n")
 
     not_loaded = report["available_not_loaded"]
-    w(f"\nAvailable but not loaded ({len(not_loaded)}): {', '.join(not_loaded) if not_loaded else '-'}\n")
+    names = ", ".join(inert(name) for name in not_loaded) if not_loaded else "-"
+    w(f"\nAvailable but not loaded ({len(not_loaded)}): {names}\n")
     _write_not_measurable(report, out)
 
 
+_EXCLUSION_LABELS = (
+    ("before_window", "started before the window"),
+    ("unreadable", "unreadable or malformed"),
+    ("skills_eval", "from agent-strace skills eval"),
+)
+
+
+def _session_count(report: Mapping[str, Any], window: str) -> str:
+    """``2 sessions since D``, or ``2 of 7 sessions since D (5 started before the window)``."""
+    sessions = report["sessions"]
+    excluded = report.get("sessions_excluded") or {}
+    reasons = [f"{excluded[key]} {label}" for key, label in _EXCLUSION_LABELS if excluded.get(key)]
+    if not reasons:
+        return f"{sessions} sessions{window}"
+    total = report.get("sessions_total") or sessions + sum(excluded.get(key, 0) for key, _ in _EXCLUSION_LABELS)
+    return f"{sessions} of {total} sessions{window} ({', '.join(reasons)})"
+
+
 def format_aggregate_text(report: Mapping[str, Any], out: TextIO | None = None) -> None:
+    """Write the skills report across sessions.
+
+    Skill names and hints come from skill files and the trace, so each goes
+    through inert() after the cut and an escape code or a line break in it
+    shows as text. In a hint phrase, each run of whitespace becomes one space
+    first.
+    """
     import datetime
 
     out = out or sys.stdout
@@ -1710,10 +1946,18 @@ def format_aggregate_text(report: Mapping[str, Any], out: TextIO | None = None) 
     window = ""
     if since:
         window = f" since {datetime.datetime.fromtimestamp(since, datetime.timezone.utc).strftime('%Y-%m-%d')}"
-    w(f"Skills across {report['sessions']} sessions{window}. "
-      "Availability reflects the filesystem now, not session time.\n")
-    if report.get("sessions_skipped_unreadable"):
-        w(f"Skipped {report['sessions_skipped_unreadable']} unreadable or malformed session(s).\n")
+    basis = report.get("availability_basis", "filesystem_now")
+    if basis == "recorded":
+        availability = "Availability is the skill list each session recorded."
+    elif basis == "mixed":
+        unrecorded = (report.get("availability_basis_sessions") or {}).get("filesystem_now", 0)
+        availability = (f"Availability is the skill list each session recorded; {unrecorded} session(s) "
+                        "recorded none and use the filesystem now.")
+    else:
+        availability = "Availability reflects the filesystem now, not session time."
+    w(f"Skills across {_session_count(report, window)}. {availability}\n")
+    if report.get("events_skipped_malformed"):
+        w(f"Skipped {report['events_skipped_malformed']} malformed event(s).\n")
     w("Counts are shown as count/n. There is no score or grade.\n\n")
     if not report["skills"]:
         w("No skills available or loaded in the selected sessions.\n")
@@ -1721,21 +1965,23 @@ def format_aggregate_text(report: Mapping[str, Any], out: TextIO | None = None) 
         return
 
     width = max(5, min(48, max(len(skill["name"]) + 1 for skill in report["skills"])))
-    header = (f"{'skill':<{width}} {'avail':>5} {'loaded':>6} {'load rate':>9} {'user/model':>10} "
+    header = (f"{'skill':<{width}} {'avail':>5} {'loaded':>6} {'load rate':>9} {'user':>5} {'model':>5} "
               f"{'median t':>8} {'pre-edit':>8} {'follow':>7} {'tests':>6}\n")
     w(header)
     w("-" * (len(header) - 1) + "\n")
     missing = False
     for skill in report["skills"]:
         inv = skill["invocations"]
-        label = skill["name"] if skill["definition_found"] else skill["name"] + "*"
-        missing = missing or not skill["definition_found"]
-        w(f"{label[:width]:<{width}} {skill['sessions_available']:>5} {skill['sessions_loaded']:>6} "
-          f"{_frac(skill['load_rate']):>9} {inv['user']:>4}/{inv['model']:<5} "
+        unfound = skill["sessions_loaded"] > 0 and not skill["definition_found"]
+        label = skill["name"] + "*" if unfound else skill["name"]
+        missing = missing or unfound
+        w(f"{inert(label[:width]):<{width}} {skill['sessions_available']:>5} {skill['sessions_loaded']:>6} "
+          f"{_frac(skill['load_rate']):>9} {inv['user']:>5} {inv['model']:>5} "
           f"{_fmt_seconds(skill['median_seconds_to_load']):>8} {_frac(skill['loaded_before_first_edit']):>8} "
           f"{_frac(skill['follow_signals']):>7} {_frac(skill['tests_after_load']):>6}\n")
     w("\nColumns: load rate = sessions loaded while available / sessions available; "
-      "user/model = load invocations; median t = time from session start to first load; "
+      "user, model = load invocations by each (not sessions); "
+      "median t = time from latest session start or resume to first load; "
       "pre-edit = loaded before first edit (n = loaded sessions with an edit); "
       "follow = sessions with follow signals (n = measurable loads); "
       "tests = sessions with a test command after the load.\n")
@@ -1748,16 +1994,24 @@ def format_aggregate_text(report: Mapping[str, Any], out: TextIO | None = None) 
         w("\nFollow signal kinds (sessions with each kind / measurable loads):\n")
         for skill in with_kinds:
             kinds = skill["follow_signal_kinds"]
-            w(f"  {skill['name']:<{width}} resource_read {_frac(kinds['resource_read']):>7}  "
+            w(f"  {inert(skill['name']):<{width}} resource_read {_frac(kinds['resource_read']):>7}  "
               f"script_run {_frac(kinds['script_run']):>7}  command_match {_frac(kinds['command_match']):>7}\n")
 
     w(f"\nNever loaded (available in >= {report['min_sessions']} sessions, loaded in 0):\n")
     if report["never_loaded"]:
-        w("  Caveat: availability is not relevance (no task in the window may have needed the skill), and it "
-          "reflects today's filesystem, so sessions before install are over-counted. Pair with a trigger "
-          "eval on tasks where the skill applies.\n")
+        if basis == "recorded":
+            w("  Caveat: availability is not relevance (no task in the window may have needed the skill). "
+              "Pair with a trigger eval on tasks where the skill applies.\n")
+        elif basis == "mixed":
+            w("  Caveat: availability is not relevance (no task in the window may have needed the skill), and "
+              "sessions that recorded no skill list use today's filesystem, so for those sessions skills installed "
+              "later are over-counted. Pair with a trigger eval on tasks where the skill applies.\n")
+        else:
+            w("  Caveat: availability is not relevance (no task in the window may have needed the skill), and it "
+              "reflects today's filesystem, so sessions before install are over-counted. Pair with a trigger "
+              "eval on tasks where the skill applies.\n")
         for item in report["never_loaded"]:
-            w(f"  {item['name']} (available in {item['sessions_available']} sessions)\n")
+            w(f"  {inert(item['name'])} (available in {item['sessions_available']} sessions)\n")
             _write_hints(out, item.get("hints", ()), "    ", "in the window")
     else:
         w("  (none)\n")
@@ -1769,7 +2023,7 @@ def format_aggregate_text(report: Mapping[str, Any], out: TextIO | None = None) 
         w("  The model cannot load these skills, so they are not trigger misses. Only the user can invoke them.\n")
         for item in user_only:
             extra = "; user-invocable: false, so nobody can invoke it" if item.get("user_invocable") is False else ""
-            w(f"  {item['name']} (available in {item['sessions_available']} sessions{extra})\n")
+            w(f"  {inert(item['name'])} (available in {item['sessions_available']} sessions{extra})\n")
             _write_hints(out, item.get("hints", ()), "    ", "in the window")
 
     listed = {item["name"] for item in report["never_loaded"]} | {item["name"] for item in user_only}
@@ -1777,7 +2031,7 @@ def format_aggregate_text(report: Mapping[str, Any], out: TextIO | None = None) 
     if hinted:
         w("\nOther skills with alias or forwarder hints:\n")
         for skill in hinted:
-            w(f"  {skill['name']} (available in {skill['sessions_available']}, loaded in {skill['sessions_loaded']})\n")
+            w(f"  {inert(skill['name'])} (available in {skill['sessions_available']}, loaded in {skill['sessions_loaded']})\n")
             _write_hints(out, skill["hints"], "    ", "in the window")
 
     compared = [skill for skill in report["skills"] if not skill["comparison"]["suppressed"]]
@@ -1786,7 +2040,7 @@ def format_aggregate_text(report: Mapping[str, Any], out: TextIO | None = None) 
         w(f"  suppressed: needs n >= {report['min_sessions']} in both groups for a skill\n")
     for skill in compared:
         comp = skill["comparison"]
-        w(f"  {skill['name']}: loaded n={comp['loaded_n']}, not loaded n={comp['available_not_loaded_n']}\n")
+        w(f"  {inert(skill['name'])}: loaded n={comp['loaded_n']}, not loaded n={comp['available_not_loaded_n']}\n")
         for fact in ("tests_run", "errors", "session_end_recorded"):
             w(f"    {fact:<22} {_frac(comp[fact]['loaded']):>8} vs {_frac(comp[fact]['available_not_loaded']):>8}\n")
     _write_not_measurable(report, out)
@@ -1803,14 +2057,201 @@ def _write_not_measurable(report: Mapping[str, Any], out: TextIO) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def default_claude_dir() -> str:
+    """Claude Code's config directory: ``$CLAUDE_CONFIG_DIR`` when set, else ``~/.claude``."""
+    return os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or "~/.claude"
+
+
+def load_claude_history(claude_dir: str, trace_dir: str) -> tuple[TraceStore, int, int]:
+    """Import every top-level Claude Code transcript under ``claude_dir/projects``.
+
+    Sessions go into ``trace_dir``, which the caller owns and deletes. Events
+    are redacted the same way as ``import`` and hook capture.
+    Returns ``(store, imported, failed)``.
+    """
+    import contextlib
+    import io
+
+    from .jsonl_import import discover_claude_sessions, import_jsonl
+
+    store = TraceStore(trace_dir, use_workspace_env=False)
+    imported = failed = 0
+    for found in discover_claude_sessions(claude_dir):
+        try:
+            # Silences the per-event redaction notices.
+            with contextlib.redirect_stderr(io.StringIO()):
+                import_jsonl(found["path"], store=store, merge=True, agent_transcripts=False)
+            imported += 1
+        # OSError: the log cannot be read. ValueError: the log is not a
+        # Claude Code transcript (NotClaudeTranscript), neither the log nor
+        # its file name holds a usable session ID, or the store refuses the
+        # session. AttributeError and TypeError guard against a log shape the
+        # importer does not handle.
+        except (OSError, ValueError, AttributeError, TypeError):
+            failed += 1
+    return store, imported, failed
+
+
+_IMPORT_ERRORS = (OSError, ValueError, AttributeError, TypeError, KeyError)
+
+
+def load_copilot_history(copilot_dir: str, trace_dir: str) -> tuple[TraceStore, dict[str, int], list[str]]:
+    """Import every GitHub Copilot session under ``copilot_dir/session-state``.
+
+    Returns ``(store, counts, skill_roots)``; ``counts`` has ``recorded``,
+    ``unrecorded``, ``duplicate``, ``empty``, and ``failed``.  ``skill_roots``
+    are the skill directories that recorded loads point to and that exist
+    now; scan them so a skill listed by name alone still finds its SKILL.md.
+    """
+    import functools
+
+    from .transcript_import import copilot_skill_index, discover_copilot_sessions, import_copilot_session
+
+    paths = discover_copilot_sessions(copilot_dir)
+    known_paths, skill_roots = copilot_skill_index(paths)
+    importer = functools.partial(import_copilot_session, known_paths=known_paths)
+    store, counts = _load_history(paths, importer, trace_dir)
+    return store, counts, skill_roots
+
+
+def load_codex_history(codex_dir: str, trace_dir: str) -> tuple[TraceStore, dict[str, int]]:
+    """Import every Codex rollout under ``codex_dir/sessions`` and ``archived_sessions``.
+
+    ``counts`` also has ``not_rollout`` and ``review`` (skipped files).
+    """
+    from .transcript_import import discover_codex_rollouts, import_codex_rollout
+
+    return _load_history(discover_codex_rollouts(codex_dir), import_codex_rollout, trace_dir)
+
+
+def _load_history(paths: Iterable[Path], importer: Any, trace_dir: str) -> tuple[TraceStore, dict[str, int]]:
+    import contextlib
+    import io
+
+    store = TraceStore(trace_dir, use_workspace_env=False)
+    counts: dict[str, int] = {"recorded": 0, "unrecorded": 0, "duplicate": 0, "failed": 0}
+    for path in paths:
+        try:
+            # Silences the per-event redaction notices.
+            with contextlib.redirect_stderr(io.StringIO()):
+                status = importer(path, store)
+        except _IMPORT_ERRORS:
+            status = "failed"
+        counts[status] = counts.get(status, 0) + 1
+    return store, counts
+
+
+def _write_empty_hint(store: TraceStore, report: Mapping[str, Any], out: TextIO, from_history: bool) -> None:
+    if report.get("sessions_skipped_unreadable"):
+        out.write(f"Skipped {report['sessions_skipped_unreadable']} unreadable or malformed session(s).\n")
+    if from_history or store.list_sessions():
+        out.write("No sessions in the window. Widen it with --since, for example --since 90d.\n")
+        return
+    out.write(
+        f"No sessions recorded in {store.base_dir}.\n"
+        "  Claude Code history, no setup: agent-strace skills --from-claude\n"
+        "  GitHub Copilot history, no setup: agent-strace skills --from-copilot\n"
+        "  Codex history, no setup: agent-strace skills --from-codex\n"
+        "  Record new sessions: agent-strace setup --cli claude|codex|gemini|cursor|copilot\n"
+        "  Guide: https://github.com/Siddhant-K-code/agent-trace/blob/main/docs/skills.md\n"
+    )
+
+
+_NO_STORE = "No persistent trace store was written; the temporary directory is deleted on exit."
+
+
+def _skip_note(counts: Mapping[str, int]) -> str:
+    skipped = []
+    if counts.get("not_rollout"):
+        skipped.append(f"{counts['not_rollout']} file(s) that are not Codex rollouts")
+    if counts.get("review"):
+        skipped.append(f"{counts['review']} approval review thread(s)")
+    if counts.get("empty"):
+        skipped.append(f"{counts['empty']} file(s) with no session records")
+    if counts.get("failed"):
+        skipped.append(f"{counts['failed']} unreadable")
+    if counts.get("duplicate"):
+        skipped.append(f"{counts['duplicate']} duplicate session ID(s)")
+    return f"; skipped {', '.join(skipped)}" if skipped else ""
+
+
+def _transcript_summary(agent: str, where: str, counts: Mapping[str, int]) -> str | None:
+    imported = counts.get("recorded", 0) + counts.get("unrecorded", 0)
+    if not imported:
+        return None
+    return (f"Read {imported} {agent} session(s) from {where}{_skip_note(counts)}. "
+            f"{counts.get('recorded', 0)} recorded their available skills; the rest use skill directories "
+            f"on disk now. {_NO_STORE}\n")
+
+
 def cmd_skills(args: argparse.Namespace) -> int:
-    store = TraceStore(args.trace_dir)
-    workspace = getattr(args, "workspace", "") or ""
-    extra_dirs = list(getattr(args, "skills_dirs", None) or [])
     min_sessions = int(getattr(args, "min_sessions", 5))
     if min_sessions < 1:
         sys.stderr.write("--min-sessions must be at least 1\n")
         return 2
+    if getattr(args, "from_copilot", False) or getattr(args, "from_codex", False):
+        return _cmd_skills_transcripts(args, min_sessions)
+    if not getattr(args, "from_claude", False):
+        return _run_skills(TraceStore(args.trace_dir), args, min_sessions, from_history=False)
+
+    import tempfile
+
+    claude_dir = getattr(args, "claude_dir", None) or default_claude_dir()
+    with tempfile.TemporaryDirectory(prefix="agent-strace-skills-") as tmp:
+        store, imported, failed = load_claude_history(claude_dir, tmp)
+        projects = str(Path(claude_dir).expanduser() / "projects")
+        if not imported:
+            sys.stderr.write(f"No Claude Code sessions found in {projects}. Set --claude-dir if Claude Code "
+                             "uses another config directory.\n")
+            return 1
+        note = f"; skipped {failed} unreadable" if failed else ""
+        merged = imported - len(store.list_sessions())
+        if merged > 0:
+            note += f"; {merged} shared a session ID with another file and were merged into it"
+        sys.stderr.write(f"Read {imported} Claude Code session(s) from {projects}{note}. {_NO_STORE}\n")
+        return _run_skills(store, args, min_sessions, from_history=True)
+
+
+def _cmd_skills_transcripts(args: argparse.Namespace, min_sessions: int) -> int:
+    import tempfile
+
+    from .transcript_import import default_codex_dir, default_copilot_dir
+
+    if getattr(args, "from_copilot", False):
+        agent, flag = "GitHub Copilot", "--copilot-dir"
+        home = getattr(args, "copilot_dir", None) or default_copilot_dir()
+        where = str(Path(home).expanduser() / "session-state")
+    else:
+        agent, flag = "Codex", "--codex-dir"
+        home = getattr(args, "codex_dir", None) or default_codex_dir()
+        where = str(Path(home) / "sessions")
+    skill_roots: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="agent-strace-skills-") as tmp:
+        if getattr(args, "from_copilot", False):
+            store, counts, skill_roots = load_copilot_history(home, tmp)
+        else:
+            store, counts = load_codex_history(home, tmp)
+        summary = _transcript_summary(agent, where, counts)
+        if summary is None:
+            note = _skip_note(counts)
+            note = f" ({note[2:]})" if note else ""
+            sys.stderr.write(f"No {agent} sessions found in {where}{note}. Set {flag} if {agent} uses "
+                             "another config directory.\n")
+            return 1
+        sys.stderr.write(summary)
+        return _run_skills(store, args, min_sessions, from_history=True, skill_roots=skill_roots)
+
+
+def _run_skills(
+    store: TraceStore,
+    args: argparse.Namespace,
+    min_sessions: int,
+    from_history: bool,
+    skill_roots: Iterable[str] = (),
+) -> int:
+    workspace = getattr(args, "workspace", "") or ""
+    extra_dirs = list(getattr(args, "skills_dirs", None) or [])
+    extra_dirs += [root for root in skill_roots if root not in extra_dirs]
     as_json = getattr(args, "format", "text") == "json"
 
     raw_session = getattr(args, "session_id", None)
@@ -1842,9 +2283,18 @@ def cmd_skills(args: argparse.Namespace) -> int:
         workspace=workspace,
         extra_dirs=extra_dirs,
         min_sessions=min_sessions,
+        exclude_skills_eval=from_history,
     )
+    eval_runs = report["sessions_excluded"].get("skills_eval", 0)
+    if eval_runs:
+        sys.stderr.write(f"Excluded {eval_runs} session(s) that agent-strace skills eval ran in its "
+                         "temporary workspaces.\n")
     if as_json:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        if not report["sessions"]:
+            _write_empty_hint(store, report, sys.stderr, from_history)
+    elif not report["sessions"]:
+        _write_empty_hint(store, report, sys.stdout, from_history)
     else:
         format_aggregate_text(report)
     return 0
@@ -1854,7 +2304,9 @@ __all__ = [
     "CONTEXT_FILES",
     "HINT_KINDS",
     "NOT_MEASURABLE",
+    "READ_TOOLS",
     "REPO_SKILL_DIRS",
+    "SKILLS_EVAL_DIR_PREFIX",
     "USER_SKILL_DIRS",
     "SkillCatalog",
     "SkillDefinition",
@@ -1864,8 +2316,16 @@ __all__ = [
     "build_session_report",
     "cmd_skills",
     "command_signatures",
+    "default_claude_dir",
     "discover_skills",
     "event_arguments",
     "extract_skill_commands",
+    "file_reads",
+    "is_skills_eval_workspace",
+    "load_claude_history",
+    "load_codex_history",
+    "load_copilot_history",
+    "shell_reads",
+    "skill_call_name",
     "skill_hints",
 ]

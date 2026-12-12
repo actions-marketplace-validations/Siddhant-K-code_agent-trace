@@ -60,10 +60,12 @@ Team selection is exact:
 - `--team platform` works when the name exists in only one domain and fails as
   ambiguous when it exists as both a team tag and a workspace.
 
-Cost values are offline token-size estimates using the selected bundled model
-and the pricing snapshot date recorded in the report. Unknown or invalid costs
-are excluded from spend and average calculations, and cost coverage shows the
-denominator. They are not provider invoices or actual spend.
+Cost values match `agent-strace cost` for the selected bundled model: recorded
+token usage when the session has it, otherwise an event-size estimate, priced
+at the pricing snapshot date recorded in the report. Unknown or invalid costs
+are excluded from spend, average, and median calculations, and cost coverage
+shows the denominator. With no cost-estimated session, the averages and median
+are `n/a` (`null` in JSON). They are not provider invoices or actual spend.
 
 Attributed identities come only from persisted actor, engineer, user, git
 author, OS-user, and hostname fields. The reporting machine's git config is
@@ -72,7 +74,10 @@ was available; they are not roster coverage.
 
 Task types are keyword heuristics. Anomaly callouts compare group averages only
 when the subject and at least three other eligible peers meet the minimum
-session and cost-coverage floors. Lint signals are structural heuristics. The
+session and cost-coverage floors. Lint signals are structural heuristics. Lint
+counts cover only sessions where every lint rule ran (`lint_checked_sessions`
+per team); with none, `lint_findings` and `sessions_with_lint_signals` are
+`null` in JSON rather than 0. The
 report does not infer task completion, productivity, efficiency, or causes.
 
 Remote collector reports first read session metadata and then one event stream per

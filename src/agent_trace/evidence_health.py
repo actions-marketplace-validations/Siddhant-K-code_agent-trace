@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Iterable, Sequence
 
+from .event_data import event_id_of, parent_id_of
 from .models import EventType, TraceEvent
 
 EVIDENCE_HEALTH_SCHEMA_VERSION = 1
@@ -133,7 +134,7 @@ def _reason(
         code=code,
         message=message,
         kind=kind,
-        event_id=event.event_id if event is not None else "",
+        event_id=event_id_of(event) if event is not None else "",
     )
 
 
@@ -142,33 +143,43 @@ def _relationship_reasons(
     spec: _RelationshipSpec,
     *,
     require_terminal_outcome: bool,
+    allowed_unrequested_results: frozenset[EventType] = frozenset(),
 ) -> list[EvidenceHealthReason]:
     request_positions = {
-        event.event_id: index
+        event_id_of(event): index
         for index, event in enumerate(events)
         if event.event_type == spec.request_type
     }
     requests = {
-        event.event_id: event
+        event_id_of(event): event
         for event in events
         if event.event_type == spec.request_type
     }
     outcomes_by_request: dict[str, list[tuple[int, TraceEvent]]] = {}
     reasons: list[EvidenceHealthReason] = []
+    declared_unrequested: list[TraceEvent] = []
+    last_end_position = max(
+        (index for index, event in enumerate(events) if event.event_type == EventType.SESSION_END),
+        default=-1,
+    )
 
     for index, event in enumerate(events):
         is_result = event.event_type == spec.result_type
         is_terminal_error = (
             spec.error_is_terminal
             and event.event_type == EventType.ERROR
-            and event.parent_id.strip() in requests
+            and parent_id_of(event).strip() in requests
         )
         if not is_result and not is_terminal_error:
             continue
 
-        parent_id = event.parent_id.strip()
+        parent_id = parent_id_of(event).strip()
         if parent_id and parent_id in requests:
             outcomes_by_request.setdefault(parent_id, []).append((index, event))
+            continue
+
+        if is_result and not parent_id and spec.result_type in allowed_unrequested_results:
+            declared_unrequested.append(event)
             continue
 
         if is_result:
@@ -180,15 +191,28 @@ def _relationship_reasons(
             reasons.append(
                 _reason(
                     spec.orphan_result_code,
-                    f"{spec.label} result {event.event_id!r}{detail}",
+                    f"{spec.label} result {event_id_of(event)!r}{detail}",
                     event=event,
                 )
             )
 
+    if declared_unrequested:
+        count = len(declared_unrequested)
+        noun = "event has" if count == 1 else "events have"
+        reasons.append(
+            _reason(
+                "declared_results_without_requests",
+                f"{count} {spec.result_type.value} {noun} no request event, "
+                "which the provider's capture metadata declares",
+                kind=EvidenceHealthReasonKind.PROVIDER_LIMITATION,
+                event=declared_unrequested[0],
+            )
+        )
+
     for request_id, request in requests.items():
         outcomes = outcomes_by_request.get(request_id, [])
         if not outcomes:
-            if require_terminal_outcome:
+            if require_terminal_outcome or request_positions[request_id] < last_end_position:
                 reasons.append(
                     _reason(
                         spec.missing_result_code,
@@ -213,7 +237,7 @@ def _relationship_reasons(
                 reasons.append(
                     _reason(
                         spec.out_of_order_outcome_code,
-                        f"{spec.label} outcome {outcome.event_id!r} appears before request {request_id!r}",
+                        f"{spec.label} outcome {event_id_of(outcome)!r} appears before request {request_id!r}",
                         event=outcome,
                     )
                 )
@@ -224,7 +248,7 @@ def _relationship_reasons(
 def _orphan_error_reasons(events: Sequence[TraceEvent]) -> list[EvidenceHealthReason]:
     """Report ERROR events that cannot be tied to any tool or LLM request."""
     request_ids = {
-        event.event_id
+        event_id_of(event)
         for event in events
         if event.event_type in (EventType.TOOL_CALL, EventType.LLM_REQUEST)
     }
@@ -232,12 +256,12 @@ def _orphan_error_reasons(events: Sequence[TraceEvent]) -> list[EvidenceHealthRe
     for event in events:
         if event.event_type != EventType.ERROR:
             continue
-        parent_id = event.parent_id.strip()
+        parent_id = parent_id_of(event).strip()
         if not parent_id:
             reasons.append(
                 _reason(
                     "unlinked_error",
-                    f"error event {event.event_id!r} has no parent_id",
+                    f"error event {event_id_of(event)!r} has no parent_id",
                     event=event,
                 )
             )
@@ -245,7 +269,7 @@ def _orphan_error_reasons(events: Sequence[TraceEvent]) -> list[EvidenceHealthRe
             reasons.append(
                 _reason(
                     "orphan_error",
-                    f"error event {event.event_id!r} references unknown parent {parent_id!r}",
+                    f"error event {event_id_of(event)!r} references unknown parent {parent_id!r}",
                     event=event,
                 )
             )
@@ -310,7 +334,7 @@ def _boundary_reasons(
                     _reason(
                         "duplicate_session_end",
                         "captured another session end with no continuation start "
-                        f"since session end {closing_end.event_id!r}",
+                        f"since session end {event_id_of(closing_end)!r}",
                         event=event,
                     )
                 )
@@ -318,7 +342,7 @@ def _boundary_reasons(
             after_end.append(
                 _reason(
                     "events_after_session_end",
-                    f"events were recorded after session end {closing_end.event_id!r} "
+                    f"events were recorded after session end {event_id_of(closing_end)!r} "
                     "with no continuation start",
                     event=event,
                 )
@@ -378,6 +402,7 @@ def _structural_reasons(
     *,
     session_finalized: bool | None,
     allowed_pre_start: frozenset[EventType] = frozenset(),
+    allowed_unrequested_results: frozenset[EventType] = frozenset(),
 ) -> tuple[list[EvidenceHealthReason], bool]:
     reasons, invalid = _boundary_reasons(
         events,
@@ -398,11 +423,16 @@ def _structural_reasons(
     previous_timestamp: float | None = None
     for event in events:
         timestamp = event.timestamp
-        if not isinstance(timestamp, (int, float)) or not math.isfinite(float(timestamp)):
+        try:
+            finite = isinstance(timestamp, (int, float)) and math.isfinite(float(timestamp))
+        except OverflowError:
+            # An int too large for a float is refused like infinity.
+            finite = False
+        if not finite:
             reasons.append(
                 _reason(
                     "invalid_timestamp",
-                    f"event {event.event_id!r} has a non-finite timestamp",
+                    f"event {event_id_of(event)!r} has a non-finite timestamp",
                     event=event,
                 )
             )
@@ -412,7 +442,7 @@ def _structural_reasons(
             reasons.append(
                 _reason(
                     "timestamp_regression",
-                    f"event {event.event_id!r} is earlier than the preceding event",
+                    f"event {event_id_of(event)!r} is earlier than the preceding event",
                     event=event,
                 )
             )
@@ -420,20 +450,21 @@ def _structural_reasons(
 
     event_ids: set[str] = set()
     for event in events:
-        if not event.event_id:
+        event_id = event_id_of(event)
+        if not event_id:
             reasons.append(_reason("missing_event_id", "captured event has no event_id", event=event))
             invalid = True
             continue
-        if event.event_id in event_ids:
+        if event_id in event_ids:
             reasons.append(
                 _reason(
                     "duplicate_event_id",
-                    f"event_id {event.event_id!r} appears more than once",
+                    f"event_id {event_id!r} appears more than once",
                     event=event,
                 )
             )
             invalid = True
-        event_ids.add(event.event_id)
+        event_ids.add(event_id)
 
     for spec in _RELATIONSHIPS:
         reasons.extend(
@@ -441,6 +472,7 @@ def _structural_reasons(
                 events,
                 spec,
                 require_terminal_outcome=session_finalized is not False,
+                allowed_unrequested_results=allowed_unrequested_results,
             )
         )
     reasons.extend(_orphan_error_reasons(events))
@@ -458,6 +490,7 @@ def assess_evidence_health(
     session_finalized: bool | None = None,
     export_failures: Iterable[str] = (),
     allowed_pre_start_event_types: Iterable[EventType | str] = (),
+    allowed_unrequested_result_types: Iterable[EventType | str] = (),
 ) -> EvidenceHealthResult:
     """Assess whether a captured session is structurally reviewable.
 
@@ -468,13 +501,21 @@ def assess_evidence_health(
 
     ``session_finalized=False`` distinguishes an active session from a completed
     session whose end marker is unexpectedly absent.
+    Requests closed by a recorded session end still require a terminal outcome,
+    including when a later resume leaves the current span open.
 
     ``allowed_pre_start_event_types`` must also come from declared provider
     metadata. When every event before the first session start has one of these
     types, the order is reported as ``declared_events_before_session_start``
     instead of the invalid ``events_before_session_start``.
+
+    ``allowed_unrequested_result_types`` must also come from declared provider
+    metadata. Result events of these types with no ``parent_id`` are reported
+    once as ``declared_results_without_requests`` instead of one orphan each.
+    A result that names a missing parent is still an orphan.
     """
     allowed_pre_start = frozenset(EventType(t) for t in allowed_pre_start_event_types)
+    allowed_unrequested = frozenset(EventType(t) for t in allowed_unrequested_result_types)
     event_list = list(events)
     no_events = not event_list
     if no_events:
@@ -485,6 +526,7 @@ def assess_evidence_health(
             event_list,
             session_finalized=session_finalized,
             allowed_pre_start=allowed_pre_start,
+            allowed_unrequested_results=allowed_unrequested,
         )
 
     for failure in export_failures:

@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .event_data import require_object_event_data, skipped_event_warning
-from .models import EventType, TraceEvent
-from .store import TraceStore
+from .inert import inert
+from .models import EventType, SessionMeta, TraceEvent, usable_time
+from .store import TraceStore, is_not_utf8
 
 
 DEFAULT_PATTERN_FILE = Path.home() / ".agent-strace" / "mcp-patterns.txt"
@@ -199,12 +200,22 @@ def scan_description_patterns(
 
 
 def _previous_sessions(store: TraceStore, current_session_id: str) -> list:
-    current_meta = store.load_meta(current_session_id)
-    sessions = [
-        meta for meta in store.list_sessions()
-        if meta.session_id != current_session_id and meta.started_at < current_meta.started_at
-    ]
-    return sorted(sessions, key=lambda m: m.started_at)
+    """Return the sessions that started before the current one, oldest first.
+
+    A start that is not a usable time is not earlier than any session, and a
+    session whose own start is not usable has no earlier sessions.
+    """
+    current_start = usable_time(store.load_meta(current_session_id).started_at)
+    if current_start is None:
+        return []
+    earlier: list[tuple[float, SessionMeta]] = []
+    for meta in store.list_sessions():
+        if meta.session_id == current_session_id:
+            continue
+        started = usable_time(meta.started_at)
+        if started is not None and started < current_start:
+            earlier.append((started, meta))
+    return [meta for _, meta in sorted(earlier, key=lambda item: item[0])]
 
 
 def _previous_descriptions(
@@ -342,13 +353,24 @@ def scan_behavioural_anomalies(
     events: list[TraceEvent],
     session_id: str,
     project_root: str = "",
+    indexes: list[int] | None = None,
 ) -> list[McpScanFinding]:
+    """Scan events for behavioural anomalies.
+
+    indexes gives the session event number of each event. Watch mode passes
+    it for its trimmed history window so findings name the same events as a
+    full scan. Without it, events are numbered from 1.
+    """
+    if indexes is None:
+        indexes = list(range(1, len(events) + 1))
+    elif len(indexes) != len(events):
+        raise ValueError("indexes must give one event number per event")
     findings: list[McpScanFinding] = []
     credential_reads: list[tuple[int, TraceEvent]] = []
     env_dumps: list[tuple[int, TraceEvent]] = []
     read_window: list[tuple[int, TraceEvent]] = []
 
-    for idx, event in enumerate(events, start=1):
+    for idx, event in zip(indexes, events):
         if _is_credential_read(event):
             credential_reads.append((idx, event))
         if _is_env_dump(event):
@@ -421,17 +443,26 @@ def scan_live_event(
     session_id: str,
     patterns: list[tuple[str, re.Pattern[str]]] | None = None,
     project_root: str = "",
+    indexes: list[int] | None = None,
 ) -> list[McpScanFinding]:
-    """Scan a newly observed event using recent in-session history."""
+    """Scan a newly observed event using recent in-session history.
+
+    event is the last item of events. indexes gives the session event number
+    of each item of events, as for scan_behavioural_anomalies.
+    """
     findings: list[McpScanFinding] = []
+    current_index = indexes[-1] if indexes else len(events)
 
     if event.event_type == EventType.SESSION_START:
         descriptions = extract_tool_descriptions([event], session_id)
+        for desc in descriptions:
+            desc.event_index = current_index
         findings.extend(scan_description_patterns(descriptions, patterns=patterns))
 
-    behavioural = scan_behavioural_anomalies(events, session_id, project_root=project_root)
+    behavioural = scan_behavioural_anomalies(
+        events, session_id, project_root=project_root, indexes=indexes,
+    )
     if behavioural:
-        current_index = len(events)
         findings.extend([
             finding for finding in behavioural
             if finding.event_index == current_index
@@ -488,8 +519,11 @@ def scan_store(
     findings: list[McpScanFinding] = []
     scanned: list[str] = []
     for meta in reversed(store.list_sessions()):
-        if cutoff and meta.started_at < cutoff:
-            continue
+        if cutoff:
+            # A start that is not a usable time is in no window.
+            started = usable_time(meta.started_at)
+            if started is None or started < cutoff:
+                continue
         scanned.append(meta.session_id)
         try:
             report = scan_session(store, meta.session_id, patterns=patterns, project_root=project_root)
@@ -515,6 +549,11 @@ def finding_to_dict(finding: McpScanFinding) -> dict[str, Any]:
 
 
 def format_report(report: McpScanReport) -> str:
+    """Return a human-readable scan report.
+
+    Each tool name, message and detail goes through inert(), so an escape
+    code or a line break from the trace shows as text.
+    """
     lines = [
         "MCP tool scan",
         f"Sessions scanned: {len(report.session_ids)}",
@@ -526,14 +565,15 @@ def format_report(report: McpScanReport) -> str:
 
     for finding in report.findings:
         location = f"event {finding.event_index}" if finding.event_index else "session"
-        tool = f" {finding.tool_name}" if finding.tool_name else ""
+        tool = f" {inert(finding.tool_name)}" if finding.tool_name else ""
         lines.append(
-            f"[{finding.severity.upper()}] {finding.session_id[:12]} {location}{tool}: {finding.message}"
+            f"[{finding.severity.upper()}] {finding.session_id[:12]} {location}{tool}: "
+            f"{inert(finding.message)}"
         )
         for key, value in finding.details.items():
             if key.endswith("hash") and isinstance(value, str):
                 value = value[:12]
-            lines.append(f"  {key}: {value}")
+            lines.append(f"  {inert(key)}: {inert(value)}")
     return "\n".join(lines)
 
 
@@ -564,6 +604,9 @@ def _resolve_session(store: TraceStore, session_id: str) -> str | None:
     return store.find_session(session_id)
 
 
+_LIVE_HISTORY = 80
+
+
 def _watch_session(
     store: TraceStore,
     session_id: str,
@@ -588,19 +631,28 @@ def _watch_session(
         out.write(format_report(McpScanReport([session_id], [finding])) + "\n")
     out.flush()
 
+    # The history window is trimmed, so keep each event's session event
+    # number beside it. Findings and their dedupe keys then use the same
+    # numbers as a full scan.
+    indexes = list(range(1, len(history) + 1))
+    position = len(history)
     seen = 0
-    with open(events_file, "r", encoding="utf-8") as f:
+    with open(events_file, "r", encoding="utf-8", errors="surrogateescape") as f:
         f.seek(0, 2)
         while True:
             line = f.readline()
             if not line:
                 time.sleep(0.5)
                 continue
+            # A line that is not UTF-8 is skipped, as a line that is not JSON is.
+            if is_not_utf8(line):
+                continue
             try:
                 event = TraceEvent.from_json(line)
             except Exception:
                 continue
             seen += 1
+            position += 1
             if not isinstance(event.data, Mapping):
                 sys.stderr.write(skipped_event_warning("mcp-scan", event))
                 if event.event_type == EventType.SESSION_END:
@@ -608,13 +660,16 @@ def _watch_session(
                     return 0
                 continue
             history.append(event)
-            history = history[-80:]
+            indexes.append(position)
+            history = history[-_LIVE_HISTORY:]
+            indexes = indexes[-_LIVE_HISTORY:]
             findings = scan_live_event(
                 history,
                 event,
                 session_id,
                 patterns=patterns,
                 project_root=project_root,
+                indexes=indexes,
             )
             for finding in findings:
                 key = _finding_key(finding)

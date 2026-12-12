@@ -101,12 +101,13 @@ agent-strace export <session-id> --format otlp \
   --endpoint http://localhost:4318
 ```
 
-Or send directly to Grafana Cloud:
+Or send directly to Grafana Cloud. `tr -d '\n'` removes the line breaks GNU
+`base64` adds to long output, because a header value must be one line:
 
 ```bash
 agent-strace export <session-id> --format otlp \
   --endpoint https://otlp-gateway-<zone>.grafana.net/otlp \
-  --header "Authorization: Basic $(echo -n $GRAFANA_INSTANCE_ID:$GRAFANA_API_KEY | base64)"
+  --header "Authorization: Basic $(printf '%s' "$GRAFANA_INSTANCE_ID:$GRAFANA_API_KEY" | base64 | tr -d '\n')"
 ```
 
 ## Jaeger
@@ -137,18 +138,15 @@ Export every session automatically after Claude Code finishes by adding a
 
 ## Inspecting the OTLP payload
 
-To see what agent-trace sends without hitting a collector:
+To see what agent-trace sends without hitting a collector, write the payload
+to a file. Without `--endpoint`, export prints nothing on stdout.
 
 ```bash
-# Dump OTLP JSON to stdout
-agent-strace export <session-id> --format otlp
-
-# Pipe to jq for readability
-agent-strace export <session-id> --format otlp | jq .
-
-# Save to file
-agent-strace export <session-id> --format otlp > trace.json
+agent-strace export <session-id> --format otlp --output trace.json
+jq . trace.json
 ```
+
+Without `--output`, export writes `trace-<12-character session ID>-otlp.json`.
 
 ## What you see in your dashboard
 

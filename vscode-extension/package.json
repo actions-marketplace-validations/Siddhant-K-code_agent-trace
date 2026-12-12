@@ -1,8 +1,8 @@
 {
   "name": "agent-strace",
   "displayName": "agent-strace",
-  "description": "Live session overlay for agent-strace: status bar, gutter annotations, and event stream panel.",
-  "version": "0.3.0",
+  "description": "Local evidence review for agent-strace sessions with live status and file annotations.",
+  "version": "0.6.1",
   "publisher": "Siddhant-K-code",
   "license": "MIT",
   "repository": {
@@ -61,7 +61,7 @@
       },
       {
         "command": "agentTrace.openPanel",
-        "title": "agent-trace: Open Event Stream"
+        "title": "agent-trace: Open Evidence Review"
       },
       {
         "command": "agentTrace.clearDecorations",
@@ -81,8 +81,8 @@
         {
           "type": "webview",
           "id": "agentTrace.eventStream",
-          "name": "Agent Trace",
-          "when": "agentTrace.sessionActive"
+          "name": "Agent Trace Review",
+          "when": "workspaceContains:.agent-traces"
         },
         {
           "id": "agentTrace.sessionBrowser",
@@ -149,7 +149,7 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "markdownDescription": "Send anonymous extension usage telemetry to help improve agent-strace. No prompts, trace contents, paths, session IDs, command arguments, or repository data are sent. Disable this setting to opt out."
+          "markdownDescription": "Send anonymous extension usage telemetry to help improve agent-strace. No prompts, trace contents, paths, trace session IDs, command arguments, or repository data are sent. Disable this setting to opt out."
         }
       }
     }
@@ -157,13 +157,16 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "test": "npm run compile && node --test out/telemetryCore.test.js",
+    "test": "npm run compile && node --test out/telemetryCore.test.js out/telemetry.test.js out/eventTail.test.js out/pauseAgent.test.js out/panelReset.test.js out/reviewModel.test.js out/webviewHandlers.test.js out/panelSession.test.js out/statusBar.test.js out/extension.test.js out/nonce.test.js",
     "watch": "tsc -watch -p ./",
-    "lint": "eslint src --ext ts"
+    "lint": "eslint src"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "eslint": "^10.16.0",
     "typescript": "^5.3.0"
   }
 }

@@ -15,13 +15,18 @@ import fnmatch
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TextIO
 
-from .event_data import require_object_event_data
-from .models import EventType
+from .event_data import (
+    object_field,
+    require_object_event_data,
+    require_usable_timestamps,
+    str_field,
+)
+from .inert import inert
+from .models import EventType, usable_time
 from .store import TraceStore
 
 
@@ -133,7 +138,9 @@ def analyse_oncall(
 
     sessions_scanned = 0
     for meta in all_metas:
-        if meta.started_at < since_ts:
+        # A start that is not a usable time is in no window.
+        started = usable_time(meta.started_at)
+        if started is None or started < since_ts:
             continue
         sessions_scanned += 1
         try:
@@ -143,11 +150,15 @@ def analyse_oncall(
         require_object_event_data(
             events, event_types=ONCALL_DATA_EVENT_TYPES, session_id=meta.session_id
         )
+        # The newest write of each path wins, and its time goes to git log.
+        require_usable_timestamps(
+            events, event_types=ONCALL_DATA_EVENT_TYPES, session_id=meta.session_id
+        )
         for event in events:
             if event.event_type not in (EventType.TOOL_CALL, EventType.FILE_WRITE):
                 continue
-            args = event.data.get("arguments", {}) or {}
-            tool = event.data.get("tool_name", "").lower()
+            args = object_field(event.data, "arguments", {}) or {}
+            tool = str_field(event.data, "tool_name", "").lower()
             path = str(args.get("file_path") or args.get("path") or
                        event.data.get("path") or "")
             if not path:
@@ -225,7 +236,7 @@ def format_oncall(report: OncallReport, out: TextIO = sys.stdout) -> None:
         age_days = int((time.time() - f.last_modified_by_agent) / 86400)
         age_str = f"{age_days}d ago" if age_days > 0 else "today"
         icon = "❌" if f.lines_changed > 200 else "⚠️ "
-        w(f"  {icon} {f.path}\n")
+        w(f"  {icon} {inert(f.path)}\n")
         w(f"       modified {age_str} · {f.lines_changed} lines · "
           f"~{f.reading_minutes:.0f} min to read\n")
 

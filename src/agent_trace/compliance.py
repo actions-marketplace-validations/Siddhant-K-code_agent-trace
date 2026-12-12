@@ -23,19 +23,48 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import re
 import sys
 import time
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
 from . import __version__
 from .audit import verify_chain
-from .cost import _dollars, _event_tokens
-from .event_data import require_object_event_data
-from .models import EventType, TraceEvent
-from .store import TraceStore
+from .cost import _usage_dollars, session_event_usage
+from .event_data import (
+    NonObjectEventDataError,
+    UnusableTimestampError,
+    duration_ms_of,
+    event_id_of,
+    require_object_event_data,
+    require_usable_session_times,
+    require_usable_timestamps,
+    str_field,
+)
+from .fileutil import split_lf_lines
+from .inert import inert
+from .models import (
+    SINCE_DAYS_FORM,
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    parse_since_days,
+    usable_number,
+    usable_text,
+    usable_time,
+)
+from .store import (
+    _TENANT_ADMIN_AUXILIARY_DIRS,
+    CorruptSessionMetaError,
+    RefusedSessionError,
+    TraceStore,
+    refusal_reason,
+    refuse_lines_not_utf8,
+    validate_stored_id,
+)
 
 Framework = Literal["eu-ai-act", "soc2", "hipaa", "all"]
 
@@ -52,7 +81,47 @@ def _iso(ts: float | None) -> str | None:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _parse_time_bound(value: str | None, default: float | None = None) -> float | None:
+# The ISO forms of a --since or --until value. A fixed pattern reads a value
+# the same way on every Python: datetime.fromisoformat reads more forms on
+# 3.11 and later, and takes the + of a date with an offset as the separator.
+_ISO_TIME_BOUND_RE = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[Tt ]([0-9]{2})(?::([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?)?"
+    r"([Zz]|[+-][0-9]{2}:[0-9]{2})?)?"
+)
+
+
+def _parse_iso_time_bound(raw: str, end_of_day: bool) -> float | None:
+    match = _ISO_TIME_BOUND_RE.fullmatch(raw)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, fraction, offset = match.groups()
+    zone = timezone.utc
+    if offset and offset not in ("Z", "z"):
+        if int(offset[4:6]) >= 60:
+            return None
+        shift = timedelta(hours=int(offset[1:3]), minutes=int(offset[4:6]))
+        zone = timezone(-shift if offset[0] == "-" else shift)
+    stamp = datetime(
+        int(year), int(month), int(day),
+        int(hour or 0), int(minute or 0), int(second or 0),
+        int((fraction or "0")[:6].ljust(6, "0")),
+        tzinfo=zone,
+    ).timestamp()
+    if hour is None and end_of_day:
+        # A date-only --until covers that whole UTC day.
+        return math.nextafter(stamp + 86400, -math.inf)
+    return stamp
+
+
+def _parse_time_bound(
+    value: str | None, default: float | None = None, *, end_of_day: bool = False,
+) -> float | None:
+    """Return the Unix time a --since or --until value names, or *default*.
+
+    A date, or a time with no offset, is UTC. With *end_of_day*, a date
+    ends at the last float before the next day's 00:00 UTC.
+    """
     if not value:
         return default
     raw = value.strip()
@@ -63,20 +132,24 @@ def _parse_time_bound(value: str | None, default: float | None = None) -> float 
     if raw.endswith("h") and raw[:-1].replace(".", "", 1).isdigit():
         return time.time() - float(raw[:-1]) * 3600
     try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        return float(raw)
     except ValueError:
         pass
     try:
-        return float(raw)
+        stamp = _parse_iso_time_bound(raw, end_of_day)
     except ValueError:
+        # A field out of range, such as 2026-02-30 or +24:00.
         return default
+    return default if stamp is None else stamp
 
 
 def _load_event_lines(store: TraceStore, session_id: str) -> list[str]:
     path = store._session_file(session_id, "events.ndjson", "event stream")
     if not path.exists():
         return []
-    return [line for line in path.read_text().splitlines() if line.strip()]
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    refuse_lines_not_utf8(session_id, text)
+    return [line for line in split_lf_lines(text) if line.strip()]
 
 
 def _root_hash(lines: list[str]) -> str:
@@ -98,9 +171,8 @@ def _event_tool_name(event: TraceEvent) -> str:
     return str(event.data.get("tool_name") or event.data.get("tool") or "")
 
 
-def _event_cost(event: TraceEvent) -> float:
-    input_tokens, output_tokens = _event_tokens(event)
-    return _dollars(input_tokens, output_tokens, "sonnet")
+def _event_costs(events: list[TraceEvent]) -> list[float]:
+    return [_usage_dollars(usage, "sonnet") for usage in session_event_usage(events)]
 
 
 def _data_categories(events: list[TraceEvent]) -> list[str]:
@@ -175,18 +247,20 @@ def _eu_ai_act_report(session_id: str, meta, events: list[TraceEvent]) -> dict:
         "generated_at": time.time(),
         "session_id": session_id,
         "article_13_transparency": {
-            "agent_name": meta.agent_name,
+            "agent_name": usable_text(meta.agent_name),
             "session_start": meta.started_at,
             "session_end": meta.ended_at,
             "total_tool_calls": len(tool_calls),
             "total_decisions": len(decisions),
-            "tools_used": sorted({e.data.get("tool_name", "") for e in tool_calls if e.data.get("tool_name")}),
+            "tools_used": sorted({
+                str_field(e.data, "tool_name", "") for e in tool_calls if str_field(e.data, "tool_name", "")
+            }),
         },
         "article_9_risk_management": {
             "error_count": len(errors),
             "error_types": [e.data.get("error_type", "unknown") for e in errors],
             "anomalous_tool_calls": [
-                {"event_id": e.event_id, "tool": e.data.get("tool_name"), "ts": e.timestamp}
+                {"event_id": event_id_of(e), "tool": e.data.get("tool_name"), "ts": e.timestamp}
                 for e in tool_calls
                 if e.data.get("blocked") or e.data.get("policy_violation")
             ],
@@ -205,8 +279,8 @@ def _soc2_report(session_id: str, meta, events: list[TraceEvent]) -> dict:
 
     # CC6: logical access — what resources were accessed
     resources_accessed = sorted({
-        e.data.get("tool_name", "") for e in tool_calls
-        if e.data.get("tool_name")
+        str_field(e.data, "tool_name", "") for e in tool_calls
+        if str_field(e.data, "tool_name", "")
     })
 
     # CC7: system operations — availability and error evidence
@@ -215,9 +289,9 @@ def _soc2_report(session_id: str, meta, events: list[TraceEvent]) -> dict:
         "generated_at": time.time(),
         "session_id": session_id,
         "cc6_logical_access": {
-            "agent_identity": meta.agent_name,
+            "agent_identity": usable_text(meta.agent_name),
             "workspace": getattr(meta, "workspace_id", "") or "",
-            "team": getattr(meta, "team", "") or "",
+            "team": usable_text(getattr(meta, "team", "")),
             "session_start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta.started_at)),
             "session_end_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta.ended_at)) if meta.ended_at else None,
             "resources_accessed": resources_accessed,
@@ -227,10 +301,10 @@ def _soc2_report(session_id: str, meta, events: list[TraceEvent]) -> dict:
             "llm_requests": len(llm_reqs),
             "errors": len(errors),
             "error_details": [
-                {"event_id": e.event_id, "error": e.data.get("error", ""), "ts": e.timestamp}
+                {"event_id": event_id_of(e), "error": e.data.get("error", ""), "ts": e.timestamp}
                 for e in errors
             ],
-            "duration_ms": meta.total_duration_ms or 0.0,
+            "duration_ms": meta.total_duration_ms if usable_number(meta.total_duration_ms) else 0.0,
         },
     }
 
@@ -244,15 +318,15 @@ def _hipaa_report(session_id: str, meta, events: list[TraceEvent]) -> dict:
     access_log = []
     for e in tool_calls:
         access_log.append({
-            "event_id": e.event_id,
+            "event_id": event_id_of(e),
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(e.timestamp)),
             "action": e.data.get("tool_name", "unknown"),
             "outcome": "success",
-            "duration_ms": e.duration_ms,
+            "duration_ms": duration_ms_of(e),
         })
     for e in errors:
         access_log.append({
-            "event_id": e.event_id,
+            "event_id": event_id_of(e),
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(e.timestamp)),
             "action": e.data.get("tool_name", "error"),
             "outcome": "failure",
@@ -265,7 +339,7 @@ def _hipaa_report(session_id: str, meta, events: list[TraceEvent]) -> dict:
         "generated_at": time.time(),
         "session_id": session_id,
         "section_164_312_audit_controls": {
-            "agent_name": meta.agent_name,
+            "agent_name": usable_text(meta.agent_name),
             "session_id": session_id,
             "session_start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta.started_at)),
             "session_end_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta.ended_at)) if meta.ended_at else None,
@@ -297,23 +371,37 @@ def export_compliance(
 ) -> dict:
     """Build a compliance report for one session.
 
-    Returns a dict with one key per framework requested. Raises
-    NonObjectEventDataError when a tool_call or error event's data is not an
-    object; ``name_session`` adds the session ID to that error.
+    Returns a dict with one key per framework requested, or a dict with an
+    ``error`` key when the session has no meta.json or no events.ndjson.
+    Raises CorruptSessionMetaError or RefusedSessionError when the store
+    refuses to read the session, so a refused session is never reported as
+    empty. A symlinked meta.json or events.ndjson is such a refusal. An
+    OSError, such as a permission error, propagates. Raises
+    NonObjectEventDataError when a tool_call or error event's
+    data is not an object, and UnusableTimestampError when such an event's
+    timestamp, the session's started_at, or its ended_at when set, is not a
+    Unix time in seconds; ``name_session`` adds the session ID to either.
     """
     try:
         meta = store.load_meta(session_id)
-    except Exception:
-        return {"error": f"session not found: {session_id}"}
-    try:
         events = store.load_events(session_id)
-    except Exception:
-        events = []
+    except FileNotFoundError:
+        return {"error": f"session not found: {session_id}"}
+    except (CorruptSessionMetaError, RefusedSessionError):
+        raise
+    except ValueError as exc:
+        raise RefusedSessionError(session_id, refusal_reason(exc)) from exc
     require_object_event_data(
         events,
         event_types=COMPLIANCE_DATA_EVENT_TYPES,
         session_id=session_id if name_session else None,
     )
+    require_usable_timestamps(
+        events,
+        event_types=COMPLIANCE_DATA_EVENT_TYPES,
+        session_id=session_id if name_session else None,
+    )
+    require_usable_session_times(meta, session_id=session_id if name_session else None)
 
     frameworks = _FRAMEWORKS if framework == "all" else [framework]
     report: dict = {
@@ -332,15 +420,58 @@ def export_compliance(
     return report
 
 
+def _read_refusal_reason(exc: BaseException) -> str:
+    """Return why a session could not be read, without the session ID."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return refusal_reason(exc)
+
+
+def _export_sessions(
+    store: TraceStore, *, validate_events: bool = True
+) -> list[SessionMeta]:
+    """Return every session in the store for a bulk export, newest first.
+
+    A bulk export fails closed. A session the store refuses stops the export
+    with an error that names the session and says why, so the export never
+    leaves the session out or reports it as empty. The exports do not filter
+    by tenant. So, as in ``load_events``, an event may carry a tenant when
+    its session has none.
+
+    With ``validate_events=False`` the events are not read. The scores
+    ``--since`` batch in langfuse_export uses it, so ``--metrics`` still
+    exports a session with an unreadable line, without ``cost_usd``.
+    """
+    prefix = "corrupt session in tenant store: "
+    try:
+        return store.list_sessions_strict(
+            strict_event_tenants=False, validate_events=validate_events
+        )
+    except ValueError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, (CorruptSessionMetaError, RefusedSessionError)):
+            raise cause from cause.__cause__
+        message = str(exc)
+        if cause is None or not message.startswith(prefix):
+            raise
+        raise RefusedSessionError(
+            message[len(prefix):], _read_refusal_reason(cause)
+        ) from cause
+
+
 def export_compliance_bulk(
     store: TraceStore,
     framework: Framework = "all",
     since_days: float = 30.0,
 ) -> list[dict]:
-    """Export compliance reports for all sessions in the last N days."""
+    """Export compliance reports for the ended sessions of the last N days.
+
+    Raises a ValueError, naming the session or store entry, when the store
+    refuses any session or entry in it, even one outside the window.
+    """
     cutoff = time.time() - since_days * 86400
     reports = []
-    for meta in store.list_sessions():
+    for meta in _export_sessions(store):
         if not meta.ended_at or meta.started_at < cutoff:
             continue
         reports.append(export_compliance(store, meta.session_id, framework, name_session=True))
@@ -359,13 +490,17 @@ def _eu_ai_act_session_record(
 ) -> dict:
     meta = store.load_meta(session_id)
     events = store.load_events(session_id)
-    # The record reads the tool name from the data of every event.
+    # The record reads the tool name from the data of every event, the
+    # timestamp of every event, and the session's start and end times.
     require_object_event_data(events, session_id=session_id if name_session else None)
+    require_usable_timestamps(events, session_id=session_id if name_session else None)
+    require_usable_session_times(meta, session_id=session_id if name_session else None)
     lines = _load_event_lines(store, session_id)
     hashes = _line_hashes(lines)
     chain = verify_chain(store, session_id)
 
     event_records = []
+    costs = _event_costs(events)
     for idx, event in enumerate(events):
         input_summary = ""
         output_summary = ""
@@ -380,12 +515,12 @@ def _eu_ai_act_session_record(
             "seq": idx + 1,
             "timestamp": _iso(event.timestamp),
             "event_type": event.event_type.value,
-            "event_id": event.event_id,
+            "event_id": event_id_of(event),
             "tool_name": _event_tool_name(event),
             "input_summary": input_summary,
             "output_summary": output_summary,
-            "duration_ms": event.duration_ms,
-            "cost_usd": round(_event_cost(event), 8),
+            "duration_ms": duration_ms_of(event),
+            "cost_usd": round(costs[idx], 8),
             "prev_hash": event.prev_hash,
             "line_hash": hashes[idx] if idx < len(hashes) else "",
         })
@@ -407,10 +542,11 @@ def _eu_ai_act_session_record(
         "generation_timestamp": _iso(time.time()),
         "trace_integrity": {
             "hash_chain_valid": chain.ok,
+            "hash_chain_state": chain.state,
             "root_hash": _root_hash(lines),
             "event_count": len(events),
             "broken_at": chain.broken_at,
-            "broken_event_id": chain.broken_event_id,
+            "broken_event_id": usable_text(chain.broken_event_id),
             "verification_command": f"agent-strace verify {session_id}",
         },
         "events": event_records,
@@ -420,7 +556,7 @@ def _eu_ai_act_session_record(
 
     article_13 = {
         "system_description": "AI agent session trace",
-        "intended_purpose": meta.command or meta.agent_name or "not specified",
+        "intended_purpose": usable_text(meta.command) or usable_text(meta.agent_name) or "not specified",
         "capabilities_summary": {
             "tools_available": tools,
             "tools_used": tools,
@@ -439,7 +575,7 @@ def _eu_ai_act_session_record(
         "session_id": session_id,
         "session_start": _iso(meta.started_at),
         "session_end": _iso(meta.ended_at),
-        "agent_name": meta.agent_name,
+        "agent_name": usable_text(meta.agent_name),
         "article_12": article_12,
         "article_13": article_13,
     }
@@ -450,11 +586,15 @@ def select_sessions(
     since: str | None = None,
     until: str | None = None,
 ) -> list[str]:
-    """Select session IDs in a time window, newest first."""
+    """Select session IDs in a time window, newest first.
+
+    Raises a ValueError, naming the session or store entry, when the store
+    refuses any session or entry in it, even one outside the window.
+    """
     since_ts = _parse_time_bound(since, None)
-    until_ts = _parse_time_bound(until, None)
+    until_ts = _parse_time_bound(until, None, end_of_day=True)
     selected = []
-    for meta in store.list_sessions():
+    for meta in _export_sessions(store):
         if since_ts is not None and meta.started_at < since_ts:
             continue
         if until_ts is not None and meta.started_at > until_ts:
@@ -471,8 +611,10 @@ def export_eu_ai_act(
 ) -> dict:
     """Build an EU AI Act Article 12/13 JSON export for one or more sessions.
 
-    Raises NonObjectEventDataError when any event's data is not an object;
-    ``name_sessions`` adds the session ID to that error.
+    Raises NonObjectEventDataError when any event's data is not an object,
+    and UnusableTimestampError when any event's timestamp, a session's
+    started_at, or its ended_at when set, is not a Unix time in seconds;
+    ``name_sessions`` adds the session ID to either.
     """
     sessions = [
         _eu_ai_act_session_record(store, session_id, name_session=name_sessions)
@@ -492,6 +634,10 @@ def export_eu_ai_act(
         }
         for session in sessions
     ]
+    tamper_evident = bool(sessions) and all(
+        session["article_12"]["trace_integrity"]["hash_chain_valid"] is True
+        for session in sessions
+    )
 
     return {
         "compliance_metadata": {
@@ -500,7 +646,7 @@ def export_eu_ai_act(
             "export_tool": "agent-strace",
             "export_version": __version__,
             "exported_at": _iso(time.time()),
-            "tamper_evident": True,
+            "tamper_evident": tamper_evident,
             "session_count": len(sessions),
         },
         "article_12": {
@@ -516,18 +662,25 @@ def export_eu_ai_act(
 def cmd_export_eu_ai_act(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
     if getattr(args, "all", False):
-        session_ids = select_sessions(
-            store,
-            since=getattr(args, "since", None),
-            until=getattr(args, "until", None),
-        )
+        try:
+            session_ids = select_sessions(
+                store,
+                since=getattr(args, "since", None),
+                until=getattr(args, "until", None),
+            )
+        except ValueError as exc:
+            # A store entry's name can hold any character.
+            sys.stderr.write(f"Error: {inert(str(exc))}\n")
+            return 1
     else:
         session_id = getattr(args, "session_id", None) or store.get_latest_session_id()
         if not session_id:
             sys.stderr.write("No sessions found.\n")
             return 1
-        full_id = store.find_session(session_id) or session_id
-        if not store.session_exists(full_id):
+        # The export reads meta.json, so only a session find_session
+        # returns can be exported.
+        full_id = store.find_session(session_id)
+        if full_id is None:
             sys.stderr.write(f"Session not found: {session_id}\n")
             return 1
         session_ids = [full_id]
@@ -538,7 +691,11 @@ def cmd_export_eu_ai_act(args: argparse.Namespace) -> int:
     result = json.dumps(report, indent=2)
     output = getattr(args, "output", "") or ""
     if output:
-        Path(output).write_text(result + "\n")
+        try:
+            Path(output).write_text(result + "\n")
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output}: {exc.strerror or exc}\n")
+            return 1
         sys.stderr.write(f"EU AI Act export written to {output}\n")
     else:
         sys.stdout.write(result + "\n")
@@ -549,13 +706,103 @@ def cmd_export_eu_ai_act(args: argparse.Namespace) -> int:
 # Readiness and export verification
 # ---------------------------------------------------------------------------
 
+def _readiness_sessions(
+    store: TraceStore,
+) -> tuple[list[SessionMeta], list[dict[str, str]]]:
+    """Return the sessions to check and the store entries that fail the scan.
+
+    The scan skips only the entries that ``list_sessions_strict`` skips. It
+    reads each session's events as the bulk exports do. It then checks the
+    data and timestamp of every event, and the session's ended_at when set,
+    as ``export --format eu-ai-act`` does.
+    A session with a readable meta.json and a usable started_at is in both
+    lists when its events.ndjson is missing or refused, or when it fails a
+    check. Each failed entry holds the entry's name and the reason. Unlike
+    ``list_sessions_strict``, the scan reads a trace directory that is a
+    symlink.
+    """
+    sessions: list[SessionMeta] = []
+    refused: list[dict[str, str]] = []
+    if not store.base_dir.is_dir():
+        return sessions, refused
+    for entry in sorted(store.base_dir.iterdir(), key=lambda item: item.name):
+        if not entry.is_symlink() and not entry.is_dir():
+            continue
+        meta_path = entry / "meta.json"
+        events_path = entry / "events.ndjson"
+        if (
+            not entry.is_symlink()
+            and (
+                entry.name in _TENANT_ADMIN_AUXILIARY_DIRS
+                or (not store.workspace_id and entry.name == "workspaces")
+            )
+            and not (meta_path.exists() or events_path.exists())
+        ):
+            continue
+        try:
+            session_id = validate_stored_id(entry.name, "stored session directory")
+        except ValueError:
+            refused.append(
+                {"session_id": entry.name, "reason": "not a valid session directory name"}
+            )
+            continue
+        try:
+            meta = store.load_meta(session_id)
+        except FileNotFoundError:
+            refused.append({"session_id": session_id, "reason": "no meta.json"})
+            continue
+        except (OSError, ValueError, TypeError) as exc:
+            refused.append({"session_id": session_id, "reason": _read_refusal_reason(exc)})
+            continue
+        if usable_time(meta.started_at) is None:
+            refused.append({"session_id": session_id, "reason": "started_at is not a usable time"})
+            continue
+        sessions.append(meta)
+        try:
+            # The bulk exports read the events this way, so a tenant ID they
+            # refuse fails the check too.
+            events = store.load_events(session_id, validate_tenant_ids=True)
+        except FileNotFoundError:
+            refused.append({"session_id": session_id, "reason": "no events.ndjson"})
+            continue
+        except (OSError, ValueError, TypeError) as exc:
+            refused.append({"session_id": session_id, "reason": _read_refusal_reason(exc)})
+            continue
+        try:
+            # The EU AI Act export reads the data and timestamp of every
+            # event, and the session's start and end times.
+            require_object_event_data(events, session_id=session_id)
+            require_usable_timestamps(events, session_id=session_id)
+            require_usable_session_times(meta, session_id=session_id)
+        except (NonObjectEventDataError, UnusableTimestampError) as exc:
+            reason = str(exc).removeprefix(f"session {session_id} ")
+            refused.append({"session_id": session_id, "reason": reason})
+    sessions.sort(key=lambda meta: (meta.started_at, meta.session_id), reverse=True)
+    return sessions, refused
+
+
 def build_audit_readiness(
     store: TraceStore,
     retention_days: float = 90.0,
 ) -> dict:
-    sessions = store.list_sessions()
-    chain_results = [verify_chain(store, meta.session_id) for meta in sessions]
-    broken = [result for result in chain_results if not result.ok]
+    """Check whether the store's sessions are ready for an EU AI Act audit.
+
+    A session the store refuses to read fails the hash chain integrity
+    check, with its reason in ``refused_sessions``. So does a session with an
+    event whose data or timestamp the EU AI Act export refuses, or with an
+    ended_at it refuses. So the check never passes while it leaves out a
+    session.
+    """
+    sessions, refused = _readiness_sessions(store)
+    refused_ids = [entry["session_id"] for entry in refused]
+    chain_results = [
+        verify_chain(store, meta.session_id)
+        for meta in sessions
+        if meta.session_id not in refused_ids
+    ]
+    broken = [result for result in chain_results if result.broken]
+    integrity_failed = bool(broken or refused)
+    session_count = len({meta.session_id for meta in sessions} | set(refused_ids))
     now = time.time()
     oldest = min((meta.started_at for meta in sessions), default=None)
 
@@ -570,18 +817,19 @@ def build_audit_readiness(
                 "gap_hours": round(gap / 3600, 2),
             })
 
-    missing_hash = []
-    for meta in sessions:
-        events = store.load_events(meta.session_id)
-        if len(events) > 1 and not any(event.prev_hash for event in events[1:]):
-            missing_hash.append(meta.session_id)
+    missing_hash = [
+        result.session_id
+        for result in chain_results
+        if result.state in ("legacy", "partial", "empty")
+    ]
 
     retention_days_present = ((now - oldest) / 86400) if oldest else 0.0
     checks = {
         "hash_chain_integrity": {
-            "ok": not broken,
-            "checked_sessions": len(chain_results),
-            "broken_sessions": [result.session_id for result in broken],
+            "ok": not integrity_failed,
+            "checked_sessions": session_count,
+            "broken_sessions": [result.session_id for result in broken] + refused_ids,
+            "refused_sessions": refused,
         },
         "retention_coverage": {
             "ok": retention_days_present >= retention_days if sessions else False,
@@ -598,7 +846,7 @@ def build_audit_readiness(
         },
     }
     score = 100
-    if broken:
+    if integrity_failed:
         score -= 35
     if missing_hash:
         score -= 20
@@ -613,10 +861,10 @@ def build_audit_readiness(
         "framework": "eu-ai-act",
         "articles_checked": ["Article 12", "Article 13"],
         "generated_at": _iso(now),
-        "session_count": len(sessions),
+        "session_count": session_count,
         "checks": checks,
         "compliance_score": max(0, score),
-        "ready": score >= 80 and not broken,
+        "ready": score >= 80 and not integrity_failed and not missing_hash,
     }
 
 
@@ -629,6 +877,8 @@ def format_audit_readiness(report: dict, out: TextIO = sys.stdout) -> None:
         f"{'OK' if checks['hash_chain_integrity']['ok'] else 'FAIL'} "
         f"Hash chain integrity: {checks['hash_chain_integrity']['checked_sessions']} sessions checked\n"
     )
+    for entry in checks["hash_chain_integrity"]["refused_sessions"]:
+        out.write(f"  cannot read session {inert(entry['session_id'])}: {entry['reason']}\n")
     out.write(
         f"{'OK' if checks['retention_coverage']['ok'] else 'WARN'} "
         f"Retention coverage: {checks['retention_coverage']['available_days']} / "
@@ -640,7 +890,7 @@ def format_audit_readiness(report: dict, out: TextIO = sys.stdout) -> None:
     )
     out.write(
         f"{'OK' if checks['hash_chain_presence']['ok'] else 'WARN'} "
-        f"Hash chain presence: {len(checks['hash_chain_presence']['sessions_missing_prev_hashes'])} legacy sessions\n"
+        f"Hash chain presence: {len(checks['hash_chain_presence']['sessions_missing_prev_hashes'])} sessions with missing links\n"
     )
     out.write(f"\nCompliance score: {report['compliance_score']}/100\n")
 
@@ -658,31 +908,193 @@ def cmd_audit_readiness(args: argparse.Namespace) -> int:
     return 0 if report["ready"] else 1
 
 
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256_HEX.fullmatch(value) is not None
+
+
+def _check_export_events(events: list, session_id: Any, fail) -> None:
+    previous_line_hash: str | None = None
+    for position, event in enumerate(events, start=1):
+        if not isinstance(event, dict):
+            fail("event is not an object", session_id, position, "")
+            previous_line_hash = None
+            continue
+        event_id = event.get("event_id", "")
+        seq = event.get("seq")
+        if type(seq) is not int or seq != position:
+            fail("seq is not the event's position", session_id, position, event_id)
+        prev_hash = event.get("prev_hash", "")
+        if position == 1:
+            if prev_hash != "":
+                fail("first event has a prev_hash", session_id, position, event_id)
+        elif prev_hash == "":
+            fail("prev_hash is missing", session_id, position, event_id)
+        elif not _is_sha256_hex(prev_hash):
+            fail("prev_hash is not a SHA-256 hex digest", session_id, position, event_id)
+        elif previous_line_hash is not None and prev_hash != previous_line_hash:
+            fail(
+                "prev_hash does not match the previous event's line_hash",
+                session_id, position, event_id,
+            )
+        line_hash = event.get("line_hash")
+        if _is_sha256_hex(line_hash):
+            previous_line_hash = line_hash
+        else:
+            fail("line_hash is not a SHA-256 hex digest", session_id, position, event_id)
+            previous_line_hash = None
+
+
+def _check_export_trace_integrity(
+    trace_integrity: dict, events: list, session_id: Any, fail,
+) -> None:
+    if trace_integrity.get("hash_chain_valid") is not True:
+        fail("hash_chain_valid is not true", session_id)
+    # Exports made before hash_chain_state was added don't have it.
+    if (
+        "hash_chain_state" in trace_integrity
+        and trace_integrity["hash_chain_state"] != "unanchored"
+    ):
+        fail("hash_chain_state is not unanchored", session_id)
+    if events and isinstance(events[-1], dict):
+        if trace_integrity.get("root_hash") != events[-1].get("line_hash"):
+            fail("root_hash does not match the last event's line_hash", session_id)
+    event_count = trace_integrity.get("event_count")
+    if type(event_count) is not int or event_count != len(events):
+        fail("event_count does not match the number of events", session_id)
+
+
 def verify_eu_ai_act_export(path: str | Path) -> dict:
-    data = json.loads(Path(path).read_text())
-    sessions = data.get("sessions", [])
-    failures = []
+    """Check that an EU AI Act export holds complete, consistent hash chains.
+
+    Each failure names the ``session_id``, the event's position in the session
+    as ``seq`` (counting from 1, so an honest export has the same number in
+    the event's own ``seq``) and its ``event_id``, and gives a ``reason``.
+    ``session_id`` is None for a problem with the whole package. ``seq`` and
+    ``event_id`` are None for a problem that is not about one event. The
+    check reads only the package, so it can't compare it with the source
+    store.
+    """
+    failures: list[dict[str, Any]] = []
+
+    def fail(
+        reason: str,
+        session_id: Any = None,
+        seq: int | None = None,
+        event_id: Any = None,
+    ) -> None:
+        failures.append({
+            "session_id": session_id,
+            "seq": seq,
+            "event_id": event_id,
+            "reason": reason,
+        })
+
+    def result(checked_sessions: int = 0, checked_events: int = 0) -> dict:
+        return {
+            "ok": not failures,
+            "checked_sessions": checked_sessions,
+            "checked_events": checked_events,
+            "failures": failures,
+        }
+
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, UnicodeDecodeError):
+        fail("export file can't be read")
+        return result()
+    except (ValueError, RecursionError):
+        fail("export can't be parsed as JSON")
+        return result()
+    if not isinstance(data, dict):
+        fail("export is not a JSON object")
+        return result()
+
+    metadata = data.get("compliance_metadata")
+    if not isinstance(metadata, dict):
+        fail("compliance_metadata is missing or not an object")
+
+    sessions = data.get("sessions")
+    if "sessions" not in data:
+        fail("sessions is missing")
+    elif not isinstance(sessions, list):
+        fail("sessions is not a list")
+    elif not sessions:
+        fail("export has no sessions")
+    session_list = sessions if isinstance(sessions, list) else []
+    # logging_obligations can be rebuilt only from well-formed sessions.
+    comparable = isinstance(sessions, list)
+
     checked_events = 0
-    for session in sessions:
-        events = session.get("article_12", {}).get("events", [])
+    for position, session in enumerate(session_list, start=1):
+        if not isinstance(session, dict):
+            fail(f"session {position} is not an object")
+            comparable = False
+            continue
+        session_id = session.get("session_id", "")
+        article_12 = session.get("article_12")
+        if not isinstance(article_12, dict):
+            fail("article_12 is missing or not an object", session_id)
+            comparable = False
+            continue
+        events = article_12.get("events", [])
+        if not isinstance(events, list):
+            fail("events is not a list", session_id)
+            continue
         checked_events += len(events)
-        for idx, event in enumerate(events):
-            if idx == 0:
-                continue
-            prev_hash = event.get("prev_hash", "")
-            previous_line_hash = events[idx - 1].get("line_hash", "")
-            if prev_hash and previous_line_hash and prev_hash != previous_line_hash:
-                failures.append({
-                    "session_id": session.get("session_id", ""),
-                    "seq": event.get("seq"),
-                    "event_id": event.get("event_id", ""),
-                })
-    return {
-        "ok": not failures,
-        "checked_sessions": len(sessions),
-        "checked_events": checked_events,
-        "failures": failures,
-    }
+        if not events:
+            fail("session has no events", session_id)
+        _check_export_events(events, session_id, fail)
+        trace_integrity = article_12.get("trace_integrity")
+        if not isinstance(trace_integrity, dict):
+            fail("trace_integrity is missing or not an object", session_id)
+            continue
+        _check_export_trace_integrity(trace_integrity, events, session_id, fail)
+
+    if isinstance(metadata, dict):
+        session_count = metadata.get("session_count")
+        if isinstance(sessions, list) and (
+            type(session_count) is not int or session_count != len(sessions)
+        ):
+            fail("session_count does not match the number of sessions")
+        if metadata.get("tamper_evident") is not True:
+            fail("tamper_evident is not true")
+
+    # export_eu_ai_act writes each session's Article 12 record twice. Both
+    # copies must match, or a reader of logging_obligations sees events this
+    # check never read. Compare JSON text, because == treats true as 1 and
+    # 1 as 1.0.
+    package_article_12 = data.get("article_12")
+    if not isinstance(package_article_12, dict):
+        fail("article_12 is missing or not an object")
+    elif comparable:
+        expected = [
+            {"session_id": session.get("session_id"), **session["article_12"]}
+            for session in session_list
+        ]
+        try:
+            same = json.dumps(
+                package_article_12.get("logging_obligations"), sort_keys=True,
+            ) == json.dumps(expected, sort_keys=True)
+        except RecursionError:
+            same = False
+        if not same:
+            fail("article_12.logging_obligations does not match the sessions")
+
+    return result(len(session_list), checked_events)
+
+
+def _export_failure_location(failure: dict) -> str:
+    if failure["seq"] is not None:
+        return (
+            f"session {inert(failure['session_id'])}, event {failure['seq']} "
+            f"(id={inert(failure['event_id'])})"
+        )
+    if failure["session_id"] is not None:
+        return f"session {inert(failure['session_id'])}"
+    return "export"
 
 
 def cmd_verify_export(args: argparse.Namespace) -> int:
@@ -694,9 +1106,13 @@ def cmd_verify_export(args: argparse.Namespace) -> int:
             f"Export hash chain intact - {result['checked_events']} events checked\n"
         )
     else:
-        sys.stdout.write(
-            f"Export hash chain failed - {len(result['failures'])} broken links\n"
-        )
+        failures = result["failures"]
+        noun = "problem" if len(failures) == 1 else "problems"
+        sys.stdout.write(f"Export hash chain failed - {len(failures)} {noun}\n")
+        for failure in failures:
+            sys.stdout.write(
+                f"  {_export_failure_location(failure)}: {failure['reason']}\n"
+            )
     return 0 if result["ok"] else 1
 
 
@@ -711,14 +1127,24 @@ def cmd_compliance(args: argparse.Namespace) -> int:
     if sub == "export":
         framework = getattr(args, "framework", "all") or "all"
         output = getattr(args, "output", "") or ""
-        since_str = getattr(args, "since", "") or ""
+        since_raw = getattr(args, "since", None)
         session_id = getattr(args, "session_id", None)
 
-        if since_str or not session_id:
+        if since_raw is not None or not session_id:
             # Bulk export
-            since_days = float(since_str.rstrip("d")) if since_str else 30.0
-            reports = export_compliance_bulk(store, framework=framework,
-                                             since_days=since_days)
+            since_days = 30.0
+            if since_raw is not None:
+                since_days = parse_since_days(since_raw)
+                if since_days is None:
+                    sys.stderr.write(f"invalid --since value: {SINCE_DAYS_FORM}\n")
+                    return 1
+            try:
+                reports = export_compliance_bulk(store, framework=framework,
+                                                 since_days=since_days)
+            except ValueError as exc:
+                # A store entry's name can hold any character.
+                sys.stderr.write(f"Error: {inert(str(exc))}\n")
+                return 1
             result = json.dumps(reports, indent=2)
         else:
             full_id = store.find_session(session_id)
@@ -726,6 +1152,9 @@ def cmd_compliance(args: argparse.Namespace) -> int:
                 sys.stderr.write(f"Session not found: {session_id}\n")
                 return 1
             report = export_compliance(store, full_id, framework=framework)
+            if "error" in report:
+                sys.stderr.write(f"Error: {report['error']}\n")
+                return 1
             result = json.dumps(report, indent=2)
 
         if output:

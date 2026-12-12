@@ -17,10 +17,21 @@ import json
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, TextIO
+from typing import Callable, Collection, TextIO
 
-from .models import EventType, TraceEvent
-from .store import TraceStore
+from .cost import session_cost
+from .event_data import (
+    NonObjectEventDataError,
+    number_field,
+    object_field,
+    require_object_event_data,
+    str_field,
+)
+from .explain import PHASE_DATA_EVENT_TYPES
+from .inert import inert
+from .models import EventType, TraceEvent, usable_number, usable_time
+from .session_outcome import final_session_end_index
+from .store import RefusedSessionError, TraceStore
 
 
 # ---------------------------------------------------------------------------
@@ -43,9 +54,24 @@ class LintResult:
 
 
 @dataclass
+class RuleError:
+    """A rule that raised, so its findings are missing from the report."""
+
+    rule: str
+    error_type: str     # exception class name
+    message: str        # str() of the exception
+
+
+@dataclass
 class LintReport:
     session_id: str
     findings: list[LintResult] = field(default_factory=list)
+    rule_errors: list[RuleError] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        """True when every enabled rule ran."""
+        return not self.rule_errors
 
     @property
     def errors(self) -> int:
@@ -142,7 +168,7 @@ def _rule_tool_loop(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
             run_len = 0
             continue
 
-        tool = ev.data.get("tool_name", "")
+        tool = str_field(ev.data, "tool_name", "")
         if tool == run_tool:
             run_len += 1
         else:
@@ -186,13 +212,17 @@ def _rule_reasoning_spiral(events: list[TraceEvent], cfg: dict) -> list[LintResu
     llm_types = {EventType.LLM_REQUEST, EventType.LLM_RESPONSE,
                  EventType.ASSISTANT_RESPONSE}
 
+    # Other event types do not end a run, so its LLM calls need not be
+    # adjacent: the range ends at the run's last LLM call.
     run_start = 0
+    run_last = 0
     run_len = 0
 
     for i, ev in enumerate(events):
         if ev.event_type in llm_types:
             if run_len == 0:
                 run_start = i
+            run_last = i
             run_len += 1
         elif ev.event_type == EventType.TOOL_CALL:
             if run_len >= threshold:
@@ -201,11 +231,11 @@ def _rule_reasoning_spiral(events: list[TraceEvent], cfg: dict) -> list[LintResu
                     level=level,
                     message=(
                         f"{run_len} consecutive LLM calls with no tool call "
-                        f"(events {run_start + 1}–{run_start + run_len}). "
+                        f"(events {run_start + 1}–{run_last + 1}). "
                         "Agent may be over-reasoning."
                     ),
                     line_start=run_start + 1,
-                    line_end=run_start + run_len,
+                    line_end=run_last + 1,
                 ))
             run_len = 0
 
@@ -215,11 +245,11 @@ def _rule_reasoning_spiral(events: list[TraceEvent], cfg: dict) -> list[LintResu
             level=level,
             message=(
                 f"{run_len} consecutive LLM calls with no tool call "
-                f"(events {run_start + 1}–{run_start + run_len}). "
+                f"(events {run_start + 1}–{run_last + 1}). "
                 "Agent may be over-reasoning."
             ),
             line_start=run_start + 1,
-            line_end=run_start + run_len,
+            line_end=run_last + 1,
         ))
 
     return results
@@ -234,22 +264,20 @@ def _rule_budget_proximity(events: list[TraceEvent], cfg: dict) -> list[LintResu
     budget: float | None = None
     for ev in events:
         if ev.event_type == EventType.SESSION_START:
-            budget = ev.data.get("budget_dollars") or ev.data.get("max_cost_dollars")
+            budget = (
+                number_field(ev.data, "budget_dollars", None)
+                or number_field(ev.data, "max_cost_dollars", None)
+            )
             if budget:
                 break
 
     if not budget:
         return []
 
-    # Estimate cost from token events
-    total_tokens = sum(
-        len(json.dumps(ev.data)) // 4
-        for ev in events
-        if ev.event_type in {EventType.LLM_REQUEST, EventType.LLM_RESPONSE,
-                              EventType.ASSISTANT_RESPONSE, EventType.USER_PROMPT}
-    )
-    # Use sonnet pricing: $3/M input, $15/M output — rough average $9/M
-    estimated_cost = total_tokens * 9.0 / 1_000_000
+    # The `agent-strace cost` total. A session that command refuses raises
+    # NonObjectEventDataError; lint_session refuses such a session before any
+    # rule runs, and a direct caller of this rule gets the error.
+    estimated_cost = session_cost(events, session_id=events[0].session_id or None)
 
     if estimated_cost >= budget * threshold:
         pct = estimated_cost / budget * 100
@@ -265,35 +293,85 @@ def _rule_budget_proximity(events: list[TraceEvent], cfg: dict) -> list[LintResu
     return []
 
 
+_MODEL_EVENT_TYPES = frozenset({
+    EventType.LLM_REQUEST, EventType.LLM_RESPONSE, EventType.ASSISTANT_RESPONSE,
+})
+
+
 def _rule_context_saturation(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
-    """Input tokens exceeded N% of model context window."""
+    """Input tokens exceeded N% of model context window.
+
+    Reads the input tokens that llm_request, llm_response and
+    assistant_response events record, each against that event's context
+    window. A count too large for a float reads as missing. When no such event
+    has a usable count, the rule estimates the tokens from the JSON size of
+    user prompts and llm_request events, four characters to a token, against
+    the window of the first model event that names a model or records a
+    window.
+    """
+    # Imported here, as in _rule_post_compaction_regression, to keep module
+    # imports acyclic.
+    from .compaction import (
+        _CONTEXT_LIMIT_KEYS,
+        _context_limit,
+        _input_token_count,
+        _model_name,
+        _positive_int,
+    )
+    from .token_budget import DEFAULT_CONTEXT_LIMIT
+
     threshold = cfg.get("threshold", 0.80)
     level = cfg.get("level", LintLevel.INFO)
-    # Common context window sizes by model hint
-    context_window = 200_000  # claude default; conservative
 
-    results: list[LintResult] = []
+    def finding(index: int, tokens: str, window: int, share: float) -> LintResult:
+        return LintResult(
+            rule="context-saturation",
+            level=level,
+            message=(
+                f"Input tokens exceeded {threshold * 100:.0f}% of model context window "
+                f"at event {index + 1} ({tokens} tokens, "
+                f"{share * 100:.0f}% of {window:,})."
+            ),
+            line_start=index + 1,
+        )
+
+    recorded = [
+        (i, count, ev.data)
+        for i, ev in enumerate(events)
+        if ev.event_type in _MODEL_EVENT_TYPES
+        and (count := _input_token_count(ev.data)) is not None
+        and usable_number(count) is not None
+    ]
+    if recorded:
+        for i, count, data in recorded:
+            window = _context_limit(data)
+            # int / int rounds correctly and gives 0.0 for a huge window.
+            # window * threshold can round up: 200_000 * 0.55 > 110_000.
+            share = count / window
+            if share >= threshold:
+                return [finding(i, f"{count:,}", window, share)]
+        return []
+
+    window = next(
+        (
+            _context_limit(ev.data)
+            for ev in events
+            if ev.event_type in _MODEL_EVENT_TYPES
+            and (
+                _model_name(ev.data)
+                or any(_positive_int(ev.data.get(key)) for key in _CONTEXT_LIMIT_KEYS)
+            )
+        ),
+        DEFAULT_CONTEXT_LIMIT,
+    )
     cumulative_input = 0
-
     for i, ev in enumerate(events):
         if ev.event_type in {EventType.LLM_REQUEST, EventType.USER_PROMPT}:
-            tokens = len(json.dumps(ev.data)) // 4
-            cumulative_input += tokens
-            if cumulative_input >= context_window * threshold:
-                pct = cumulative_input / context_window * 100
-                results.append(LintResult(
-                    rule="context-saturation",
-                    level=level,
-                    message=(
-                        f"Input tokens exceeded {threshold * 100:.0f}% of model context window "
-                        f"at event {i + 1} (~{cumulative_input:,} tokens, "
-                        f"{pct:.0f}% of {context_window:,})."
-                    ),
-                    line_start=i + 1,
-                ))
-                break  # report once
-
-    return results
+            cumulative_input += len(json.dumps(ev.data)) // 4
+            share = cumulative_input / window
+            if share >= threshold:
+                return [finding(i, f"~{cumulative_input:,}", window, share)]
+    return []
 
 
 def _rule_redundant_read(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
@@ -307,13 +385,14 @@ def _rule_redundant_read(events: list[TraceEvent], cfg: dict) -> list[LintResult
     for ev in events:
         if ev.event_type not in {EventType.TOOL_CALL, EventType.FILE_READ}:
             continue
-        tool = ev.data.get("tool_name", "").lower()
+        tool = str_field(ev.data, "tool_name", "").lower()
         if tool in ("read", "read_file", "file_read") or ev.event_type == EventType.FILE_READ:
+            arguments = object_field(ev.data, "arguments", {})
             path = (
-                ev.data.get("arguments", {}).get("file_path")
-                or ev.data.get("arguments", {}).get("path")
-                or ev.data.get("path")
-                or ev.data.get("file_path")
+                str_field(arguments, "file_path", "")
+                or str_field(arguments, "path", "")
+                or str_field(ev.data, "path", "")
+                or str_field(ev.data, "file_path", "")
             )
             if path:
                 read_counts[str(path)] += 1
@@ -343,13 +422,14 @@ def _rule_error_retry_loop(events: list[TraceEvent], cfg: dict) -> list[LintResu
 
     for ev in events:
         if ev.event_type == EventType.TOOL_CALL:
-            last_tool = ev.data.get("tool_name", "")
+            last_tool = str_field(ev.data, "tool_name", "")
         elif ev.event_type == EventType.ERROR:
             if last_tool:
                 error_counts[last_tool] += 1
         elif ev.event_type == EventType.TOOL_RESULT:
-            # tool_result with is_error flag
-            if ev.data.get("is_error") and last_tool:
+            # tool_result with is_error flag; a non-bool value reads as absent,
+            # as the event_data readers do.
+            if ev.data.get("is_error") is True and last_tool:
                 error_counts[last_tool] += 1
 
     results: list[LintResult] = []
@@ -370,13 +450,12 @@ def _rule_no_output(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
     """Session completed with no write or file-modifying tool calls."""
     level = cfg.get("level", LintLevel.WARN)
 
-    has_session_end = any(e.event_type == EventType.SESSION_END for e in events)
-    if not has_session_end:
-        return []  # session still in progress
+    if final_session_end_index([e.event_type for e in events]) is None:
+        return []  # session still in progress, or resumed after its last end
 
     has_write = any(
         e.event_type == EventType.TOOL_CALL
-        and e.data.get("tool_name", "").lower() in _WRITE_TOOLS
+        and str_field(e.data, "tool_name", "").lower() in _WRITE_TOOLS
         for e in events
     )
     has_file_write = any(e.event_type == EventType.FILE_WRITE for e in events)
@@ -417,6 +496,26 @@ _RULES: dict[str, Callable[[list[TraceEvent], dict], list[LintResult]]] = {
     "no-output": _rule_no_output,
 }
 
+# Event types whose data each rule reads keys from; None means every event.
+# lint_session refuses a session when an event of these types, for the enabled
+# rules, has data that is not an object. A rule missing here (one a caller
+# registers in _RULES) is treated as reading every event.
+_RULE_DATA_EVENT_TYPES: dict[str, frozenset[EventType] | None] = {
+    "tool-loop": frozenset({EventType.TOOL_CALL}),
+    "reasoning-spiral": frozenset(),
+    # session_start for the budget, then session_cost, which reads what
+    # `agent-strace cost` reads.
+    "budget-proximity": frozenset({EventType.SESSION_START}) | PHASE_DATA_EVENT_TYPES,
+    # Reads the token counts, model and context window of model events. The
+    # estimate also measures the JSON size of user prompts, which reads no keys.
+    "context-saturation": _MODEL_EVENT_TYPES,
+    # Compaction detection reads the stream keys of every event.
+    "post-compaction-regression": None,
+    "redundant-read": frozenset({EventType.TOOL_CALL, EventType.FILE_READ}),
+    "error-retry-loop": frozenset({EventType.TOOL_CALL, EventType.TOOL_RESULT}),
+    "no-output": frozenset({EventType.TOOL_CALL}),
+}
+
 
 # ---------------------------------------------------------------------------
 # Config loading
@@ -450,27 +549,66 @@ def _load_config(config_path: str | None) -> dict:
 # Core lint function
 # ---------------------------------------------------------------------------
 
+def _enabled_rules(config: dict) -> list[str]:
+    return [
+        rule_name for rule_name in _RULES
+        if config.get(rule_name, {}).get("enabled", True)
+    ]
+
+
+def _checked_event_types(rule_names: list[str]) -> Collection[EventType] | None:
+    """Return the event types the given rules read data from; None means all."""
+    types: set[EventType] = set()
+    for rule_name in rule_names:
+        reads = _RULE_DATA_EVENT_TYPES.get(rule_name)
+        if reads is None:
+            return None
+        types |= reads
+    return types
+
+
 def lint_session(
     store: TraceStore,
     session_id: str,
     config: dict | None = None,
+    *,
+    name_session: bool = True,
 ) -> LintReport:
-    """Run all enabled rules against a session. Returns a LintReport."""
+    """Run all enabled rules against a session. Returns a LintReport.
+
+    Raises :class:`~agent_trace.event_data.NonObjectEventDataError` before
+    any rule runs when an event the enabled rules read has data that is not
+    an object, as other commands refuse such a session. The message names the
+    session unless ``name_session`` is False. A rule that raises anything else
+    is recorded in ``report.rule_errors`` and the other rules still run, so
+    callers can tell an incomplete report from a clean one.
+    """
     if config is None:
         config = DEFAULT_CONFIG
 
     events = store.load_events(session_id)
+    rule_names = _enabled_rules(config)
+    checked = _checked_event_types(rule_names)
+    if checked is None or checked:
+        require_object_event_data(
+            events,
+            event_types=checked,
+            session_id=session_id if name_session else None,
+        )
     report = LintReport(session_id=session_id)
 
-    for rule_name, rule_fn in _RULES.items():
+    for rule_name in rule_names:
+        rule_fn = _RULES[rule_name]
         rule_cfg = config.get(rule_name, {})
-        if not rule_cfg.get("enabled", True):
-            continue
         try:
             findings = rule_fn(events, rule_cfg)
             report.findings.extend(findings)
         except Exception as exc:
-            sys.stderr.write(f"[lint] Rule {rule_name!r} failed: {exc}\n")
+            report.rule_errors.append(RuleError(
+                rule=rule_name,
+                error_type=type(exc).__name__,
+                message=str(exc),
+            ))
 
     return report
 
@@ -484,9 +622,20 @@ _LEVEL_ORDER = {LintLevel.ERROR: 0, LintLevel.WARN: 1, LintLevel.INFO: 2}
 
 def format_report(report: LintReport, out: TextIO = sys.stdout) -> None:
     """Print a lint report in human-readable form."""
-    if not report.findings:
+    if not report.findings and not report.rule_errors:
         out.write(f"✓  No issues found in session {report.session_id[:12]}\n")
         return
+
+    if report.rule_errors:
+        count = len(report.rule_errors)
+        out.write(
+            f"Could not run {count} rule(s) in session {report.session_id[:12]}, "
+            "so these findings are incomplete:\n"
+        )
+        for err in report.rule_errors:
+            out.write(f"FAILED {err.rule:<22}  {err.error_type}: {inert(err.message)}\n")
+        if report.findings:
+            out.write("\n")
 
     # Sort: ERROR first, then WARN, then INFO
     sorted_findings = sorted(report.findings, key=lambda f: _LEVEL_ORDER.get(f.level, 99))
@@ -501,7 +650,9 @@ def format_report(report: LintReport, out: TextIO = sys.stdout) -> None:
         f"\n{report.errors} error(s), {report.warnings} warning(s), "
         f"{report.infos} info(s)."
     )
-    if report.errors == 0 and report.warnings == 0:
+    if report.rule_errors:
+        out.write(f" {len(report.rule_errors)} rule(s) could not run. Exit code: 1\n")
+    elif report.errors == 0 and report.warnings == 0:
         out.write(" Exit code: 0\n")
     else:
         out.write(" Use --strict for non-zero exit on warnings.\n")
@@ -522,6 +673,14 @@ def format_report_json(report: LintReport) -> str:
                 "line_end": f.line_end,
             }
             for f in report.findings
+        ],
+        "rule_errors": [
+            {
+                "rule": err.rule,
+                "error_type": err.error_type,
+                "message": err.message,
+            }
+            for err in report.rule_errors
         ],
     }, indent=2)
 
@@ -544,9 +703,12 @@ def cmd_lint(args: argparse.Namespace) -> int:
     if lint_all:
         sessions = store.list_sessions()
         if since_str:
-            import time as _time
             cutoff = _parse_since(since_str)
-            sessions = [s for s in sessions if s.started_at >= cutoff]
+            # A start that is not a usable time is in no window.
+            sessions = [
+                s for s in sessions
+                if (started := usable_time(s.started_at)) is not None and started >= cutoff
+            ]
         session_ids = [s.session_id for s in sessions]
         if not session_ids:
             sys.stderr.write("No sessions found.\n")
@@ -566,11 +728,21 @@ def cmd_lint(args: argparse.Namespace) -> int:
         session_ids = [full_id]
 
     reports: list[LintReport] = []
+    refusals: list[ValueError] = []
     for sid in session_ids:
-        reports.append(lint_session(store, sid, config))
+        if not lint_all:
+            # Same message and exit code (via the CLI handler) as other
+            # single-session commands.
+            reports.append(lint_session(store, sid, config, name_session=False))
+            continue
+        try:
+            reports.append(lint_session(store, sid, config))
+        except (NonObjectEventDataError, RefusedSessionError) as exc:
+            # One refused session must not hide the others' results.
+            refusals.append(exc)
 
     if fmt == "json":
-        if len(reports) == 1:
+        if len(session_ids) == 1 and reports:
             sys.stdout.write(format_report_json(reports[0]) + "\n")
         else:
             sys.stdout.write(json.dumps([
@@ -578,14 +750,18 @@ def cmd_lint(args: argparse.Namespace) -> int:
             ], indent=2) + "\n")
     else:
         for report in reports:
-            if len(reports) > 1:
+            if len(session_ids) > 1:
                 sys.stdout.write(f"\n── Session {report.session_id[:12]} ──\n")
             format_report(report, sys.stdout)
+    for exc in refusals:
+        sys.stderr.write(f"Error: {exc}\n")
 
     # Exit code
     total_errors = sum(r.errors for r in reports)
     total_warnings = sum(r.warnings for r in reports)
 
+    if refusals or any(r.rule_errors for r in reports):
+        return 1
     if strict and (total_errors > 0 or total_warnings > 0):
         return 1
     if total_errors > 0:

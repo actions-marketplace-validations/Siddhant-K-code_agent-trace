@@ -27,9 +27,13 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Iterable, TextIO
 
-from .approval import ApprovalRequest
+from .approval import APPROVAL_STATES, DECIDED_STATES, PENDING, ApprovalRequest
 from .audit import Policy, _audit_event, _extract_urls, _is_sensitive
+from .event_data import str_field
+from .fileutil import has_untrusted_symlink
 from .models import EventType, SessionMeta, TraceEvent
+from .correlation import correlate_tool_events
+from .read_context import pop_tool_result_read_sha256
 from .redact import contains_redaction_marker, redact_data
 from .store import TraceStore, resolve_trace_dir
 from .team_report import session_engineer_attribution
@@ -261,12 +265,51 @@ def _validate_manifest(manifest: Any, requested_framework: str) -> dict[str, Any
     return manifest
 
 
+def _is_link_or_reparse_point(info: os.stat_result) -> bool:
+    # Windows lstat does not follow symlinks or junctions and marks both as
+    # reparse points.
+    attributes = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _is_link(path: Path) -> bool:
+    """Like ``Path.is_symlink``, but also True for a Windows junction."""
+    try:
+        return _is_link_or_reparse_point(os.lstat(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _has_reparse_point_in_path(path: Path) -> bool:
+    # has_untrusted_symlink refuses every symlink in the path on Windows but
+    # misses junctions. POSIX has no reparse points, so this is False there.
+    for candidate in (path, *path.parents):
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            continue
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+    return False
+
+
 def _read_regular_file(
     path: Path, *, label: str, max_bytes: int,
 ) -> bytes:
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    # Windows has no O_NOFOLLOW, so refuse a link before the open and check
+    # that the open file is the one lstat saw.
+    try:
+        expected = os.lstat(path)
+    except OSError as exc:
+        raise ComplianceReportError(f"{label} could not be opened safely") from exc
+    if _is_link_or_reparse_point(expected):
+        raise ComplianceReportError(f"{label} could not be opened safely")
+    if not stat.S_ISREG(expected.st_mode):
+        raise ComplianceReportError(f"{label} must be a regular file")
+    # Without O_BINARY, Windows turns CRLF into LF and stops at a Ctrl-Z byte.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:
@@ -275,6 +318,8 @@ def _read_regular_file(
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise ComplianceReportError(f"{label} must be a regular file")
+        if (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino):
+            raise ComplianceReportError(f"{label} changed while it was read")
         if info.st_size > max_bytes:
             raise ComplianceReportError(f"{label} exceeds the supported size limit")
         chunks: list[bytes] = []
@@ -449,7 +494,13 @@ def resolve_report_window(
 def _finite_timestamp(value: Any, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ComplianceReportError(f"{field} must be a number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        # An int too large for a float gets the message of a float that size.
+        if value < 0:
+            raise ComplianceReportError(f"{field} must be finite and non-negative") from exc
+        raise ComplianceReportError(f"{field} is outside the supported UTC range") from exc
     if not math.isfinite(result) or result < 0:
         raise ComplianceReportError(f"{field} must be finite and non-negative")
     if result > 253402300799:
@@ -565,14 +616,14 @@ def _discover_snapshots(
     auxiliary = {".approvals", ".tenant-journal", "checkpoints", "datasets"}
     for store_index, store in enumerate(stores):
         base = store.base_dir
-        if base.is_symlink():
+        if _is_link(base):
             raise ComplianceReportError("trace store cannot be symlinked")
         if not base.exists():
             continue
         if not base.is_dir():
             raise ComplianceReportError("trace store must be a directory")
         for entry in sorted(base.iterdir(), key=lambda item: item.name):
-            if entry.is_symlink():
+            if _is_link(entry):
                 raise ComplianceReportError("trace store contains a symlinked entry")
             if not entry.is_dir():
                 continue
@@ -662,7 +713,7 @@ def _load_approvals(
     directory = store.base_dir / ".approvals"
     if not directory.exists():
         return {}, Counter(), 0
-    if directory.is_symlink() or not directory.is_dir():
+    if _is_link(directory) or not directory.is_dir():
         raise ComplianceReportError("approval storage is not a safe directory")
     linked: dict[tuple[str, str], list[ApprovalRequest]] = {}
     unlinked: Counter[str] = Counter()
@@ -670,7 +721,7 @@ def _load_approvals(
     total_bytes = 0
     record_count = 0
     for path in sorted(directory.iterdir(), key=lambda item: item.name):
-        if path.is_symlink():
+        if _is_link(path):
             raise ComplianceReportError("approval storage contains a symlink")
         if not path.is_file() or path.suffix != ".json":
             continue
@@ -696,13 +747,13 @@ def _load_approvals(
             if not required.issubset(payload):
                 raise ComplianceReportError("approval record is missing required fields")
             state = payload.get("state")
-            if state in {"approved", "denied"} and payload.get("decided_at") is None:
+            if not isinstance(state, str) or state not in APPROVAL_STATES:
+                raise ComplianceReportError("approval record state is invalid")
+            if state in DECIDED_STATES and payload.get("decided_at") is None:
                 raise ComplianceReportError("decided approval record is missing decided_at")
-            if state == "pending" and payload.get("decided_at") is not None:
+            if state == PENDING and payload.get("decided_at") is not None:
                 raise ComplianceReportError("pending approval record cannot have decided_at")
             request = ApprovalRequest.from_json(json.dumps(payload))
-            if request.state not in {"pending", "approved", "denied"}:
-                raise ComplianceReportError("approval record state is invalid")
             for value in (
                 request.request_id, request.session_id, request.event_id,
                 request.rule_name, request.tool_name,
@@ -806,7 +857,7 @@ def _recorded_authorization(event: TraceEvent) -> tuple[str, str, str | None] | 
         return "ambiguous_record", "invalid", None
     if record.get("schema") != "agent-strace-authorization/v1":
         return "ambiguous_record", "invalid", None
-    decision = record.get("decision")
+    decision = str_field(record, "decision")
     if decision not in {"allowed", "denied"} or record.get("mode") != "pre_action":
         return "ambiguous_record", "invalid", None
     evaluated_at = record.get("evaluated_at")
@@ -858,7 +909,7 @@ def _authorization(
         decided = float(approval.decided_at) if approval.decided_at is not None else None
         if created < float(event.timestamp):
             return "ambiguous_approval", "ambiguous", False, "request_before_call", None
-        if approval.state == "pending":
+        if approval.state == PENDING:
             if decided is not None:
                 return "ambiguous_approval", "ambiguous", False, "invalid_pending_order", None
             return "recorded_approval", "pending", False, "call_before_request", None
@@ -905,109 +956,8 @@ def _correlate_results(
     events: list[TraceEvent],
     in_scope_indices: set[int] | None = None,
 ) -> tuple[dict[int, str], Counter[str]]:
-    outcomes: dict[int, str] = {}
-    quality: Counter[str] = Counter()
-    calls_by_id: dict[str, list[int]] = {}
-    calls_by_tool_use: dict[str, list[int]] = {}
-    for index, event in enumerate(events):
-        if event.event_type == EventType.TOOL_CALL:
-            calls_by_id.setdefault(event.event_id, []).append(index)
-            tool_use = event.data.get("tool_use_id")
-            if isinstance(tool_use, str) and tool_use:
-                calls_by_tool_use.setdefault(tool_use, []).append(index)
-            outcomes[index] = "result_unobserved"
-    matched_results: Counter[int] = Counter()
-    scope = in_scope_indices if in_scope_indices is not None else set(range(len(events)))
-
-    def relevant(result_index: int, candidates: Iterable[int] = ()) -> bool:
-        return result_index in scope or any(item in scope for item in candidates)
-
-    for index, event in enumerate(events):
-        if event.event_type not in {EventType.TOOL_RESULT, EventType.ERROR}:
-            continue
-        matched: int | None = None
-        parent_candidates: list[int] = []
-        if isinstance(event.parent_id, str) and event.parent_id:
-            parent_candidates = calls_by_id.get(event.parent_id, [])
-            prior_parent = [item for item in parent_candidates if item < index]
-            later_parent = [item for item in parent_candidates if item >= index]
-            if len(prior_parent) == 1 and not later_parent:
-                matched = prior_parent[0]
-            elif len(prior_parent) > 1 or (prior_parent and later_parent):
-                if relevant(index, parent_candidates):
-                    quality["ambiguous_results"] += 1
-                continue
-            elif later_parent:
-                if relevant(index, later_parent):
-                    quality["before_call_results"] += 1
-                continue
-        tool_matched: int | None = None
-        if matched is None:
-            tool_use = event.data.get("tool_use_id")
-            if isinstance(tool_use, str) and tool_use:
-                candidates = calls_by_tool_use.get(tool_use, [])
-                prior = [item for item in candidates if item < index]
-                later = [item for item in candidates if item >= index]
-                if len(prior) == 1 and not later:
-                    tool_matched = prior[0]
-                elif len(prior) > 1 or (prior and later):
-                    if relevant(index, candidates):
-                        quality["ambiguous_tool_use_results"] += 1
-                    continue
-                elif later:
-                    if relevant(index, later):
-                        quality["before_call_results"] += 1
-                    continue
-            if tool_matched is not None:
-                matched = tool_matched
-        else:
-            tool_use = event.data.get("tool_use_id")
-            if isinstance(tool_use, str) and tool_use:
-                candidates = [item for item in calls_by_tool_use.get(tool_use, []) if item < index]
-                if len(candidates) != 1 or candidates[0] != matched:
-                    if relevant(index, [matched, *candidates]):
-                        quality["ambiguous_results"] += 1
-                    continue
-        if matched is None:
-            if relevant(index):
-                quality["orphan_results"] += 1
-            continue
-        if float(event.timestamp) < float(events[matched].timestamp):
-            if relevant(index, [matched]):
-                quality["before_call_results"] += 1
-            continue
-        if matched not in scope:
-            if index in scope:
-                quality["results_for_out_of_window_calls"] += 1
-            continue
-        if index not in scope:
-            quality["boundary_context_results"] += 1
-            if outcomes.get(matched) == "result_unobserved":
-                outcomes[matched] = (
-                    "boundary_context_error"
-                    if event.event_type == EventType.ERROR
-                    else "boundary_context_result"
-                )
-            continue
-        matched_results[matched] += 1
-        if matched_results[matched] > 1:
-            outcomes[matched] = "ambiguous_result"
-            if matched in scope:
-                quality["multiple_results"] += 1
-        elif event.event_type == EventType.ERROR:
-            outcomes[matched] = "recorded_error"
-        else:
-            outcomes[matched] = "recorded_result"
-    quality["missing_results"] = sum(
-        1 for call_index, outcome in outcomes.items()
-        if call_index in scope and outcome == "result_unobserved"
-    )
-    quality["duplicate_call_ids"] = sum(
-        len([item for item in indices if item in scope])
-        for indices in calls_by_id.values()
-        if len(indices) > 1 and any(item in scope for item in indices)
-    )
-    return outcomes, quality
+    result = correlate_tool_events(events, in_scope_indices)
+    return result.call_outcomes, result.quality
 
 
 def _alias_map(prefix: str, values: Iterable[str]) -> dict[str, str]:
@@ -1179,7 +1129,9 @@ def _scan_snapshot(
                 metrics["event_errors"] += 1
                 metrics["error_event_keys"].add((scope_key, event_index))
                 metrics["error_evidence_refs"].append(session_ref)
-            if redact_data(event.data) != event.data or contains_redaction_marker(event.data):
+            # A read's content hash looks like a hex token to the redactor.
+            signal_data, _ = pop_tool_result_read_sha256(event.event_type, event.data)
+            if redact_data(signal_data) != signal_data or contains_redaction_marker(signal_data):
                 metrics["secret_redaction_signals"] += 1
             for group in _EXPLICIT_SIGNAL_NAMES:
                 if _explicit_signal(event, group):
@@ -2004,16 +1956,18 @@ def _atomic_write_private(path_value: str | Path, data: bytes) -> None:
     if path.name in {"", ".", ".."}:
         raise ComplianceReportError("--output must name a file")
     parent = path.parent
-    for candidate in (parent, *parent.parents):
-        if candidate.is_symlink():
-            raise ComplianceReportError("refusing a symlinked output path")
+    if has_untrusted_symlink(parent) or _has_reparse_point_in_path(parent):
+        raise ComplianceReportError("refusing a symlinked output path")
     try:
         parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ComplianceReportError("output directory could not be created") from exc
-    if parent.is_symlink() or not parent.is_dir():
+    if (
+        has_untrusted_symlink(parent) or _has_reparse_point_in_path(parent)
+        or not parent.is_dir()
+    ):
         raise ComplianceReportError("output directory is not a safe directory")
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if _is_link(path) or (path.exists() and not path.is_file()):
         raise ComplianceReportError("output must be a non-symlinked regular file")
     temporary_name = ""
     try:
@@ -2025,7 +1979,7 @@ def _atomic_write_private(path_value: str | Path, data: bytes) -> None:
             temporary.write(data)
             temporary.flush()
             os.fsync(temporary.fileno())
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+        if _is_link(path) or (path.exists() and not path.is_file()):
             raise ComplianceReportError("output target changed during the write")
         os.replace(temporary_name, path)
         temporary_name = ""

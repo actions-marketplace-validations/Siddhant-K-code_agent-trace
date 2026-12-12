@@ -17,9 +17,16 @@ from pathlib import Path
 from typing import TextIO
 
 from .cost import estimate_cost
-from .event_data import require_object_event_data
+from .event_data import (
+    object_field,
+    require_object_event_data,
+    require_usable_timestamps,
+    str_field,
+)
 from .explain import explain_session
-from .models import EventType, TraceEvent
+from .inert import inert
+from .models import EventType, TraceEvent, usable_number, usable_time
+from .session_outcome import final_session_end, final_session_end_index
 from .store import TraceStore
 
 
@@ -57,6 +64,10 @@ class PostmortemReport:
     crash_reason: str = ""
     crash_detail: str = ""
     recovery_context: str = ""
+    # The lines of recovery_context as analyze_session made them. A line
+    # break in a value stays inside its line, so format_postmortem shows it
+    # as an escape instead of a new line.
+    recovery_lines: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -124,7 +135,7 @@ def _detect_agents_md_violations(
     for event in events:
         if event.event_type != EventType.TOOL_CALL:
             continue
-        args = event.data.get("arguments", {}) or {}
+        args = object_field(event.data, "arguments", {}) or {}
         cmd = str(args.get("command", "")).strip().lower()
         if not cmd:
             continue
@@ -175,12 +186,20 @@ def heartbeat_path(store: TraceStore, session_id: str) -> Path:
     return store._session_dir(session_id) / HEARTBEAT_FILE
 
 
-def write_heartbeat(store: TraceStore, session_id: str) -> None:
-    """Touch the session heartbeat file with lightweight JSON metadata."""
+def write_heartbeat(
+    store: TraceStore, session_id: str, agent_pid: int | None = None,
+) -> None:
+    """Touch the session heartbeat file with lightweight JSON metadata.
+
+    ``agent_pid`` is the PID watch signals, or null when it has none. The
+    VS Code extension reads it to refuse a pause that would do nothing.
+    """
     path = heartbeat_path(store, session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"session_id": session_id, "updated_at": time.time()}
-    path.write_text(json.dumps(payload, separators=(",", ":")))
+    payload = {"session_id": session_id, "updated_at": time.time(), "agent_pid": agent_pid}
+    path.write_text(
+        json.dumps(payload, separators=(",", ":")), encoding="utf-8", newline="\n"
+    )
 
 
 def clear_heartbeat(store: TraceStore, session_id: str) -> None:
@@ -192,24 +211,31 @@ def clear_heartbeat(store: TraceStore, session_id: str) -> None:
 
 
 def _has_clean_session_end(events: list[TraceEvent]) -> bool:
-    for event in reversed(events):
-        if event.event_type == EventType.SESSION_END:
-            exit_code = event.data.get("exit_code")
-            return exit_code in (None, 0)
-    return False
+    end = final_session_end(events)
+    return end is not None and end.data.get("exit_code") in (None, 0)
 
 
 def _session_exit_code(events: list[TraceEvent]) -> int | None:
-    for event in reversed(events):
-        if event.event_type == EventType.SESSION_END:
-            raw = event.data.get("exit_code")
-            if raw is None:
-                return None
-            try:
-                return int(raw)
-            except (TypeError, ValueError):
-                return None
-    return None
+    end = final_session_end(events)
+    if end is None:
+        return None
+    raw = end.data.get("exit_code")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _last_event_at(events: list[TraceEvent], started_at: object) -> float:
+    """Return the last event time, or the start time when there are no events.
+
+    A start time that is not usable gives 0.0, as if it were missing.
+    """
+    if events:
+        return events[-1].timestamp
+    return started_at if usable_time(started_at) is not None else 0.0
 
 
 def _event_text(events: list[TraceEvent], limit: int = 20) -> str:
@@ -231,7 +257,7 @@ def _last_action(events: list[TraceEvent]) -> str:
 def _describe_event(event: TraceEvent) -> str:
     if event.event_type == EventType.TOOL_CALL:
         name = event.data.get("tool_name", "?")
-        args = event.data.get("arguments", {}) or {}
+        args = object_field(event.data, "arguments", {}) or {}
         target = (
             args.get("command")
             or args.get("file_path")
@@ -293,8 +319,8 @@ def detect_crash(
 ) -> CrashInfo | None:
     """Detect a crashed or stale session without mutating the store.
 
-    Raises NonObjectEventDataError when the last session_end event's data is
-    not an object; ``name_session`` adds the session ID to that error.
+    Raises NonObjectEventDataError when the final session_end event's data
+    is not an object; ``name_session`` adds the session ID to that error.
     """
     current_time = time.time() if now is None else now
     try:
@@ -312,7 +338,7 @@ def detect_crash(
     if exit_code not in (None, 0):
         reason, detail = _classify_crash(events, exit_code=exit_code)
     else:
-        if meta.ended_at or _has_clean_session_end(events):
+        if usable_time(meta.ended_at) or _has_clean_session_end(events):
             return None
         hb_path = heartbeat_path(store, session_id)
         if not hb_path.exists():
@@ -327,7 +353,7 @@ def detect_crash(
             detail=detail,
             stale_seconds=stale_seconds,
             last_event_type=events[-1].event_type.value if events else "",
-            last_event_at=events[-1].timestamp if events else meta.started_at,
+            last_event_at=_last_event_at(events, meta.started_at),
         )
 
     return CrashInfo(
@@ -336,7 +362,7 @@ def detect_crash(
         detail=detail,
         exit_code=exit_code,
         last_event_type=events[-1].event_type.value if events else "",
-        last_event_at=events[-1].timestamp if events else meta.started_at,
+        last_event_at=_last_event_at(events, meta.started_at),
     )
 
 
@@ -384,8 +410,8 @@ def _build_timeline(
             entries.append(TimelineEntry(offset, f'User: "{prompt}"'))
 
         elif event.event_type == EventType.TOOL_CALL:
-            name = event.data.get("tool_name", "?")
-            args = event.data.get("arguments", {}) or {}
+            name = str_field(event.data, "tool_name", "?")
+            args = object_field(event.data, "arguments", {}) or {}
             if name.lower() == "bash":
                 cmd = str(args.get("command", "")).strip()
                 is_retry = cmd in seen_commands
@@ -467,7 +493,7 @@ def _file_write_summary(events: list[TraceEvent]) -> list[str]:
             name = str(event.data.get("tool_name", "")).lower()
             if name not in ("write", "edit", "create", "str_replace"):
                 continue
-            args = event.data.get("arguments", {}) or {}
+            args = object_field(event.data, "arguments", {}) or {}
             path = str(args.get("file_path") or args.get("path") or "")
             if path and path not in paths:
                 paths.append(path)
@@ -490,7 +516,9 @@ def _build_recovery_context(
     session_id: str,
     events: list[TraceEvent],
     crash: CrashInfo | None,
-) -> str:
+) -> list[str]:
+    """Return the recovery context, one line per item. A value from the
+    trace stays inside its line, even when it holds a line break."""
     reason = crash.reason if crash else "failure"
     detail = crash.detail if crash else "See the root cause and timeline above."
     last_action = _last_action(events)
@@ -514,7 +542,7 @@ def _build_recovery_context(
         "Resume by inspecting the files above, checking for partial writes, "
         "then continue from the last recorded action."
     )
-    return "\n".join(lines)
+    return lines
 
 
 def write_crash_postmortem(
@@ -550,7 +578,7 @@ def write_crash_postmortem(
     ])
     for rec in report.recommendations:
         lines.append(f"- {rec}")
-    path.write_text("\n".join(lines) + "\n")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return path
 
 
@@ -582,7 +610,7 @@ def _last_index(events: list[TraceEvent], event_types) -> int | None:
 
 def crash_data_indexes(events: list[TraceEvent]) -> list[int]:
     """Return the indexes of the events whose data detect_crash reads."""
-    index = _last_index(events, (EventType.SESSION_END,))
+    index = final_session_end_index([event.event_type for event in events])
     return [] if index is None else [index]
 
 
@@ -645,7 +673,7 @@ def analyze_session(
     crash = detect_crash(store, session_id, stale_after_seconds=stale_after_seconds)
 
     base_ts = events[0].timestamp if events else meta.started_at
-    total_seconds = meta.total_duration_ms / 1000 if meta.total_duration_ms else 0.0
+    total_seconds = (usable_number(meta.total_duration_ms) or 0.0) / 1000
     if not total_seconds and events:
         total_seconds = max(0.0, events[-1].timestamp - base_ts)
     failed = crash is not None or any(p.failed for p in explain.phases)
@@ -709,7 +737,7 @@ def analyze_session(
         "root_cause": root_cause_desc,
         "retry_count": retry_count,
     })
-    recovery_context = _build_recovery_context(session_id, events, crash) if failed else ""
+    recovery_lines = _build_recovery_context(session_id, events, crash) if failed else []
 
     return PostmortemReport(
         session_id=session_id,
@@ -726,7 +754,8 @@ def analyze_session(
         agents_md_violations=violations,
         crash_reason=crash.reason if crash else "",
         crash_detail=crash.detail if crash else "",
-        recovery_context=recovery_context,
+        recovery_context="\n".join(recovery_lines),
+        recovery_lines=recovery_lines,
     )
 
 
@@ -741,12 +770,26 @@ def _fmt_offset(seconds: float) -> str:
 
 
 def format_postmortem(report: PostmortemReport, out: TextIO = sys.stdout) -> None:
+    """Write the postmortem to *out*.
+
+    Each value from the trace or AGENTS.md goes through inert(), so an
+    escape code or a line break in it shows as text. In free text, such as
+    the root cause or a recommendation, each run of whitespace becomes one
+    space first. The recovery context goes through inert() one line at a
+    time, as _build_recovery_context made the lines, so a line break in a
+    value there cannot start a line of its own. When recovery_context does
+    not match recovery_lines, for example because a caller set it, only an
+    LF in it starts a line. One LF at its end adds no blank line, and one
+    CR at the end of each line is dropped, so LF and CRLF text print the
+    same. Any other CR shows as an escape.
+    """
     w = out.write
     w(f"\nPOSTMORTEM: Session {report.session_id}\n")
-    w(f"Status:     {report.status_summary}\n")
-    w(f"Root cause: {report.root_cause}\n\n")
+    w(f"Status:     {inert(' '.join(report.status_summary.split()))}\n")
+    w(f"Root cause: {inert(' '.join(report.root_cause.split()))}\n\n")
     if report.crash_reason:
-        w(f"Crash:      {report.crash_reason} — {report.crash_detail}\n\n")
+        detail = inert(" ".join(report.crash_detail.split()))
+        w(f"Crash:      {inert(report.crash_reason)} — {detail}\n\n")
 
     w("Timeline:\n")
     for entry in report.timeline:
@@ -758,7 +801,7 @@ def format_postmortem(report: PostmortemReport, out: TextIO = sys.stdout) -> Non
             suffix = "  ← retry"
         elif entry.is_failure:
             suffix = "  ← failure"
-        w(f"  {ts:>6}  {entry.description}{suffix}\n")
+        w(f"  {ts:>6}  {inert(entry.description)}{suffix}\n")
 
     w("\n")
 
@@ -771,21 +814,33 @@ def format_postmortem(report: PostmortemReport, out: TextIO = sys.stdout) -> Non
     if report.agents_md_violations:
         w("\nAGENTS.md violations:\n")
         for v in report.agents_md_violations:
-            w(f"  - {v}\n")
+            w(f"  - {inert(v)}\n")
 
     if report.recovery_context:
+        lines = report.recovery_lines
+        if "\n".join(lines) != report.recovery_context:
+            lines = [
+                line.removesuffix("\r")
+                for line in report.recovery_context.removesuffix("\n").split("\n")
+            ]
         w("\nRecovery context:\n")
-        for line in report.recovery_context.splitlines():
-            w(f"  {line}\n" if line else "\n")
+        for line in lines:
+            w(f"  {inert(line)}\n" if line else "\n")
 
     w("\nRecommendations:\n")
     for i, rec in enumerate(report.recommendations, 1):
-        w(f"  {i}. {rec}\n")
+        w(f"  {i}. {inert(' '.join(rec.split()))}\n")
 
     w("\n")
 
 
 def format_crash_list(crashes: list[CrashInfo], out: TextIO = sys.stdout) -> None:
+    """Write the crashed sessions to *out*.
+
+    The reason and the detail go through inert(), so an escape code in them
+    shows as text. In the detail, each run of whitespace becomes one space
+    first.
+    """
     w = out.write
     if not crashes:
         w("No crashed sessions found.\n")
@@ -797,8 +852,8 @@ def format_crash_list(crashes: list[CrashInfo], out: TextIO = sys.stdout) -> Non
     for crash in crashes:
         stale = f"{crash.stale_seconds:.0f}s" if crash.stale_seconds else "-"
         w(
-            f"{crash.session_id:<18} {crash.reason:<22} {stale:>8}  "
-            f"{crash.detail[:70]}\n"
+            f"{crash.session_id:<18} {inert(crash.reason):<22} {stale:>8}  "
+            f"{inert(' '.join(crash.detail.split())[:70])}\n"
         )
     w("\n")
 
@@ -907,6 +962,7 @@ def cmd_postmortem(args: argparse.Namespace) -> int:
     require_object_event_data(
         events, indexes=postmortem_data_indexes(events, crashed=crash is not None)
     )
+    require_usable_timestamps(events)
 
     agents_md = getattr(args, "agents_md", "AGENTS.md")
     report = analyze_session(

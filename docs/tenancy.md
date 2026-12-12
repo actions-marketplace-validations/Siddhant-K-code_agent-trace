@@ -25,10 +25,13 @@ python my_agent.py
 `events.ndjson`. The session value is authoritative: agent-strace rejects an
 event with a different tenant and refuses to move an already-tagged session to
 another tenant. When `watch` tags events already written to the active session,
-it atomically rewrites the file and rebuilds the SHA-256 event chain. The
-pre-change and post-change terminal hashes are recorded in
-`.agent-traces/tenant-audit.ndjson`. A small durable intent journal is used so
-an interrupted metadata/event transition can roll forward on restart.
+it atomically rewrites the file and rebuilds the SHA-256 event chain. A bare
+`NaN`, `Infinity` or `-Infinity` token that an older version stored stays as it
+is in the rewrite. The pre-change and post-change terminal hashes are recorded
+in `.agent-traces/tenant-audit.ndjson`. A small durable intent journal is used
+so an interrupted metadata/event transition can roll forward on restart. A
+`watch` already running on the session keeps reading after the rewrite and does
+not check the rewritten events again.
 
 New session and workspace IDs accepted by capture and collector entry points
 use a strict 1–128 character ASCII format (`A-Z`, `a-z`, digits, `.`, `_`, and
@@ -47,8 +50,8 @@ untagged tree, unlink the relationship, tag both sessions, and then relink it
 as one coordinated migration.
 
 Use stable opaque customer identifiers rather than names, emails, or other
-personal data. Tenant IDs must be 256 characters or fewer and cannot contain
-control characters.
+personal data. Tenant IDs must be strings, 256 characters or fewer, and cannot
+contain control characters.
 
 ## Scoped queries and cost attribution
 
@@ -147,6 +150,11 @@ session covered by an erasure tombstone or a pending tenant journal, ignores
 `AGENT_STRACE_TENANT_ID`, and skips event streams with more than one tenant ID.
 See [`backfill-meta`](commands.md#backfill-meta).
 
+Tenant administration also stops with "corrupt session in tenant store: <id>"
+when that session's `started_at` is not a usable time, or its `meta.json` has no
+`tenant_id` but its events carry one. `tenant delete` deletes nothing in either
+case. See [`tenant`](commands.md#tenant) for the fix.
+
 ## Isolation and hosted collectors
 
 Tenant tags scope agent-strace queries; they do not replace operating-system
@@ -164,5 +172,11 @@ authorization decision. Within an authorized organization, `tenant_id` can be
 used as the customer-level tag.
 
 OTLP and live `--stream-otlp` exports attach `tenant_id` to every generated
-span and the OTLP resource. Configure equivalent access controls and retention
-at the observability backend.
+span and the OTLP resource. `export --format otlp`, `otlp-genai` and `temporal`
+refuse a session whose `meta.json` `tenant_id` the store would refuse. So does
+the dashboard OTLP download. See
+[Sessions with unusable event timestamps](commands.md#sessions-with-unusable-event-timestamps).
+`watch --stream-otlp` takes a session's tenant from the first of its events in
+a batch that has one. If the store would refuse that tenant, watch does not
+send those events and prints a `Could not convert` line.
+Configure equivalent access controls and retention at the observability backend.

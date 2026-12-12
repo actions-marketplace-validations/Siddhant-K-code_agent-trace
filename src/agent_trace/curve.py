@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import argparse
 import csv
-import io
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TextIO
 
+from .models import usable_text, usable_time
 from .store import TraceStore
 
 
@@ -62,7 +62,7 @@ SWEET_SPOTS: dict[str, float] = {
 
 def classify_session(agent_name: str, command: str) -> str:
     """Return the task type label for a session based on its name/command."""
-    text = (agent_name + " " + command).lower()
+    text = (usable_text(agent_name) + " " + usable_text(command)).lower()
     for task_type, keywords in TASK_CLASSIFIERS:
         if any(kw in text for kw in keywords):
             return task_type
@@ -154,7 +154,11 @@ def analyse_curve(
 
         type_costs.setdefault(task_type, []).append(cost)
 
-        ts = meta.started_at
+        # A start that is not a usable time still counts the session, but
+        # takes no part in the days analysed.
+        ts = usable_time(meta.started_at)
+        if ts is None:
+            continue
         if earliest_ts is None or ts < earliest_ts:
             earliest_ts = ts
         if latest_ts is None or ts > latest_ts:
@@ -255,7 +259,7 @@ def format_curve(report: CurveReport, out: TextIO = sys.stdout) -> None:
     w(f"{sep}\n")
 
     if report.savings_breakdown:
-        w(f"\nPotential monthly savings if you stop delegating:\n")
+        w("\nPotential monthly savings if you stop delegating:\n")
         for task_type, saving in report.savings_breakdown[:5]:
             w(f"  - {task_type:<22}  ${saving:.2f}/month\n")
         w(f"  {'Total:':<24}  ${report.potential_monthly_savings:.2f}/month\n")

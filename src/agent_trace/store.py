@@ -25,17 +25,31 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import sys
-import tempfile
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
-from .models import EventType, SessionMeta, TraceEvent
+from .fileutil import fsync_directory as _fsync_directory
+from .fileutil import lock_descriptor as _lock_descriptor
+from .fileutil import split_lf_lines as _split_lf_lines
+from .fileutil import unlock_descriptor as _unlock_descriptor
+from .fileutil import write_atomic as _write_atomic
+from .models import (
+    MAX_EVENT_DEPTH,
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    event_nests_too_deep,
+    usable_time,
+)
 from .redact import redact_data_with_status, redaction_enabled
 
 DEFAULT_TRACE_DIR = ".agent-traces"
@@ -79,14 +93,16 @@ def _has_control_character(value: str) -> bool:
     return any(unicodedata.category(char) == "Cc" for char in value)
 
 
-def validate_tenant_id(tenant_id: str) -> str:
+def validate_tenant_id(tenant_id: object) -> str:
     """Return a normalised tenant ID or raise ``ValueError``.
 
     Tenant IDs are data tags rather than paths, but rejecting control
     characters prevents terminal/log injection and a modest length limit
     keeps exported attributes bounded.
     """
-    value = str(tenant_id).strip()
+    if not isinstance(tenant_id, str):
+        raise ValueError("tenant ID must be a string")
+    value = tenant_id.strip()
     if not value:
         raise ValueError("tenant ID cannot be empty")
     if len(value) > 256:
@@ -94,6 +110,15 @@ def validate_tenant_id(tenant_id: str) -> str:
     if _has_control_character(value):
         raise ValueError("tenant ID cannot contain control characters")
     return value
+
+
+def validate_optional_tenant_id(tenant_id: object) -> str:
+    """Return an empty or normalised tenant ID, rejecting non-strings."""
+    if not isinstance(tenant_id, str):
+        raise ValueError("tenant ID must be a string")
+    if tenant_id == "":
+        return ""
+    return validate_tenant_id(tenant_id)
 
 
 def validate_session_id(session_id: str) -> str:
@@ -125,6 +150,29 @@ def validate_stored_id(value: str, kind: str = "stored identifier") -> str:
     return value
 
 
+class InvalidSessionIDError(ValueError):
+    """A session ID or prefix cannot name a session directory.
+
+    It is empty, ``.`` or ``..``, or holds ``/``, ``\\`` or a control
+    character. The message shows the value with repr(), so a control
+    character never reaches a terminal. It is a ValueError, and the CLI
+    prints it the same way as AmbiguousSessionPrefixError.
+    """
+
+    def __init__(self, value: str) -> None:
+        super().__init__(f"invalid session ID or prefix: {value!r}")
+        self.value = value
+
+
+def validate_session_argument(value: object) -> str:
+    """Return ``value`` as a session ID or prefix, or raise InvalidSessionIDError."""
+    value = str(value)
+    try:
+        return validate_stored_id(value, "stored session ID")
+    except ValueError:
+        raise InvalidSessionIDError(value) from None
+
+
 def validate_workspace_id(workspace_id: str) -> str:
     """Validate a workspace directory identifier."""
     value = str(workspace_id)
@@ -142,6 +190,54 @@ def _validate_meta_ids(meta: SessionMeta, *, strict_session: bool = False) -> No
         meta.parent_session_id = validate_stored_id(
             meta.parent_session_id, "stored parent session ID"
         )
+
+
+class CorruptSessionMetaError(ValueError):
+    """A session's meta.json cannot be read as its metadata.
+
+    It is a ValueError, so readers that skip or refuse corrupt sessions
+    handle it as before. The CLI and the collector print its message, which
+    names the session but no file content, instead of a traceback.
+    """
+
+    def __init__(self, session_id: str, reason: object) -> None:
+        super().__init__(f"session {session_id} has a corrupt meta.json: {reason}")
+        self.session_id = session_id
+        self.reason = str(reason)
+
+
+_AMBIGUOUS_NAMED = 5
+
+
+class AmbiguousSessionPrefixError(ValueError):
+    """A session ID prefix matches two or more sessions.
+
+    ``matches`` holds the matching IDs in sorted order. The message names at
+    most five of them. It is a ValueError, like CorruptSessionMetaError, and
+    the CLI and the collector print it the same way.
+    """
+
+    def __init__(self, prefix: str, matches: Iterable[str]) -> None:
+        self.prefix = prefix
+        self.matches = sorted(matches)
+        named = ", ".join(self.matches[:_AMBIGUOUS_NAMED])
+        more = len(self.matches) - _AMBIGUOUS_NAMED
+        if more > 0:
+            named += f" and {more} more"
+        super().__init__(
+            f"session ID prefix {prefix} matches {len(self.matches)} sessions: {named}"
+        )
+
+
+def _read_meta_file(path: Path, session_id: str) -> SessionMeta:
+    """Parse the meta.json at ``path``, or raise CorruptSessionMetaError.
+
+    A missing or unreadable file raises OSError, as before.
+    """
+    try:
+        return SessionMeta.from_json(path.read_text())
+    except ValueError as exc:
+        raise CorruptSessionMetaError(session_id, exc) from exc
 
 
 def _carry_parent_link(meta: SessionMeta, existing: SessionMeta) -> bool:
@@ -169,21 +265,217 @@ def _carry_parent_link(meta: SessionMeta, existing: SessionMeta) -> bool:
     return changed
 
 
-def _lock_file(file_obj) -> None:
-    """Best-effort exclusive lock shared by event append and tenant tagging."""
+def _depth_below(parent_depth: object) -> int:
+    """Return the depth of a child of a session at ``parent_depth``.
+
+    Stored meta can hold any JSON value as its depth. One that is not a
+    non-negative integer counts as 0.
+    """
+    if not isinstance(parent_depth, int) or isinstance(parent_depth, bool) or parent_depth < 0:
+        parent_depth = 0
+    return parent_depth + 1
+
+
+def _newest_first_key(meta: SessionMeta) -> tuple[float, str]:
+    """Sort key for listing sessions newest first.
+
+    Stored meta can hold any JSON value as its started_at. One that is not a
+    usable time sorts as 0, so it lists last instead of breaking the sort.
+    """
+    started = usable_time(meta.started_at)
+    return (0.0 if started is None else started, meta.session_id)
+
+
+class RefusedSessionError(ValueError):
+    """The store refuses to read a session.
+
+    The message names the session by its directory ID. It never holds an ID or
+    a value from the session's files, which may belong to another session or
+    tenant. ``reason`` is the message without the session, for a caller that
+    names the session itself.
+    """
+
+    def __init__(self, session_id: str, reason: str) -> None:
+        super().__init__(f"cannot read session {session_id}: {reason}")
+        self.session_id = session_id
+        self.reason = reason
+
+
+class SessionMismatchError(RefusedSessionError):
+    """An event names another session or another tenant."""
+
+
+class UnreadableEventLineError(RefusedSessionError):
+    """A line of events.ndjson is not an event the store can read."""
+
+
+def refusal_reason(exc: BaseException) -> str:
+    """Return the message of ``exc``, without the session if it is a refusal."""
+    if isinstance(exc, CorruptSessionMetaError):
+        return f"corrupt meta.json: {exc.reason}"
+    if isinstance(exc, RefusedSessionError):
+        return exc.reason
+    return str(exc)
+
+
+_EVENT_TYPE_VALUES = frozenset(event_type.value for event_type in EventType)
+
+
+def _json_type_phrase(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    return "an array"
+
+
+# Text decoded with errors="surrogateescape" holds each byte that is not UTF-8
+# as one code point from U+DC80 to U+DCFF. Strict UTF-8 never decodes to those
+# code points, and a JSON escape such as \udcff stays six ASCII characters.
+_NOT_UTF8 = re.compile("[\udc80-\udcff]")
+
+
+def is_not_utf8(text: str) -> bool:
+    """Return whether text decoded with errors="surrogateescape" was not UTF-8."""
+    return not text.isascii() and _NOT_UTF8.search(text) is not None
+
+
+def refuse_lines_not_utf8(session_id: str, text: str) -> None:
+    """Raise UnreadableEventLineError when a line of events.ndjson is not UTF-8.
+
+    For code that reads events.ndjson without load_events. ``text`` is the file
+    decoded with errors="surrogateescape". The message is the one load_events
+    gives when no event names another session or tenant.
+    """
+    if not is_not_utf8(text):
+        return
+    unreadable = []
+    for line_number, line in _event_lines(text.replace("\r\n", "\n").replace("\r", "\n")):
+        _record, problem = _read_event_record(line)
+        if problem:
+            unreadable.append((line_number, problem))
+    raise UnreadableEventLineError(session_id, _unreadable_lines_reason(unreadable))
+
+
+def _event_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield the number and text of each line load_events reads.
+
+    ``text`` has LF line endings. Empty lines, and blank lines at the start
+    and the end, are skipped.
+    """
+    # Leading blank lines are stripped below but still count as lines.
+    line_number = text.count("\n", 0, len(text) - len(text.lstrip()))
+    for line in _split_lf_lines(text.strip()):
+        line_number += 1
+        if line:
+            yield line_number, line
+
+
+def _read_event_record(line: str) -> tuple[dict, str]:
+    """Return the decoded event line, or a phrase that says why it is unreadable.
+
+    The phrase never quotes the line, its event_type or the decoder message.
+    """
+    # json.loads accepts the code points that stand for bytes that are not UTF-8.
+    if is_not_utf8(line):
+        return {}, "is not valid UTF-8"
     try:
-        import fcntl
-        fcntl.flock(file_obj.fileno(), fcntl.LOCK_EX)
-    except (ImportError, OSError):
-        pass
+        record = json.loads(line)
+    except RecursionError:
+        return {}, "is nested too deeply"
+    except json.JSONDecodeError:
+        return {}, "is not valid JSON"
+    except ValueError:
+        # json.loads raises a plain ValueError for an integer with more
+        # digits than int() accepts.
+        return {}, "has a number with too many digits"
+    # Parsed, but deeper than to_json and the exporters can recurse.
+    if event_nests_too_deep(record):
+        return {}, "is nested too deeply"
+    if not isinstance(record, dict):
+        return {}, f"is {_json_type_phrase(record)}, not an object"
+    if "event_type" not in record:
+        return {}, "has no event_type"
+    event_type = record["event_type"]
+    if not isinstance(event_type, str) or event_type not in _EVENT_TYPE_VALUES:
+        return {}, "has an unknown event_type"
+    return record, ""
+
+
+def _unreadable_lines_reason(unreadable: list[tuple[int, str]]) -> str:
+    line_number, problem = unreadable[0]
+    reason = f"line {line_number} of events.ndjson {problem}"
+    others = len(unreadable) - 1
+    if others == 1:
+        reason += "; 1 more line is unreadable"
+    elif others:
+        reason += f"; {others} more lines are unreadable"
+    return reason
+
+
+def _refuse_non_finite_timestamp(event: TraceEvent) -> None:
+    """Raise ValueError when the event timestamp is a NaN or infinite float.
+
+    to_json would write it as null, which readers do not take as a time.
+    """
+    if isinstance(event.timestamp, float) and not math.isfinite(event.timestamp):
+        raise ValueError("event timestamp must be a finite number")
+
+
+_PUBLISH_MARKER = ".publish.json"
+
+
+def _discard_interrupted_publish(meta_path: Path, events_path: Path, marker_path: Path) -> bool:
+    """Undo what a killed ``publish_session`` left; return False if other data is there.
+
+    The caller holds the store lock. The marker records the size and digest
+    of the event stream that call wrote. A stream that differs holds events
+    a hook appended since, and is left as it is, marker included.
+    """
+    if not meta_path.exists():
+        try:
+            record = json.loads(marker_path.read_text(encoding="utf-8"))
+            size, digest = record["events_bytes"], record["events_sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if events_path.exists() and events_path.stat().st_size:
+            if events_path.stat().st_size != size:
+                return False
+            if hashlib.sha256(events_path.read_bytes()).hexdigest() != digest:
+                return False
+            os.truncate(events_path, 0)
+    # With meta.json in place, the call that left the marker wrote the session whole.
+    with contextlib.suppress(OSError):
+        marker_path.unlink()
+    return True
+
+
+def _refuse_unwritable_event(event: TraceEvent) -> None:
+    """Raise ValueError for an event the store would write but not read back.
+
+    The depth is checked before redaction, which recurses too.
+    """
+    _refuse_non_finite_timestamp(event)
+    if event.nests_too_deep():
+        raise ValueError(f"event nests more than {MAX_EVENT_DEPTH} levels")
+
+
+def _lock_file(file_obj) -> None:
+    """Exclusive lock shared by event append and tenant tagging.
+
+    Uses ``flock`` on POSIX and ``msvcrt.locking`` on Windows (see
+    ``fileutil.lock_descriptor``). Filesystems that cannot lock fall back to
+    running unlocked.
+    """
+    _lock_descriptor(file_obj.fileno(), description=getattr(file_obj, "name", "file"))
 
 
 def _unlock_file(file_obj) -> None:
-    try:
-        import fcntl
-        fcntl.flock(file_obj.fileno(), fcntl.LOCK_UN)
-    except (ImportError, OSError):
-        pass
+    _unlock_descriptor(file_obj.fileno())
 
 
 _GITIGNORE_NAME = ".gitignore"
@@ -224,7 +516,7 @@ def ensure_trace_dir_gitignore(directory: str | Path) -> None:
     except OSError:
         return
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as gitignore:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as gitignore:
             gitignore.write(_GITIGNORE_CONTENT)
     except OSError:
         # Do not leave an empty file that would block a later retry.
@@ -252,52 +544,6 @@ def _store_write_lock(base_dir: Path, storage_root: Path | None = None):
             _unlock_file(lock_file)
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    """Write text to a sibling temporary file and atomically replace path."""
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError(f"refusing symlinked atomic write path: {path.name}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_name = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            delete=False,
-        ) as temporary:
-            temporary_name = temporary.name
-            temporary.write(text)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        if path.exists():
-            os.chmod(temporary_name, path.stat().st_mode)
-        os.replace(temporary_name, path)
-        temporary_name = ""
-        _fsync_directory(path.parent)
-    finally:
-        if temporary_name:
-            try:
-                Path(temporary_name).unlink()
-            except OSError:
-                pass
-
-
-def _fsync_directory(path: Path) -> None:
-    """Best-effort directory fsync for durable rename/unlink operations."""
-    try:
-        descriptor = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(descriptor)
-    except OSError:
-        pass
-    finally:
-        os.close(descriptor)
-
-
 def _workspace_base(base_dir: str | Path, workspace_id: str) -> Path:
     """Return the workspace-scoped subdirectory path."""
     return Path(base_dir) / "workspaces" / validate_workspace_id(workspace_id)
@@ -311,8 +557,13 @@ class TraceStore:
         redact: bool | None = None,
         use_workspace_env: bool = True,
         allow_legacy_workspace_id: bool = False,
+        read_only: bool = False,
     ):
         """Create a TraceStore.
+
+        read_only=True skips the .gitignore setup and journal recovery done
+        at startup and makes every write operation raise PermissionError.
+        Pending journals are recovered by the next writable TraceStore.
 
         workspace_id scopes all reads/writes to a subdirectory:
           <base_dir>/workspaces/<workspace_id>/
@@ -343,6 +594,9 @@ class TraceStore:
         self.redact = redaction_enabled() if redact is None else redact
         self._erasure_audit_mtime_ns = -1
         self._erased_session_hashes: set[str] = set()
+        self.read_only = read_only
+        if read_only:
+            return
         ensure_trace_dir_gitignore(self.storage_root)
         self._recover_tag_journals()
         self._recover_delete_journals()
@@ -353,9 +607,12 @@ class TraceStore:
     def _redact_event(self, event: TraceEvent) -> None:
         if not self.redact:
             return
-        redacted_data, changed = redact_data_with_status(event.data)
+        from .read_context import pop_tool_result_read_sha256, restore_tool_result_read_sha256
+
+        clean_data, saved_sha256 = pop_tool_result_read_sha256(event.event_type, event.data)
+        redacted_data, changed = redact_data_with_status(clean_data)
         if changed:
-            event.data = redacted_data
+            event.data = restore_tool_result_read_sha256(redacted_data, saved_sha256)
             if not event.redacted:
                 self._warn_redacted("trace event")
             event.redacted = True
@@ -378,7 +635,7 @@ class TraceStore:
                 self._warn_redacted("session metadata")
 
     def _session_dir(self, session_id: str) -> Path:
-        session_id = validate_stored_id(session_id, "stored session ID")
+        session_id = validate_session_argument(session_id)
         candidate = self.base_dir / session_id
         if candidate.is_symlink():
             raise ValueError("refusing symlinked session directory")
@@ -423,7 +680,7 @@ class TraceStore:
 
     def checkpoint_path(self, session_id: str) -> Path:
         """Return a checkpoint path after rejecting symlink components."""
-        session_id = validate_stored_id(session_id, "stored session ID")
+        session_id = validate_session_argument(session_id)
         directory = self._auxiliary_dir("checkpoints", "checkpoint directory")
         candidate = directory / f"{session_id}.md"
         if candidate.is_symlink():
@@ -515,6 +772,8 @@ class TraceStore:
 
     def write_lock(self):
         """Return the store-wide write lock context manager."""
+        if self.read_only:
+            raise PermissionError("trace store is read-only")
         return _store_write_lock(self.base_dir, self.storage_root)
 
     def _session_was_erased(self, session_id: str) -> bool:
@@ -530,7 +789,7 @@ class TraceStore:
             if mtime_ns == self._erasure_audit_mtime_ns:
                 return digest in self._erased_session_hashes
             erased_hashes: set[str] = set()
-            for line in audit_path.read_text(encoding="utf-8").splitlines():
+            for line in _split_lf_lines(audit_path.read_text(encoding="utf-8")):
                 if not line:
                     continue
                 try:
@@ -553,7 +812,7 @@ class TraceStore:
         if path.is_symlink():
             raise ValueError("refusing symlinked tenant audit")
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in _split_lf_lines(path.read_text(encoding="utf-8")):
                 try:
                     if json.loads(line).get("operation_id") == operation_id:
                         return True
@@ -566,7 +825,7 @@ class TraceStore:
     def _append_tenant_audit(self, record: dict) -> Path:
         path = self._store_file("tenant-audit.ndjson", "tenant audit")
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as audit_file:
+        with open(path, "a", encoding="utf-8", newline="\n") as audit_file:
             audit_file.write(json.dumps(record, separators=(",", ":")) + "\n")
             audit_file.flush()
             os.fsync(audit_file.fileno())
@@ -582,12 +841,13 @@ class TraceStore:
         path = self._session_file(session_id, "events.ndjson", "event stream")
         meta_path = self._session_file(session_id, "meta.json", "session metadata")
         meta = self.load_meta(session_id)
+        meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
         if meta.tenant_id and meta.tenant_id != tenant_id:
             raise ValueError(
                 f"session {session_id} is already assigned to another tenant"
             )
         raw_text = path.read_text(encoding="utf-8") if path.exists() else ""
-        raw_lines = [line for line in raw_text.splitlines() if line]
+        raw_lines = [line for line in _split_lf_lines(raw_text) if line]
         tagged_lines: list[str] = []
         previous_line = ""
         for raw_line in raw_lines:
@@ -595,6 +855,7 @@ class TraceStore:
             if event.session_id and event.session_id != session_id:
                 raise ValueError("event session ID does not match its directory")
             event.session_id = session_id
+            event.tenant_id = validate_optional_tenant_id(event.tenant_id)
             if event.tenant_id and event.tenant_id != tenant_id:
                 raise ValueError(f"event {event.event_id} belongs to another tenant")
             event.tenant_id = tenant_id
@@ -602,7 +863,9 @@ class TraceStore:
                 hashlib.sha256(previous_line.encode()).hexdigest()
                 if previous_line else ""
             )
-            serialised = event.to_json()
+            # Keep the NaN, Infinity and -Infinity tokens older releases
+            # stored. Tagging changes only session_id, tenant_id and prev_hash.
+            serialised = event.to_json(allow_nan=True)
             tagged_lines.append(serialised)
             previous_line = serialised
         tagged_text = "\n".join(tagged_lines) + ("\n" if tagged_lines else "")
@@ -645,7 +908,7 @@ class TraceStore:
         journal_dir = self._journal_dir()
         if not journal_dir.exists() or journal_dir.is_symlink():
             return
-        with _store_write_lock(self.base_dir, self.storage_root):
+        with self.write_lock():
             for journal_path in sorted(journal_dir.glob("tag-*.json")):
                 if journal_path.is_symlink():
                     continue
@@ -664,7 +927,7 @@ class TraceStore:
             "tenant-deletions.ndjson", "tenant deletion audit"
         )
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in _split_lf_lines(path.read_text(encoding="utf-8")):
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError:
@@ -683,7 +946,7 @@ class TraceStore:
             "tenant-deletions.ndjson", "tenant deletion audit"
         )
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as audit_file:
+        with open(path, "a", encoding="utf-8", newline="\n") as audit_file:
             audit_file.write(json.dumps(record, separators=(",", ":")) + "\n")
             audit_file.flush()
             os.fsync(audit_file.fileno())
@@ -797,6 +1060,15 @@ class TraceStore:
                         pending.unlink()
                 except OSError:
                     continue
+            for session_id in deleted_ids:
+                if require_unambiguous and has_surviving_session(session_id):
+                    continue
+                run_start = root / f".run-start.{session_id.encode('utf-8').hex()}.json"
+                try:
+                    if not run_start.is_symlink():
+                        run_start.unlink(missing_ok=True)
+                except OSError:
+                    continue
 
         if self.base_dir != self.storage_root:
             cleanup(self.base_dir, require_unambiguous=False)
@@ -829,6 +1101,7 @@ class TraceStore:
             self.checkpoint_path(session_id)
             if session_dir.exists():
                 meta = self.load_meta(session_id)
+                meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
                 self._session_file(session_id, "events.ndjson", "event stream")
                 if meta.tenant_id != tenant_id:
                     raise ValueError(
@@ -861,6 +1134,7 @@ class TraceStore:
                 session_dir = self._session_dir(session_id)
                 if session_dir.exists():
                     meta = self.load_meta(session_id)
+                    meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
                     if meta.tenant_id != tenant_id:
                         raise ValueError(
                             "deletion journal tenant does not match session"
@@ -908,7 +1182,7 @@ class TraceStore:
         journal_dir = self._journal_dir()
         if not journal_dir.exists() or journal_dir.is_symlink():
             return
-        with _store_write_lock(self.base_dir, self.storage_root):
+        with self.write_lock():
             for journal_path in sorted(journal_dir.glob("delete-*.json")):
                 if journal_path.is_symlink():
                     continue
@@ -936,6 +1210,7 @@ class TraceStore:
             parent = self.load_meta(meta.parent_session_id)
         except FileNotFoundError as exc:
             raise ValueError("parent session must exist in the same scoped store") from exc
+        parent.tenant_id = validate_optional_tenant_id(parent.tenant_id)
         if parent.tenant_id == meta.tenant_id:
             return  # includes the explicit legacy untagged→untagged case
         if inherit and parent.tenant_id and not meta.tenant_id:
@@ -954,6 +1229,7 @@ class TraceStore:
                 raise ValueError(
                     "parent session must exist in the same scoped store"
                 ) from exc
+            parent.tenant_id = validate_optional_tenant_id(parent.tenant_id)
             if parent.tenant_id != tenant_id:
                 raise ValueError(
                     "tagging session would create a cross-tenant parent link"
@@ -961,10 +1237,26 @@ class TraceStore:
         for child in self.list_sessions():
             if child.parent_session_id != meta.session_id:
                 continue
+            child.tenant_id = validate_optional_tenant_id(child.tenant_id)
             if child.tenant_id != tenant_id:
                 raise ValueError(
                     "tagging session would create a cross-tenant child link"
                 )
+
+    def _stamp_new_meta(self, meta: SessionMeta) -> None:
+        """Give new metadata its workspace and tenant, then redact it.
+
+        The caller holds the write lock.
+        """
+        # Stamp workspace_id onto meta so it's visible in exports/reports
+        if self.workspace_id and not getattr(meta, "workspace_id", ""):
+            meta.workspace_id = self.workspace_id
+        meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        if meta.tenant_id == "":
+            meta.tenant_id = os.environ.get(_TENANT_ENV, "").strip()
+            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        self._enforce_parent_tenant(meta, inherit=True)
+        self._redact_meta(meta)
 
     def create_session(
         self,
@@ -980,19 +1272,11 @@ class TraceStore:
         With ``preserve_parent_link=True`` a parent link already stored for the
         session is kept when ``meta`` carries none.
         """
-        # Stamp workspace_id onto meta so it's visible in exports/reports
-        with _store_write_lock(self.base_dir, self.storage_root):
+        with self.write_lock():
             _validate_meta_ids(meta, strict_session=True)
             if self._session_was_erased(meta.session_id):
                 raise ValueError(f"session {meta.session_id} was erased and cannot be recreated")
-            if self.workspace_id and not getattr(meta, "workspace_id", ""):
-                meta.workspace_id = self.workspace_id
-            if not meta.tenant_id:
-                meta.tenant_id = os.environ.get(_TENANT_ENV, "").strip()
-            if meta.tenant_id:
-                meta.tenant_id = validate_tenant_id(meta.tenant_id)
-            self._enforce_parent_tenant(meta, inherit=True)
-            self._redact_meta(meta)
+            self._stamp_new_meta(meta)
             d = self._session_dir(meta.session_id)
             existing_meta_path = self._session_file(
                 meta.session_id, "meta.json", "session metadata"
@@ -1000,7 +1284,8 @@ class TraceStore:
             if existing_meta_path.exists():
                 if if_missing:
                     return None
-                existing = SessionMeta.from_json(existing_meta_path.read_text())
+                existing = _read_meta_file(existing_meta_path, meta.session_id)
+                existing.tenant_id = validate_optional_tenant_id(existing.tenant_id)
                 if existing.tenant_id and not meta.tenant_id:
                     meta.tenant_id = existing.tenant_id
                 elif existing.tenant_id != meta.tenant_id:
@@ -1011,10 +1296,13 @@ class TraceStore:
                     self._enforce_parent_tenant(meta, inherit=False)
                 if existing.parent_session_id != meta.parent_session_id:
                     raise ValueError("use update_meta to change a session parent")
+            # Serialized before the directory exists, so metadata that
+            # to_json refuses leaves no incomplete session directory behind.
+            text = meta.to_json()
             d.mkdir(parents=True, exist_ok=True)
             self._session_file(
                 meta.session_id, "meta.json", "session metadata"
-            ).write_text(meta.to_json())
+            ).write_text(text, encoding="utf-8", newline="\n")
             # create empty events file
             self._session_file(
                 meta.session_id, "events.ndjson", "event stream"
@@ -1022,6 +1310,7 @@ class TraceStore:
             return d
 
     def append_event(self, session_id: str, event: TraceEvent) -> None:
+        _refuse_unwritable_event(event)
         try:
             session_id = validate_session_id(session_id)
         except ValueError:
@@ -1033,6 +1322,7 @@ class TraceStore:
         if event.session_id and event.session_id != session_id:
             raise ValueError("event session ID does not match target session")
         event.session_id = session_id
+        event.tenant_id = validate_optional_tenant_id(event.tenant_id)
         # The only supported empty→tagged metadata transition is tag_session,
         # which atomically updates historical events and records hash evidence.
         if event.tenant_id:
@@ -1042,7 +1332,7 @@ class TraceStore:
             if not existing.tenant_id:
                 self.tag_session(session_id, event.tenant_id)
         f = self._session_file(session_id, "events.ndjson", "event stream")
-        with _store_write_lock(self.base_dir, self.storage_root):
+        with self.write_lock():
             if self._session_was_erased(session_id):
                 raise ValueError(f"session {session_id} was erased and cannot accept events")
             # Session metadata is authoritative.  This prevents a changed
@@ -1053,6 +1343,7 @@ class TraceStore:
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 meta = None
             if meta is not None:
+                meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
                 if meta.tenant_id:
                     if event.tenant_id and event.tenant_id != meta.tenant_id:
                         raise ValueError(
@@ -1060,20 +1351,197 @@ class TraceStore:
                             f"session tenant {meta.tenant_id!r}"
                         )
                     event.tenant_id = validate_tenant_id(meta.tenant_id)
-            elif event.tenant_id:
-                event.tenant_id = validate_tenant_id(event.tenant_id)
             self._redact_event(event)
             f.parent.mkdir(parents=True, exist_ok=True)
-            with open(f, "a+", encoding="utf-8") as fh:
+            # newline="\n" writes LF on every OS. It also turns off newline
+            # translation on read, so strip the "\r" that older Windows
+            # versions wrote: prev_hash covers the line without its ending.
+            # to_json writes ASCII, so errors= changes only the read.
+            with open(
+                f, "a+", encoding="utf-8", errors="surrogateescape", newline="\n"
+            ) as fh:
                 # Compute the hash and append while holding one lock so a
                 # concurrent tenant-tag operation cannot split the chain.
                 if not event.prev_hash:
                     fh.seek(0)
                     text = fh.read()
-                    last_line = text.rstrip("\n").rsplit("\n", 1)[-1] if text.strip() else ""
+                    refuse_lines_not_utf8(session_id, text)
+                    last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1] if text.strip() else ""
                     event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
                 fh.write(event.to_json() + "\n")
                 fh.flush()
+
+    def append_events(self, session_id: str, events: Iterable[TraceEvent]) -> None:
+        """Append events in order under one lock and one read of the stream.
+
+        Same checks, redaction, and hash chain as calling ``append_event`` for
+        each event.  Events that carry a tenant ID go through ``append_event``.
+        """
+        events = list(events)
+        if not events:
+            return
+        # Check the whole batch first. The tenant branch below writes the
+        # events one at a time.
+        for event in events:
+            _refuse_unwritable_event(event)
+        for event in events:
+            event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+        if any(event.tenant_id for event in events):
+            for event in events:
+                self.append_event(session_id, event)
+            return
+        try:
+            session_id = validate_session_id(session_id)
+        except ValueError:
+            session_id = validate_stored_id(session_id, "stored session ID")
+            if not self._session_file(
+                session_id, "meta.json", "session metadata"
+            ).exists():
+                raise
+        for event in events:
+            if event.session_id and event.session_id != session_id:
+                raise ValueError("event session ID does not match target session")
+        f = self._session_file(session_id, "events.ndjson", "event stream")
+        with self.write_lock():
+            if self._session_was_erased(session_id):
+                raise ValueError(f"session {session_id} was erased and cannot accept events")
+            try:
+                meta = self.load_meta(session_id)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                meta = None
+            tenant_id = (
+                validate_optional_tenant_id(meta.tenant_id)
+                if meta is not None else ""
+            )
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with open(
+                f, "a+", encoding="utf-8", errors="surrogateescape", newline="\n"
+            ) as fh:
+                fh.seek(0)
+                text = fh.read()
+                refuse_lines_not_utf8(session_id, text)
+                last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1] if text.strip() else ""
+                fh.write("".join(self._chained_lines(session_id, events, tenant_id, last_line)))
+                fh.flush()
+
+    def _chained_lines(
+        self, session_id: str, events: list[TraceEvent], tenant_id: str, last_line: str,
+    ) -> list[str]:
+        """Redact events and chain their hashes on from ``last_line``; return their lines."""
+        lines = []
+        for event in events:
+            event.session_id = session_id
+            if tenant_id:
+                event.tenant_id = tenant_id
+            self._redact_event(event)
+            if not event.prev_hash:
+                event.prev_hash = hashlib.sha256(last_line.encode()).hexdigest() if last_line else ""
+            last_line = event.to_json()
+            lines.append(last_line + "\n")
+        return lines
+
+    def publish_session(
+        self,
+        meta: SessionMeta,
+        events: Iterable[TraceEvent],
+        *,
+        aliases: Iterable[str] = (),
+    ) -> Path | None:
+        """Write a new session's metadata and events as one transaction.
+
+        The existence check, both writes and any cleanup hold one store lock,
+        and ``meta.json`` is written last, atomically, so no reader or retry
+        sees the session before its events are in place. When the session's
+        ``meta.json`` exists, its event stream already holds events (a hook
+        wrote them before the metadata), or a session is stored under one of
+        ``aliases`` (other IDs of the same session, such as the agent's full
+        session ID), nothing is written and None is returned. A session erased
+        under its ID or an alias raises ValueError naming the session ID: an
+        alias, which can hold text kept out of the metadata, is never printed.
+        A failed write removes only what this call wrote. A process killed
+        before ``meta.json`` is written leaves a marker, and the next call
+        removes the events that process wrote and writes the session, unless
+        the stream has changed since: then it holds a hook's events, and
+        nothing is written.
+        """
+        events = list(events)
+        for event in events:
+            _refuse_unwritable_event(event)
+            event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+        aliases = [alias for alias in aliases if alias]
+        with self.write_lock():
+            _validate_meta_ids(meta, strict_session=True)
+            session_id = meta.session_id
+            if any(self._session_was_erased(name) for name in (session_id, *aliases)):
+                raise ValueError(f"session {session_id} was erased and cannot be recreated")
+            meta_path = self._session_file(session_id, "meta.json", "session metadata")
+            events_path = self._session_file(session_id, "events.ndjson", "event stream")
+            marker_path = self._session_file(session_id, _PUBLISH_MARKER, "publish marker")
+            if marker_path.exists() and not _discard_interrupted_publish(
+                meta_path, events_path, marker_path
+            ):
+                return None
+            # A hook can append events before it writes the session's
+            # metadata. Such a session is already captured, and mixing its
+            # events with these would duplicate them and break its counters.
+            if meta_path.exists() or (events_path.exists() and events_path.stat().st_size):
+                return None
+            for alias in aliases:
+                # An alias the store refuses as a directory name names no session.
+                with contextlib.suppress(ValueError):
+                    if self._meta_exists(alias):
+                        return None
+            self._stamp_new_meta(meta)
+            for event in events:
+                if event.session_id and event.session_id != session_id:
+                    raise ValueError("event session ID does not match target session")
+                if event.tenant_id and event.tenant_id != meta.tenant_id:
+                    raise ValueError(
+                        f"event tenant {event.tenant_id!r} does not match "
+                        f"session tenant {meta.tenant_id!r}"
+                    )
+            text = meta.to_json()
+            lines = "".join(self._chained_lines(session_id, events, meta.tenant_id, ""))
+            stream = lines.encode("utf-8")
+            directory = self._session_dir(session_id)
+            new_directory = not directory.exists()
+            new_stream = not events_path.exists()
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                # Created as create_session creates it; the other files take its mode.
+                events_path.touch()
+                mode = stat.S_IMODE(events_path.stat().st_mode)
+                # A process killed before meta.json is written leaves this
+                # marker, so a later call can tell its events from a hook's.
+                _write_atomic(marker_path, json.dumps({
+                    "events_bytes": len(stream),
+                    "events_sha256": hashlib.sha256(stream).hexdigest(),
+                }), mode=mode)
+                _write_atomic(events_path, lines, mode=mode)
+                _write_atomic(meta_path, text, mode=mode)
+            except BaseException:
+                # meta.json is written last: once it exists the session is
+                # whole and is kept. Every store writer holds the lock, so the
+                # stream holds only what this call wrote.
+                if not meta_path.exists():
+                    try:
+                        if new_stream:
+                            events_path.unlink(missing_ok=True)
+                        else:
+                            os.truncate(events_path, 0)
+                    except OSError:
+                        pass
+                    else:
+                        with contextlib.suppress(OSError):
+                            marker_path.unlink(missing_ok=True)
+                        if new_directory:
+                            with contextlib.suppress(OSError):
+                                directory.rmdir()
+                raise
+            # A marker left here is removed by the next call.
+            with contextlib.suppress(OSError):
+                marker_path.unlink()
+        return directory
 
     def update_meta(
         self, meta: SessionMeta, *, preserve_parent_link: bool = False
@@ -1084,49 +1552,200 @@ class TraceStore:
         writer since ``meta`` was loaded is kept rather than dropped.
         """
         _validate_meta_ids(meta)
-        with _store_write_lock(self.base_dir, self.storage_root):
-            f = self._session_file(
-                meta.session_id, "meta.json", "session metadata"
+        with self.write_lock():
+            self._replace_meta_locked(
+                meta, preserve_parent_link=preserve_parent_link
             )
-            if not f.exists():
-                raise FileNotFoundError(f"session not found: {meta.session_id}")
-            existing = SessionMeta.from_json(f.read_text())
-            if existing.session_id != meta.session_id:
-                raise ValueError("metadata session ID does not match its directory")
-            if existing.tenant_id != meta.tenant_id:
-                if not existing.tenant_id and meta.tenant_id:
-                    raise ValueError("use tag_session for the first tenant assignment")
-                raise ValueError("session tenant cannot be cleared or changed")
-            if meta.tenant_id:
-                meta.tenant_id = validate_tenant_id(meta.tenant_id)
-            if preserve_parent_link:
-                _carry_parent_link(meta, existing)
-            self._enforce_parent_tenant(meta, inherit=False)
-            self._redact_meta(meta)
-            _write_atomic(f, meta.to_json())
 
-    def load_meta(self, session_id: str) -> SessionMeta:
-        f = self._session_file(session_id, "meta.json", "session metadata")
-        meta = SessionMeta.from_json(f.read_text())
-        if meta.session_id != validate_stored_id(session_id, "stored session ID"):
-            raise ValueError("metadata session ID does not match its directory")
-        _validate_meta_ids(meta)
+    def mutate_meta(
+        self,
+        session_id: str,
+        mutate: Callable[[SessionMeta], None],
+        *,
+        preserve_parent_link: bool = False,
+    ) -> SessionMeta:
+        """Load ``meta.json``, apply ``mutate`` and rewrite it under one lock.
+
+        Use this for read-modify-write updates such as counter increments:
+        concurrent hook processes would otherwise load the same metadata and
+        lose each other's changes. ``mutate`` runs while the store write lock
+        is held, so it must not call back into this store. Returns the
+        written metadata. Raises ``FileNotFoundError`` for a missing session.
+        """
+        with self.write_lock():
+            meta = self.load_meta(session_id)
+            mutate(meta)
+            _validate_meta_ids(meta)
+            self._replace_meta_locked(
+                meta, preserve_parent_link=preserve_parent_link
+            )
         return meta
 
-    def load_events(self, session_id: str) -> list[TraceEvent]:
+    def link_parent(
+        self,
+        session_id: str,
+        parent_session_id: str,
+        parent_event_id: str | None = None,
+    ) -> SessionMeta:
+        """Link a session to its parent at the parent's depth plus one.
+
+        The parent's depth is read and the session's meta is rewritten under
+        one store lock, so the link never uses a depth another link is
+        changing. When the session's depth changes, the sessions below it
+        get their depth from it, so a child linked before its parent's own
+        link landed still ends one level below it. ``parent_event_id=None``
+        keeps the stored event ID. Returns the written metadata. Raises
+        ``ValueError`` for a parent the store refuses, as ``update_meta``
+        does, and ``FileNotFoundError`` for a missing session.
+        """
+        with self.write_lock():
+            try:
+                parent = self.load_meta(parent_session_id)
+            except FileNotFoundError as exc:
+                raise ValueError(
+                    "parent session must exist in the same scoped store"
+                ) from exc
+            meta = self.load_meta(session_id)
+            depth = _depth_below(parent.depth)
+            before = (meta.parent_session_id, meta.parent_event_id, meta.depth)
+            meta.parent_session_id = parent_session_id
+            if parent_event_id is not None:
+                meta.parent_event_id = parent_event_id
+            meta.depth = depth
+            if (meta.parent_session_id, meta.parent_event_id, meta.depth) == before:
+                return meta
+            _validate_meta_ids(meta)
+            self._replace_meta_locked(meta, preserve_parent_link=False)
+            if before[2] != depth:
+                self._redepth_descendants_locked(meta)
+        return meta
+
+    def _redepth_descendants_locked(self, root: SessionMeta) -> None:
+        """Set each session below ``root`` one level below its parent.
+
+        Best effort: a descendant the store cannot rewrite keeps its depth.
+        The caller holds the write lock.
+        """
+        children: dict[str, list[SessionMeta]] = {}
+        for meta in self.list_sessions():
+            if meta.parent_session_id:
+                children.setdefault(meta.parent_session_id, []).append(meta)
+        seen = {root.session_id}
+        queue = [(root.session_id, root.depth)]
+        while queue:
+            parent_id, parent_depth = queue.pop()
+            for child in children.get(parent_id, []):
+                if child.session_id in seen:
+                    continue
+                seen.add(child.session_id)
+                depth = _depth_below(parent_depth)
+                if child.depth != depth:
+                    child.depth = depth
+                    try:
+                        self._replace_meta_locked(child, preserve_parent_link=False)
+                    except (ValueError, OSError):
+                        continue
+                queue.append((child.session_id, depth))
+
+    def _replace_meta_locked(
+        self, meta: SessionMeta, *, preserve_parent_link: bool
+    ) -> None:
+        """Validate and atomically write ``meta``; the caller holds the lock."""
+        f = self._session_file(
+            meta.session_id, "meta.json", "session metadata"
+        )
+        if not f.exists():
+            raise FileNotFoundError(f"session not found: {meta.session_id}")
+        existing = _read_meta_file(f, meta.session_id)
+        if existing.session_id != meta.session_id:
+            raise CorruptSessionMetaError(
+                meta.session_id, "metadata session ID does not match its directory"
+            )
+        existing.tenant_id = validate_optional_tenant_id(existing.tenant_id)
+        meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+        if existing.tenant_id != meta.tenant_id:
+            if not existing.tenant_id and meta.tenant_id:
+                raise ValueError("use tag_session for the first tenant assignment")
+            raise ValueError("session tenant cannot be cleared or changed")
+        if preserve_parent_link:
+            _carry_parent_link(meta, existing)
+        self._enforce_parent_tenant(meta, inherit=False)
+        self._redact_meta(meta)
+        _write_atomic(f, meta.to_json())
+
+    def load_meta(self, session_id: str) -> SessionMeta:
+        """Return the session's metadata.
+
+        Raises CorruptSessionMetaError, a ValueError, when meta.json does not
+        hold this session's metadata, and OSError when it cannot be read.
+        """
+        f = self._session_file(session_id, "meta.json", "session metadata")
         session_id = validate_stored_id(session_id, "stored session ID")
+        meta = _read_meta_file(f, session_id)
+        if meta.session_id != session_id:
+            raise CorruptSessionMetaError(
+                session_id, "metadata session ID does not match its directory"
+            )
+        try:
+            _validate_meta_ids(meta)
+        except ValueError as exc:
+            raise CorruptSessionMetaError(session_id, exc) from exc
+        return meta
+
+    def load_events(
+        self,
+        session_id: str,
+        *,
+        validate_tenant_ids: bool = False,
+        strict_event_tenants: bool = False,
+    ) -> list[TraceEvent]:
+        """Read a session's events.
+
+        An event tenant must match the session tenant when the session has
+        one. ``strict_event_tenants`` also refuses an event tenant when the
+        session has none. ``validate_tenant_ids`` checks each tenant ID.
+
+        Raises CorruptSessionMetaError first, when meta.json does not hold
+        this session's metadata. Raises SessionMismatchError when an event
+        names another session or another tenant. Otherwise raises
+        UnreadableEventLineError when a line is not an event, after reading
+        every line, so a mismatch wins.
+        """
+        session_id = validate_session_argument(session_id)
         f = self._session_file(session_id, "events.ndjson", "event stream")
         meta = self.load_meta(session_id)
+        if validate_tenant_ids:
+            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
         events = []
-        for line in f.read_text().strip().splitlines():
-            if line:
-                event = TraceEvent.from_json(line)
-                if event.session_id and event.session_id != session_id:
-                    raise ValueError("event session ID does not match its directory")
-                event.session_id = session_id
-                if meta.tenant_id and event.tenant_id and event.tenant_id != meta.tenant_id:
-                    raise ValueError("event tenant does not match session metadata")
-                events.append(event)
+        unreadable: list[tuple[int, str]] = []
+        # A byte that is not UTF-8 makes its line unreadable, not the file.
+        text = f.read_text(encoding="utf-8", errors="surrogateescape")
+        for line_number, line in _event_lines(text):
+            record, problem = _read_event_record(line)
+            if problem:
+                unreadable.append((line_number, problem))
+                continue
+            event = TraceEvent.from_record(record)
+            if event.session_id and event.session_id != session_id:
+                raise SessionMismatchError(
+                    session_id, "event session ID does not match its directory"
+                )
+            event.session_id = session_id
+            if validate_tenant_ids:
+                event.tenant_id = validate_optional_tenant_id(event.tenant_id)
+            if (
+                event.tenant_id
+                and event.tenant_id != meta.tenant_id
+                and (meta.tenant_id or strict_event_tenants)
+            ):
+                raise SessionMismatchError(
+                    session_id, "event tenant does not match session metadata"
+                )
+            events.append(event)
+        if unreadable:
+            raise UnreadableEventLineError(
+                session_id, _unreadable_lines_reason(unreadable)
+            )
         # Session-level tenancy is authoritative and also makes the single
         # pre-watch event of an active session tenant-aware to all readers.
         tenant_id = meta.tenant_id
@@ -1137,6 +1756,8 @@ class TraceStore:
 
     def list_sessions(self, tenant_id: str | None = None) -> list[SessionMeta]:
         """Return valid sessions sorted newest first by started_at, then descending session ID."""
+        if tenant_id is not None:
+            tenant_id = validate_optional_tenant_id(tenant_id)
         if not self.base_dir.exists():
             return []
         sessions = []
@@ -1157,24 +1778,28 @@ class TraceStore:
                         sessions.append(meta)
                 except (json.JSONDecodeError, TypeError, ValueError, OSError):
                     continue
-        return sorted(
-            sessions,
-            key=lambda meta: (meta.started_at, meta.session_id),
-            reverse=True,
-        )
+        return sorted(sessions, key=_newest_first_key, reverse=True)
 
     def list_sessions_strict(
         self,
         tenant_id: str | None = None,
         *,
         validate_events: bool = True,
+        strict_event_tenants: bool = True,
     ) -> list[SessionMeta]:
         """Strictly discover sessions for report/export/erasure workflows.
 
         Ordinary listing intentionally skips corrupt entries. Tenant
         administration must instead fail closed so it cannot report an
         incomplete result or claim deletion succeeded while data was omitted.
+
+        ``strict_event_tenants`` also refuses a session whose metadata has no
+        tenant but whose events carry one. Tenant administration needs this.
+        A reader that does not filter by tenant can pass False. Event tenant
+        IDs must be valid either way.
         """
+        if tenant_id is not None:
+            tenant_id = validate_optional_tenant_id(tenant_id)
         if self.base_dir.is_symlink():
             raise ValueError("refusing symlinked trace store")
         if not self.base_dir.exists():
@@ -1218,8 +1843,15 @@ class TraceStore:
                 raise ValueError(f"invalid core file for session {session_id}")
             try:
                 meta = self.load_meta(session_id)
+                meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
+                if usable_time(meta.started_at) is None:
+                    raise ValueError("started_at is not a usable time")
                 if validate_events:
-                    self.load_events(session_id)
+                    self.load_events(
+                        session_id,
+                        validate_tenant_ids=True,
+                        strict_event_tenants=strict_event_tenants,
+                    )
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 raise ValueError(
                     f"corrupt session in tenant store: {session_id}"
@@ -1227,11 +1859,7 @@ class TraceStore:
             if tenant_id is None or meta.tenant_id == tenant_id:
                 sessions.append(meta)
 
-        return sorted(
-            sessions,
-            key=lambda meta: (meta.started_at, meta.session_id),
-            reverse=True,
-        )
+        return sorted(sessions, key=_newest_first_key, reverse=True)
 
     def get_latest_session(self, tenant_id: str | None = None) -> SessionMeta | None:
         """Return the newest session metadata, or None when the store is empty."""
@@ -1247,27 +1875,90 @@ class TraceStore:
             return None
         return latest.session_id
 
-    def session_exists(self, session_id: str) -> bool:
+    def _meta_exists(self, session_id: str) -> bool:
+        """Return True when meta.json exists. Raise ValueError for a refused session.
+
+        Write paths and a2a use this, so a session the store refuses stays
+        refused there and does not read as missing.
+        """
         return self._session_file(
             session_id, "meta.json", "session metadata"
         ).exists()
 
+    def session_exists(self, session_id: str) -> bool:
+        """Return True when the store holds the session's meta.json.
+
+        A session the store refuses to read returns False, and nothing
+        follows the symlink: its directory or meta.json is a symlink, or its
+        meta.json is not a regular file. An invalid session ID raises
+        InvalidSessionIDError.
+        """
+        try:
+            return self._meta_exists(session_id)
+        except InvalidSessionIDError:
+            raise
+        except ValueError:
+            return False
+
     def find_session(self, prefix: str, tenant_id: str | None = None) -> str | None:
-        """Find a session by prefix match."""
-        validate_stored_id(prefix, "session ID prefix")
+        """Return the ID of the session that ``prefix`` names.
+
+        The candidates are the readable sessions whose ID starts with
+        ``prefix``. A session with a corrupt meta.json is a candidate too.
+        A lookup with ``tenant_id`` counts only that tenant's readable
+        sessions, because a corrupt session's tenant cannot be read.
+
+        A candidate whose ID equals ``prefix`` wins. Otherwise a lone
+        candidate wins. This returns the winner's ID, or raises its
+        CorruptSessionMetaError. Two or more candidates and no exact one
+        raise AmbiguousSessionPrefixError. No candidate returns None.
+
+        Without ``tenant_id``, an entry named ``prefix`` that is not a
+        candidate returns None, so a longer ID never stands in for it.
+        A directory without meta.json and a symlink are such entries.
+        A lookup with ``tenant_id`` skips this check. There, an entry
+        that is not that tenant's readable session stays invisible.
+
+        A prefix that cannot name a session directory raises
+        InvalidSessionIDError.
+        """
+        validate_session_argument(prefix)
+        if tenant_id is not None:
+            tenant_id = validate_optional_tenant_id(tenant_id)
         if not self.base_dir.exists():
             return None
+        # Each candidate maps to None when readable, or to its corrupt error.
+        candidates: dict[str, CorruptSessionMetaError | None] = {}
         for d in self.base_dir.iterdir():
             if d.is_symlink() or not d.is_dir() or not d.name.startswith(prefix):
                 continue
             try:
                 validate_stored_id(d.name, "stored session directory")
                 meta = self.load_meta(d.name)
-                if tenant_id is None or meta.tenant_id == tenant_id:
-                    return d.name
+            except CorruptSessionMetaError as exc:
+                if tenant_id is None:
+                    candidates[d.name] = exc
+                continue
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
-        return None
+            if tenant_id is None or meta.tenant_id == tenant_id:
+                candidates[d.name] = None
+        if prefix in candidates:
+            chosen = prefix
+        elif tenant_id is None and os.path.lexists(self.base_dir / prefix):
+            # An entry named exactly prefix exists but is not a session.
+            # Do not pick a longer ID in its place.
+            return None
+        elif len(candidates) == 1:
+            (chosen,) = candidates
+        elif candidates:
+            raise AmbiguousSessionPrefixError(prefix, candidates)
+        else:
+            return None
+        corrupt = candidates[chosen]
+        if corrupt is not None:
+            raise corrupt
+        return chosen
 
     def tag_session(self, session_id: str, tenant_id: str) -> int:
         """Assign *tenant_id* to a session and every persisted event.
@@ -1281,26 +1972,34 @@ class TraceStore:
         tenant_id = validate_tenant_id(tenant_id)
         path = self._session_file(session_id, "events.ndjson", "event stream")
         meta_path = self._session_file(session_id, "meta.json", "session metadata")
-        with _store_write_lock(self.base_dir, self.storage_root):
+        with self.write_lock():
             meta = self.load_meta(session_id)
+            meta.tenant_id = validate_optional_tenant_id(meta.tenant_id)
             self._store_file("tenant-audit.ndjson", "tenant audit")
             if meta.tenant_id and meta.tenant_id != tenant_id:
                 raise ValueError(
                     f"session {session_id} is already assigned to tenant {meta.tenant_id!r}"
                 )
             self._enforce_tag_tenant_links(meta, tenant_id)
-            raw_text = path.read_text(encoding="utf-8") if path.exists() else ""
-            raw_lines = [line for line in raw_text.splitlines() if line]
+            # Read the bytes untranslated so a rollback restores them exactly,
+            # including CRLF endings written by older Windows versions.
+            raw_text = (
+                path.read_bytes().decode("utf-8", "surrogateescape")
+                if path.exists() else ""
+            )
+            refuse_lines_not_utf8(session_id, raw_text)
+            raw_lines = [line for line in _split_lf_lines(raw_text) if line]
             for raw_line in raw_lines:
                 event = TraceEvent.from_json(raw_line)
                 if event.session_id and event.session_id != session_id:
                     raise ValueError("event session ID does not match its directory")
+                event.tenant_id = validate_optional_tenant_id(event.tenant_id)
                 if event.tenant_id and event.tenant_id != tenant_id:
                     raise ValueError(f"event {event.event_id} belongs to another tenant")
             previous_terminal_hash = (
                 hashlib.sha256(raw_lines[-1].encode()).hexdigest() if raw_lines else ""
             )
-            original_meta_text = meta_path.read_text(encoding="utf-8")
+            original_meta_text = meta_path.read_bytes().decode("utf-8")
             operation_id = uuid.uuid4().hex
             journal_dir = self._journal_dir()
             journal_dir.mkdir(parents=True, exist_ok=True)
@@ -1324,7 +2023,7 @@ class TraceStore:
                     raise
                 # Pre-commit exceptions can safely restore the exact input.
                 _write_atomic(path, raw_text)
-                if meta_path.read_text(encoding="utf-8") != original_meta_text:
+                if meta_path.read_bytes().decode("utf-8") != original_meta_text:
                     _write_atomic(meta_path, original_meta_text)
                 journal_path.unlink(missing_ok=True)
                 _fsync_directory(journal_path.parent)
@@ -1335,3 +2034,7 @@ class TraceStore:
         return self._session_file(
             session_id, "annotations.jsonl", "annotations sidecar"
         )
+
+    def eval_results_path(self, session_id: str) -> Path:
+        """Return the path to the eval results that `eval run` and `eval ci` write."""
+        return self._session_file(session_id, "eval.json", "eval results")

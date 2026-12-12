@@ -6,18 +6,32 @@ Three ways to capture agent sessions. Pick the one that matches your agent.
 
 ## Option 1: CLI hooks (recommended)
 
-Captures the lifecycle events exposed by each CLI: user prompts, assistant responses, and hook-visible tool calls or edits. Claude Code exposes broad tool coverage; Cursor coverage depends on the native events Cursor emits.
+To install capture once per machine for every developer, with metadata-only
+defaults, see [Platform-team install](platform-install.md).
+
+Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex, Copilot CLI and the OpenCode plugin capture, their known gaps and the provider version each entry was verified with. Gemini CLI and Cursor are not in the matrix; Cursor coverage depends on the native events Cursor emits.
+
+Claude Code users can install the
+[native agent-trace plugin](claude-code-plugin.md) instead of copying hook
+configuration into settings files. The plugin also loads the trace analyst
+agent and agent-trace skill. OpenAI Codex users can likewise install the
+[Codex plugin](codex-plugin.md), which loads the same hooks and the skill. Use
+the plugin or `agent-strace setup --cli codex`, not both.
 
 ```bash
 # Generate Claude Code hooks config
 agent-strace setup
-# Check the hooks you added to Claude Code settings (read-only; no trace is created)
+# Check the hooks you added to Claude Code settings
 agent-strace setup --cli claude --verify
+# After one local session, verify that matching events were recorded
+agent-strace setup --cli claude --verify --live
 
 # Install OpenAI Codex user-level hooks
 agent-strace setup --cli codex
-# Check installed Codex config and executable (read-only; no trace is created)
+# Check installed Codex config and executable
 agent-strace setup --cli codex --verify
+# After one local session, verify that matching events were recorded
+agent-strace setup --cli codex --verify --live
 
 # Install Gemini CLI extension hooks
 agent-strace setup --cli gemini
@@ -56,15 +70,57 @@ agent-strace setup --no-redact
 
 Then use Claude Code normally. Sessions appear in `.agent-traces/`.
 
+These hooks record session start and end, prompts, the final response, tool calls and results, and failed tools. They record no token usage, no subagent start or stop events, and no result for a tool denied at the permission prompt. See the [capture matrix](capture-matrix.md#claude-code) for the verified Claude Code version and every known gap.
+
 To keep traces somewhere else, set `AGENT_TRACE_DIR` (a relative path resolves against the working directory). Hooks write there, and `list`, `replay`, `health` and the other commands read from there unless you pass `--trace-dir`. An empty value is treated as unset. See [global options](commands.md#global-options).
 
 Traces can contain prompts and tool output, so `.agent-traces/` writes its own `.gitignore` and stays out of git by default. To commit a trace deliberately, use `git add -f`.
 
+Anonymous product telemetry is separate from traces and sends nothing until its one-time notice has been shown. Claude Code, Codex, and Gemini CLI hooks show that notice once, inside the agent's UI at session start; Cursor and GitHub Copilot CLI hooks cannot show it. See [When sending starts](telemetry.md#when-sending-starts).
+
 ```bash
-agent-strace list     # list sessions
+agent-strace list     # list sessions; Tools counts hook tool calls, LLM stays 0 for hooks
 agent-strace replay   # replay the latest
 agent-strace explain  # plain-English summary
 ```
+
+### Live capture verification
+
+`agent-strace setup --cli PROVIDER --verify --live` is the supported path from
+installed configuration to observed local evidence for Claude Code and Codex.
+It runs the provider's static setup check first, including the resolved config
+and agent-trace executable. It then selects the newest recorded session whose
+hook evidence matches the requested provider. Pass `--session SESSION_ID` to
+select a specific session or prefix.
+
+The report names the session ID, provider, capture method, observed event
+types, start and end markers, redaction state, evidence-health status, packaged
+capture-matrix version, and every declared gap from that provider's
+[capture matrix](capture-matrix.md) entry. The command exits non-zero for
+missing or stale setup, no matching session, empty or unreadable evidence, a
+provider mismatch, or `unknown` or `invalid` evidence health.
+
+A pass shows that this installation recorded one reviewable session. It does
+not widen coverage beyond the matrix entry or change that entry's verification
+status.
+
+The verifier never starts Claude Code, Codex, or a model request. Record a
+small local session yourself, exit it cleanly, then run:
+
+```bash
+agent-strace setup --cli claude --verify --live
+agent-strace setup --cli codex --verify --live
+
+# Select an older or otherwise specific matching trace
+agent-strace setup --cli codex --verify --live --session SESSION_ID
+```
+
+For Claude Code, accept the workspace trust prompt before the representative
+session. For Codex, review and trust every agent-trace command in `/hooks`;
+`codex exec` skips untrusted hooks without a warning. `--verify` does not read
+trust state, so it passes while hooks are untrusted. `--verify --live` notes a
+Codex session that recorded no model requests, the usual sign that
+`PostModelRequest` is untrusted or the Codex release predates it.
 
 ### Claude Code hook verification
 
@@ -78,8 +134,8 @@ contain each of the 7 generated hooks exactly once, as a `command` handler. The
 `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart` and
 `SessionEnd` hooks need a match-all matcher (`""`, `"*"` or omitted).
 Unrelated hooks and extra fields such as `timeout` are allowed. Stale
-AgentTrace hooks, hooks under the wrong event, an `if` or `args` field on an
-AgentTrace hook, and mixed redaction modes fail. Any consistent redaction mode
+agent-trace hooks, hooks under the wrong event, an `if` or `args` field on an
+agent-trace hook, and mixed redaction modes fail. Any consistent redaction mode
 passes, whatever flags you pass to `--verify`. The check also runs
 `agent-strace --version` from `PATH` and fails if it is missing or reports
 another version.
@@ -105,15 +161,15 @@ The check fails when:
 - A settings file it reads is not valid JSON or cannot be read. A missing
   project, local or managed file is fine. Claude Code skips a managed file that
   the OS will not let it read, so the check skips it too.
-- A project, local or managed file has AgentTrace hooks that are not exact
+- A project, local or managed file has agent-trace hooks that are not exact
   copies of the user settings hooks. Claude Code merges hooks from all layers
   and runs an identical handler once, so exact copies pass. Other copies can
   record events twice or with another redaction mode.
 
-**A passing check does not mean Claude Code trusted this folder, ran the hooks
-or captured events.** In an interactive session, Claude Code runs no hooks
-until you accept the workspace trust dialog. Run a local session and inspect it
-with `agent-strace list` and `agent-strace inspect SESSION_ID`.
+**A passing static check does not mean Claude Code trusted this folder, ran the
+hooks or captured events.** In an interactive session, Claude Code runs no
+hooks until you accept the workspace trust dialog. Run a local session, then
+use `agent-strace setup --cli claude --verify --live`.
 
 Not checked: other settings values (run `claude doctor`), the `--settings`,
 `--setting-sources`, `--bare` and `--safe-mode` flags, MDM and server-managed
@@ -125,9 +181,11 @@ root when you start Claude Code in a subdirectory or worktree. A
 
 `agent-strace setup --cli codex` writes user-level hooks to `$CODEX_HOME/hooks.json`, or to `~/.codex/hooks.json` when `CODEX_HOME` is unset or empty, and also prints the JSON shown below. This is the directory Codex reads.
 
+If `$CODEX_HOME/config.toml` enables the [agent-trace Codex plugin](codex-plugin.md), setup does not write `hooks.json`. The plugin already registers these hooks, and Codex would record every event twice. Setup names the plugin and prints the `codex plugin remove` command to run if you want manual hooks instead. While the plugin is enabled, setup does not apply `--redact` or `--no-redact` to Codex and says so. To use either flag, remove the plugin first. `--cli all` does the same. See [Duplicate hook avoidance](codex-plugin.md#duplicate-hook-avoidance).
+
 As in Codex, a set `CODEX_HOME` must name an existing directory, and `~` in its value is not expanded. Otherwise setup fails and writes nothing. Setup creates `~/.codex` when it is missing. Codex does not read `CODEX_CONFIG_DIR`, so setup ignores it and prints a note when it names another directory. Older agent-strace versions wrote `hooks.json` there, where Codex never loads it. You can delete that stale file.
 
-Before replacing an existing file, setup copies its original bytes once to `hooks.json.agent-strace.bak` in the same directory. Repeated setup runs preserve that first backup. To restore the pre-AgentTrace config:
+Before replacing an existing file, setup copies its original bytes once to `hooks.json.agent-strace.bak` in the same directory. Repeated setup runs preserve that first backup. To restore the pre-agent-trace config:
 
 ```bash
 cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json
@@ -146,14 +204,15 @@ When `CODEX_HOME` is set, use `cp "$CODEX_HOME/hooks.json.agent-strace.bak" "$CO
     "Stop": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex stop" }] }],
     "SubagentStart": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex subagent-start" }] }],
     "SubagentStop": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex subagent-stop" }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex session-end", "timeout": 3 }] }]
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex session-end", "timeout": 3 }] }],
+    "PostModelRequest": [{ "hooks": [{ "type": "command", "command": "agent-strace hook --provider codex post-model-request" }] }]
   }
 }
 ```
 
-Codex sends one JSON object to each command hook on stdin. agent-strace records the common Codex fields (`session_id`, `turn_id`, `tool_use_id`, `tool_name`, `tool_input`, `tool_response`, `prompt`, `last_assistant_message`, and for subagent hooks `agent_id` and `agent_type`) into the same `.agent-traces/` session store used by Claude Code. `SessionEnd` records a `session_end` event; its `timeout` of 3 seconds is the most Codex allows for that hook. A Codex subagent is not a separate session: `SubagentStart` and `SubagentStop` are recorded as `subagent_start` and `subagent_stop` events in the parent's trace, and the subagent's tool calls are recorded there too. See the [capture matrix](capture-matrix.md#openai-codex) for details.
+Codex sends one JSON object to each command hook on stdin. agent-strace records the common Codex fields (`session_id`, `turn_id`, `tool_use_id`, `tool_name`, `tool_input`, `tool_response`, `prompt`, `last_assistant_message`, and for subagent hooks `agent_id` and `agent_type`) into the same `.agent-traces/` session store used by Claude Code. `SessionEnd` records a `session_end` event; its `timeout` of 3 seconds is the most Codex allows for that hook. A Codex subagent is not a separate session: `SubagentStart` and `SubagentStop` are recorded as `subagent_start` and `subagent_stop` events in the parent's trace, and the subagent's tool calls are recorded there too. `PostModelRequest` records one `llm_response` event per model request with the `model`, `status`, `error`, `turn_id` and `token_usage` Codex sends, attributed to the subagent when it made the request. Codex `0.164.0` and later fire it; older releases ignore it. See the [capture matrix](capture-matrix.md#openai-codex) for details and token semantics.
 
-**Upgrading from an earlier agent-strace:** installs made before `SessionEnd`, `SubagentStart` and `SubagentStop` were added do not have those hooks, so Codex traces have no `session_end` or subagent events. Re-run `agent-strace setup --cli codex`, then trust the new hooks in `/hooks`; Codex treats them as new hooks, and `codex exec` skips them until they are trusted. `agent-strace setup --cli codex --verify` reports them as missing until setup is re-run.
+**Upgrading from an earlier agent-strace:** installs made before `SessionEnd`, `SubagentStart`, `SubagentStop` and `PostModelRequest` were added do not have those hooks, so Codex traces have no `session_end`, subagent or `llm_response` events. Re-run `agent-strace setup --cli codex`; it names the hooks that are new or changed since your previous `hooks.json`. Then trust those hooks in `/hooks`. Codex treats them as new hooks, and `codex exec` skips them without a warning until they are trusted; the hooks you trusted before stay trusted. `agent-strace setup --cli codex --verify` reports the hooks as missing until setup is re-run, but it cannot see trust. After one session, `--verify --live` notes a Codex session with no model requests.
 
 If Codex does not list the hooks after you create the file:
 
@@ -166,7 +225,7 @@ To diagnose the installed **Codex user-level** configuration without changing
 files, run `agent-strace setup --cli codex --verify`. It checks that
 `hooks.json` in the directory Codex reads (`$CODEX_HOME`, or `~/.codex` when
 `CODEX_HOME` is unset or empty) is valid and
-contains the generated commands expected by this AgentTrace version. Unrelated
+contains the generated commands expected by this agent-trace version. Unrelated
 user hooks are allowed. It also verifies that `agent-strace` is on `PATH`
 and that its `--version` output matches this installation, and returns non-zero
 for missing/stale config, hooks disabled in `config.toml`, a set `CODEX_HOME`
@@ -174,6 +233,13 @@ that is not an existing directory, missing executable or version mismatch.
 Like setup, it ignores `CODEX_CONFIG_DIR` and prints a note when it names
 another directory. A Codex project-specific hooks file is **not** checked by
 this command.
+
+When `config.toml` enables the agent-trace Codex plugin, the check reads the
+plugin's hooks file instead of `hooks.json`, and its output names the plugin
+and that file. If `hooks.json` also has agent-trace hooks, the check warns that
+Codex records every event twice and prints how to remove one copy. The warning
+alone does not fail the check. See [Verify](codex-plugin.md#verify) in the
+plugin guide.
 
 The check also reads `config.toml` from the same directory and fails when its
 top-level `[features]` table sets `hooks = false` (including the dotted form
@@ -187,19 +253,24 @@ config layers are **not** checked. On Python 3.10, which has no `tomllib`, a
 minimal built-in reader looks only for these keys and does not validate the
 rest of the file.
 
-**A passing check does not mean Codex has enabled or trusted these hooks, that
-a provider process ran, or that events were captured.** Reload Codex, review
-the command hooks in its Hooks UI, run a local test session, and use
-`agent-strace list` / `agent-strace inspect SESSION_ID` to inspect
-actually observed evidence. Verification invokes only the local AgentTrace
-executable with `--version`; it does not execute hooks or write config.
+**A passing static check does not mean Codex has enabled or trusted these
+hooks, that a provider process ran, or that events were captured.** Its
+output says that hook trust was not checked. When a hook is missing it tells
+you to run `agent-strace setup --cli codex` again and reminds you that Codex
+treats a hook added to `hooks.json` as new. For the plugin, it says how to
+update the plugin instead. Reload
+Codex, review the command hooks in its Hooks UI, run a local test session, then
+use `agent-strace setup --cli codex --verify --live`. Verification invokes only
+the local agent-trace executable with `--version`; it does not execute hooks,
+write config, or start Codex.
 
-A successful verification prints the installed hooks path, matching event count,
+A successful verification prints the installed hooks path (and, for the
+plugin, its name and directory), matching event count,
 actual redaction mode, the `config.toml` path and hooks feature state, and
 resolved executable path and version. It accepts
 consistent default, `--redact` and `--no-redact` installations regardless
 of flags passed to `--verify`. On mismatches, inspect and edit the reported
-hook entry; re-running setup can overwrite non-AgentTrace user hooks.
+hook entry; re-running setup can overwrite non-agent-trace user hooks.
 
 ### Gemini CLI hooks
 
@@ -211,6 +282,8 @@ hook entry; re-running setup can overwrite non-AgentTrace user hooks.
 └── hooks/
     └── hooks.json
 ```
+
+The manifest also registers the [MCP server](mcp.md) (`agent-strace mcp`), started in the workspace. It declares one extension setting, `AGENT_TRACE_DIR`. Gemini CLI passes the value to the hooks and the MCP server, so both use the same trace store. Leave it empty to use `.agent-traces/` in the workspace. Change it with `gemini extensions config agent-strace`, or export `AGENT_TRACE_DIR` before starting Gemini CLI.
 
 When `GEMINI_CLI_HOME` is set and not empty, setup writes to `$GEMINI_CLI_HOME/.gemini/extensions/agent-strace` instead, as Gemini CLI does. The value is used as is: `~` is not expanded, and a relative value starts from the current directory. Run setup with the same `GEMINI_CLI_HOME` that Gemini CLI sees, and prefer an absolute path: a relative one only matches when both start in the same directory. Setup creates missing directories, as Gemini CLI does, and prints the paths it wrote.
 
@@ -260,7 +333,7 @@ Set `CURSOR_CONFIG_DIR` to write the file somewhere else. The generated config r
 }
 ```
 
-Cursor hook coverage depends on the events Cursor emits. Native hooks capture prompts, shell commands, file edits, stop markers, and agent responses when available. MCP server tool calls are still captured most reliably through the MCP proxy configuration below.
+Cursor hook coverage depends on the events Cursor emits. Native hooks capture prompts, shell commands, file edits, stop markers, and agent responses when available. MCP server tool calls are still captured most reliably through the MCP proxy configuration below. `setup --cli cursor` (and `--cli all`) prints this note; other providers do not.
 
 ### GitHub Copilot CLI hooks
 
@@ -278,6 +351,8 @@ See [Copilot CLI plugin](copilot-plugin.md) for verification and usage. Alternat
 └── hooks/
     └── agent-strace.json
 ```
+
+Use one of the two. If the plugin is installed and enabled under `$COPILOT_HOME/installed-plugins` or `~/.copilot/installed-plugins`, `agent-strace setup --cli copilot` (and `--cli all`) does not write `hooks/agent-strace.json`, because Copilot CLI would run both and record every event twice. It prints the plugin path and, if `hooks/agent-strace.json` already exists, the command to remove it. To switch to user-level hooks, run `copilot plugin uninstall agent-strace`, then run `agent-strace setup --cli copilot` again. While the plugin is installed, setup does not apply `--redact` or `--no-redact` to Copilot CLI and says so. To use either flag, uninstall the plugin first.
 
 Set `COPILOT_HOME` to install into a different Copilot config directory. The generated config registers Copilot lifecycle hooks using the native event names:
 
@@ -301,6 +376,34 @@ Set `COPILOT_HOME` to install into a different Copilot config directory. The gen
 Copilot sends hook payloads on stdin. agent-strace records session starts, user prompts, hook-visible tool calls/results, failed tools, stop markers, subagent starts and stops, and session ends. Copilot's stop hook provides `transcriptPath` and `stopReason` but no response text, so assistant responses are not captured.
 
 Copilot can fire the first `userPromptSubmitted` before `sessionStart`. A subagent started with the `task` tool is recorded as its own session with no start and no end; the parent's `subagentStart` and `subagentStop` hooks link it to the parent, so `agent-strace tree` shows it. If you set up Copilot hooks before this release, re-run `agent-strace setup --cli copilot` (or update the plugin) to register the subagent hooks; sessions captured earlier stay unlinked. See the [capture matrix](capture-matrix.md#github-copilot-cli) for the verified Copilot CLI version and known gaps.
+
+For a machine-wide install through Copilot CLI policy hooks, see [Platform-team install](platform-install.md).
+
+#### Copilot cloud agent
+
+Copilot cloud agent does not run user-level hooks or plugins. `agent-strace setup --cli copilot-cloud` writes `.github/hooks/agent-strace.json` and `.github/hooks/agent-strace-cloud.sh` at the repository root. Merge them to the default branch, then set the `AGENT_STRACE_ENDPOINT` and `AGENT_STRACE_AUTH_KEY` Agents secrets for an [`agent-strace server`](server.md) collector that the cloud agent firewall allows. Without a collector, events are lost when the sandbox ends. Coverage is partial and not verified in a live job; see [Copilot cloud agent capture](copilot-cloud-agent.md).
+
+### OpenCode
+
+OpenCode has no command hooks; it loads plugins from its config folder. `agent-strace setup --cli opencode` writes a plugin to `~/.config/opencode/plugins/agent-trace.js` (under `$OPENCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/opencode` when set). Restart OpenCode to load it.
+
+```bash
+agent-strace setup --cli opencode
+```
+
+The plugin:
+
+- Sends each session's prompts, tool calls, tool results, failed tools and final reply to `agent-strace hook --provider opencode`. Traces go to `.agent-traces/` in the session's directory and are labelled `opencode`.
+- Records each run (the agent's work on one prompt, or on a background subagent's result) as a session start and end pair. An OpenCode session never ends, so this is what lets `health` tell a finished session from a running one. The next run resumes the same trace.
+- Records a subagent's child session on its own and links it to the parent session, so `tree` and `replay --expand-subagents` show it under the parent.
+- Adds the `/trace-review` command and an `agent_trace_review` tool, which run `agent-strace review` on the current branch before a pull request.
+- Records only sessions in a git repository, because `review` matches sessions to branches. Set `AGENT_STRACE_OPENCODE_SCOPE=all` in OpenCode's environment to record every session.
+
+The plugin runs `AGENT_STRACE_BIN` when set, else the `agent-strace` setup found on `PATH`, else `~/.local/bin/agent-strace`, else `agent-strace`. Re-run setup after upgrading agent-strace, or to change `--redact`/`--no-redact`. Setup replaces a plugin it wrote, and backs up a different `agent-trace.js` once as `agent-trace.js.agent-strace.bak`.
+
+Setup also prints an `opencode.json` entry that adds [`agent-strace mcp`](mcp.md), so you can ask about traces from OpenCode chat. It does not edit `opencode.json`.
+
+To turn the plugin off without deleting it, add `"-agent-trace"` to `"plugins"` in `opencode.json`. To remove it, delete the file. Coverage is unverified; see the [capture matrix](capture-matrix.md#opencode).
 
 Stop and session-end coverage is provider-defined. agent-strace records these hooks when the agent CLI emits them, including empty stop payloads, but it cannot force an agent to emit a stop hook for every UI action such as deleting a conversation or interrupting a run.
 
@@ -424,7 +527,7 @@ Edit `~/.codeium/windsurf/mcp_config.json`:
 For MCP servers that use HTTP transport:
 
 ```bash
-agent-strace record-http https://mcp.example.com --port 3100
+agent-strace record-http --url https://mcp.example.com/mcp --port 3100
 # Your agent connects to http://127.0.0.1:3100
 ```
 
@@ -462,6 +565,19 @@ print(f"Replay with: agent-strace replay {meta.session_id}")
 
 `start_session()` writes to `$AGENT_TRACE_DIR` when it is set and non-empty, else `.agent-traces`, so the CLI reads the same store. An explicit `start_session(trace_dir=...)` wins.
 
+`@trace_tool` and `@trace_llm_call` also work on `async def` functions. The decorated function stays a coroutine function. The result, error and duration are recorded when the call is awaited, not when the coroutine is created.
+
+```python
+@trace_tool
+async def fetch(url: str) -> str:
+    async with session.get(url) as resp:
+        return await resp.text()
+```
+
+A failure to record never reaches the caller. The call still runs and returns its result or raises its own exception. Nothing more is recorded for a call whose call event was not written. Each argument is stored as its repr, including a default the call leaves out. When the function has no signature that can be read, as for a builtin such as `max`, or the call's arguments do not fit its signature, they are stored as `args` and `kwargs`. Keywords collected by `**kwargs` are stored as an object, so a key-named one such as `password` is redacted. A dict passed as one argument is stored as its repr, so its keys are not matched. `@trace_llm_call` records the length of a `messages` list and the `model`, each from the parameter of that name or else from a keyword collected by `**kwargs`. A call that does not fit the signature is read from its keyword arguments only. A `model`, `choice`, `reason` or alternative that is not JSON is stored as its repr.
+
+Sessions are per thread and do not nest. Calling `start_session()` while the thread already has an active session ends that session first, exactly as `end_session()` would, then starts the new one. If ending it fails, the new session still starts. When `start_session()` or `end_session()` raises, the thread has no active session. Concurrent asyncio tasks on one event loop run on one thread, so they share its active session.
+
 ---
 
 ## Security-sensitive repos
@@ -473,6 +589,6 @@ cd your-sensitive-repo
 agent-strace setup
 ```
 
-Secret redaction is enabled by default for all capture paths. It redacts API keys, tokens, credentials, private keys, basic-auth URLs, and connection strings before they hit disk. Detected patterns include OpenAI (`sk-*`), GitHub (`ghp_*`, `github_pat_*`), AWS (`AKIA*` and AWS credential key names), Anthropic (`sk-ant-*`), Slack (`xox*`), JWTs, Bearer tokens, and any value under keys like `password`, `secret`, `token`, `api_key`, or `authorization`.
+Secret redaction is enabled by default for all capture paths. It redacts API keys, tokens, credentials, private keys, basic-auth URLs, and connection strings before they hit disk. Detected patterns include OpenAI (`sk-*`, `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`), GitHub (`ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*`), AWS (`AKIA*` and AWS credential key names), Anthropic (`sk-ant-*`), Slack (`xox*`), Stripe (`sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*`, `sk_org_*`, `whsec_*`), Google API keys (`AIza*`), GitLab (`glpat-*`, `glptt-*`, `gldt-*`, `glrt-*`, `glcbt-*` and the other token prefixes GitLab documents), npm (`npm_*`), Hugging Face (`hf_*`), JWTs, Bearer tokens, and any value under keys like `password`, `secret`, `token`, `api_key`, or `authorization`.
 
 See [security.md](security.md) for the full security guide.

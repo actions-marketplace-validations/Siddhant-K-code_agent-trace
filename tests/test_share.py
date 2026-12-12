@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from html import escape as html_escape
 from pathlib import Path
 from unittest import mock
 
@@ -19,7 +20,6 @@ from agent_trace.cli import _telemetry_command_properties, build_parser, main
 from agent_trace.disclosure import (
     DisclosurePreview,
     NonObjectEventDataError,
-    build_disclosure_preview,
 )
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
@@ -30,7 +30,9 @@ from agent_trace.share import (
     render_html,
     _event_summary,
     _esc,
+    _render_subagent_tree_html,
 )
+from agent_trace.subagent import AggregatedStats, SessionNode
 from agent_trace.postmortem import (
     analyze_session,
     format_postmortem,
@@ -91,6 +93,40 @@ def _failed_events(session_id: str = "s1") -> list[TraceEvent]:
     ]
 
 
+# Markup that ends the element and runs script if it goes into the page raw.
+HTML_PAYLOAD = "</td><script>alert(1)</script><img src=x onerror=alert(1)>"
+
+
+def _tree(errors=3, depth=1, tool_calls=5, session_count=2, total_tool_calls=7, total_errors=1):
+    """A root with one child, and totals set apart from the nodes."""
+    root = SessionNode(meta=SessionMeta(session_id="root", tool_calls=2), events=[])
+    root.children.append(SessionNode(
+        meta=SessionMeta(session_id="child", parent_session_id="root", depth=depth,
+                         tool_calls=tool_calls, errors=errors),
+        events=[],
+    ))
+    stats = AggregatedStats(session_count=session_count, tool_calls=total_tool_calls,
+                            errors=total_errors)
+    return root, stats
+
+
+# (label, build): build(value) returns a tree and its totals with value in the
+# place the label names.
+SUBAGENT_TREE_CASES = [
+    ("total sessions", lambda v: _tree(session_count=v)),
+    ("total tool calls", lambda v: _tree(total_tool_calls=v)),
+    ("total errors", lambda v: _tree(total_errors=v)),
+]
+
+# (label, build): as above, for a value from a session's meta.json, which
+# can hold any JSON value there.
+SUBAGENT_TREE_NODE_CASES = [
+    ("node errors", lambda v: _tree(errors=v)),
+    ("node depth", lambda v: _tree(depth=v)),
+    ("node tool calls", lambda v: _tree(tool_calls=v)),
+]
+
+
 # ---------------------------------------------------------------------------
 # share.py tests
 # ---------------------------------------------------------------------------
@@ -100,6 +136,28 @@ class TestEscaping(unittest.TestCase):
         self.assertEqual(_esc("<script>"), "&lt;script&gt;")
         self.assertEqual(_esc('"hello"'), "&quot;hello&quot;")
         self.assertEqual(_esc("a & b"), "a &amp; b")
+
+    def test_each_subagent_tree_value_is_escaped(self):
+        for label, build in SUBAGENT_TREE_CASES:
+            with self.subTest(label):
+                section = _render_subagent_tree_html(*build(HTML_PAYLOAD))
+                self.assertNotIn(HTML_PAYLOAD, section)
+                self.assertIn(html_escape(HTML_PAYLOAD), section)
+
+    def test_each_subagent_tree_node_value_that_is_not_a_count_shows_as_zero(self):
+        for label, build in SUBAGENT_TREE_NODE_CASES:
+            with self.subTest(label):
+                self.assertEqual(
+                    _render_subagent_tree_html(*build(HTML_PAYLOAD)),
+                    _render_subagent_tree_html(*build(0)),
+                )
+
+    def test_subagent_tree_numbers_render_as_before(self):
+        section = _render_subagent_tree_html(*_tree())
+        for text in ("depth=1", "5 tools", "✗ 3 err", "2 sessions", "7 total tool calls",
+                     ">1 errors<"):
+            with self.subTest(text):
+                self.assertIn(text, section)
 
 
 class TestEventSummary(unittest.TestCase):
@@ -185,8 +243,63 @@ class TestRenderHtml(unittest.TestCase):
             tmp2.cleanup()
 
     def test_postmortem_html_included_when_provided(self):
-        html = render_html(self.store, "html1", postmortem_html="<div>POSTMORTEM</div>")
+        html = render_html(
+            self.store,
+            "html1",
+            postmortem_html="<div>POSTMORTEM</div>",
+            include_content=True,
+        )
         self.assertIn("POSTMORTEM", html)
+
+    def test_string_tool_calls_in_meta_show_as_zero_in_subagent_tree(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = TraceStore(tmp.name)
+        for sid, parent, depth in (("root", "", 0), ("child", "root", 1)):
+            store.create_session(SessionMeta(session_id=sid, parent_session_id=parent, depth=depth))
+            store.append_event(sid, _make_event(EventType.SESSION_START, 0.0, sid))
+            meta_path = store.base_dir / sid / "meta.json"
+            meta = json.loads(meta_path.read_text())
+            meta["tool_calls"] = HTML_PAYLOAD
+            meta_path.write_text(json.dumps(meta))
+
+        html = render_html(store, "root", include_content=True)
+
+        # The section is left out without a message if rendering it raises.
+        self.assertIn("<h2>Subagent Tree</h2>", html)
+        self.assertNotIn(HTML_PAYLOAD, html)
+        self.assertNotIn(html_escape(HTML_PAYLOAD), html)
+        self.assertIn("&nbsp;·&nbsp;0 tools", html)
+
+
+class TestPacketCost(unittest.TestCase):
+    def _html(self, events: list[TraceEvent]) -> str:
+        store, tmp = _make_store(events, "cost1")
+        self.addCleanup(tmp.cleanup)
+        return render_html(store, "cost1")
+
+    def test_cost_not_captured_without_model_or_token_usage(self):
+        html = self._html(_basic_events("cost1"))
+        self.assertIn(
+            '<div class="meta-label">Est. cost</div>\n'
+            '        <div class="meta-value">not captured</div>',
+            html,
+        )
+        self.assertNotIn("Cost Breakdown", html)
+        self.assertNotRegex(html, r"\$\d+\.\d{4}")
+
+    def test_recorded_model_shows_estimated_cost(self):
+        events = _basic_events("cost1")
+        events.insert(2, _make_event(
+            EventType.LLM_REQUEST, 1.5, "cost1", model="claude-sonnet-4-5",
+        ))
+        html = self._html(events)
+        self.assertIn("Estimated Cost Breakdown", html)
+        self.assertRegex(
+            html,
+            r'<div class="meta-label">Est\. cost</div>\s*'
+            r'<div class="meta-value">\$\d+\.\d{4}</div>',
+        )
 
 
 _SENTINELS = (
@@ -253,7 +366,11 @@ class TestShareDryRun(unittest.TestCase):
             self.store.append_event(self.session_id, event)
         self.store.update_meta(meta)
         add_annotation(self.store, self.session_id,
-                       Annotation(label="sentinel-label-7e44", note="sentinel-note-2f58"))
+                       Annotation(
+                           label="sentinel-label-7e44",
+                           note="sentinel-note-2f58",
+                           shareable=True,
+                       ))
         add_annotation(self.store, self.session_id, Annotation(label="decision"))
 
         # Default share output lands in the working directory, which is inside the snapshot root.
@@ -272,17 +389,20 @@ class TestShareDryRun(unittest.TestCase):
         args = build_parser().parse_args(["share"])
         self.assertFalse(args.dry_run)
         self.assertIsNone(args.format)
+        self.assertFalse(args.include_content)
         args = build_parser().parse_args(["share", "abc", "--dry-run", "--format", "json"])
         self.assertTrue(args.dry_run)
         self.assertEqual(args.format, "json")
+        args = build_parser().parse_args(["share", "abc", "--include-content"])
+        self.assertTrue(args.include_content)
 
-    def test_text_preview_reports_include_content_counts(self):
+    def test_text_preview_reports_minimized_counts(self):
         code, out, err = self._run(self.session_id[:8], "--dry-run")
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
         self.assertIn("no HTML written or opened", out)
         self.assertIn(f"Session: {self.session_id}\n", out)
-        self.assertIn("Mode: include_content", out)
+        self.assertIn("Mode: minimized", out)
         expected = {
             "events": 7,
             "prompts": 1,
@@ -291,10 +411,15 @@ class TestShareDryRun(unittest.TestCase):
             "tool results": 1,
             "command-bearing events": 1,
             "path-bearing events": 1,
-            "annotations": 2,
+            "included annotations": 1,
+            "source annotations": 2,
+            "omitted annotations": 1,
             "content-rich events": 5,
+            "minimized content-rich events": 5,
             "redacted events": 0,
             "unredacted content-rich events": 5,
+            "sensitive-field warnings": 1,
+            "anonymization actions": 0,
         }
         for label, count in expected.items():
             self.assertRegex(out, rf"(?m)^  {re.escape(label)}:\s+{count}$")
@@ -303,18 +428,23 @@ class TestShareDryRun(unittest.TestCase):
         code, out, err = self._run(self.session_id, "--dry-run", "--format", "json")
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
-        expected = build_disclosure_preview(
-            self.store.load_events(self.session_id), annotation_count=2, include_content=True
+        expected = build_share_disclosure_preview(
+            self.store,
+            self.session_id,
         ).to_dict()
         payload = json.loads(out)
         self.assertEqual(payload, {"session_id": self.session_id, **expected})
-        self.assertEqual(payload["mode"], "include_content")
+        self.assertEqual(payload["mode"], "minimized")
 
     def test_text_rows_cover_every_count_field(self):
         keys = [key for _label, key in _DISCLOSURE_TEXT_ROWS]
         labels = [label for label, _key in _DISCLOSURE_TEXT_ROWS]
-        fields = {field.name for field in dataclasses.fields(DisclosurePreview)}
-        self.assertEqual(set(keys), fields - {"schema_version", "mode"})
+        fields = {
+            field.name
+            for field in dataclasses.fields(DisclosurePreview)
+            if field.type in (int, "int")
+        }
+        self.assertEqual(set(keys), fields - {"schema_version"})
         self.assertEqual(len(keys), len(set(keys)))
         self.assertEqual(len(labels), len(set(labels)))
 
@@ -333,7 +463,10 @@ class TestShareDryRun(unittest.TestCase):
         secrets = ("sentinel-token-3d7b", "/sentinel/mcp-repo-9a1c")
         html = render_html(self.store, session_id)
         for value in secrets:
-            self.assertIn(value, html)
+            self.assertNotIn(value, html)
+        full_html = render_html(self.store, session_id, include_content=True)
+        for value in secrets:
+            self.assertIn(value, full_html)
 
         code, out, err = self._run(session_id, "--dry-run", "--format", "json")
         self.assertEqual((code, err), (0, ""))
@@ -367,13 +500,14 @@ class TestShareDryRun(unittest.TestCase):
         self.assertEqual(props["exit_code"], 0)
         self.assertNotIn(self.session_id, json.dumps(props))
         notice.assert_called_once()
-        self.assertIn("Mode: include_content", out.getvalue())
+        self.assertIn("Mode: minimized", out.getvalue())
         self.assertEqual(_tree_snapshot(self.root), before)
 
     def test_only_dry_run_is_tagged_in_telemetry(self):
         cases = (
             (("share", "--dry-run"), "dry_run"),
             (("share", "abc", "--dry-run", "--format", "json", "-o", "x.html"), "dry_run"),
+            (("share", "abc", "--include-content", "--dry-run"), "dry_run"),
             (("share",), None),
             (("share", "abc", "-o", "x.html", "--open", "--postmortem"), None),
             (("share", "--assignment", "-o", "x.zip"), None),
@@ -391,8 +525,13 @@ class TestShareDryRun(unittest.TestCase):
 
     def test_preview_never_prints_values(self):
         html = render_html(self.store, self.session_id)
-        for value in _SENTINELS:
+        for value in _SENTINELS[:5]:
+            self.assertNotIn(value, html)
+        for value in _SENTINELS[5:]:
             self.assertIn(value, html)
+        full_html = render_html(self.store, self.session_id, include_content=True)
+        for value in _SENTINELS:
+            self.assertIn(value, full_html)
         for argv in (("--dry-run",), ("--dry-run", "--format", "json")):
             code, out, err = self._run(self.session_id, *argv)
             self.assertEqual(code, 0)
@@ -417,7 +556,7 @@ class TestShareDryRun(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(_tree_snapshot(self.root), before)
         self.assertNotIn("<html", out)
-        self.assertIn("Mode: include_content", out)
+        self.assertIn("Mode: minimized", out)
         self.assertIn("ignores --output, --stdout, --open; no HTML was written or opened", err)
 
     def test_dry_run_without_output_flags_writes_nothing(self):
@@ -446,9 +585,20 @@ class TestShareDryRun(unittest.TestCase):
         self.assertEqual(_tree_snapshot(self.root), before)
 
     def test_postmortem_does_not_change_counts(self):
-        _, plain, _ = self._run(self.session_id, "--dry-run", "--format", "json")
+        _, plain, _ = self._run(
+            self.session_id,
+            "--include-content",
+            "--dry-run",
+            "--format",
+            "json",
+        )
         code, with_postmortem, err = self._run(
-            self.session_id, "--dry-run", "--postmortem", "--format", "json"
+            self.session_id,
+            "--include-content",
+            "--dry-run",
+            "--postmortem",
+            "--format",
+            "json",
         )
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
@@ -460,14 +610,38 @@ class TestShareDryRun(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("Session not found: nosuchsession", err)
 
-    def test_default_share_still_writes_html(self):
+    def test_default_share_writes_minimized_html(self):
         code, out, err = self._run(self.session_id)
         self.assertEqual(code, 0)
         self.assertEqual(out, "")
-        self.assertIn("Created:", err)
+        self.assertIn("Created privacy-minimized evidence packet:", err)
+        self.assertIn("--include-content", err)
         html = (self.workdir / f"session-{self.session_id[:12]}.html").read_text(encoding="utf-8")
         self.assertIn("<!DOCTYPE html>", html)
-        self.assertIn("sentinel-prompt-41f7", html)
+        self.assertNotIn("sentinel-prompt-41f7", html)
+        self.assertNotIn("sentinel-command-8c2e", html)
+        self.assertNotIn("sentinel-result-b3a1", html)
+        self.assertNotIn("sentinel-response-06cd", html)
+        self.assertNotIn("/sentinel/dir-5d90/file.py", html)
+        self.assertIn("sentinel-note-2f58", html)
+        self.assertNotIn("[decision]", html)
+        self.assertIn('"mode": "minimized"', html)
+
+    def test_include_content_restores_full_replay(self):
+        code, out, err = self._run(self.session_id, "--include-content")
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("Created full-content evidence packet:", err)
+        self.assertIn("may contain sensitive values", err)
+        html = (self.workdir / f"session-{self.session_id[:12]}.html").read_text(encoding="utf-8")
+        for value in _SENTINELS:
+            self.assertIn(value, html)
+        self.assertIn('"mode": "include_content"', html)
+
+    def test_postmortem_requires_include_content(self):
+        code, out, err = self._run(self.session_id, "--postmortem")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("--postmortem", err)
+        self.assertIn("--include-content", err)
 
 
 # ---------------------------------------------------------------------------

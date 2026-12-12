@@ -6,7 +6,9 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -16,11 +18,19 @@ from agent_trace.context_score import (
     CAVEATS,
     TEXT_CAVEAT,
     build_context_score_report,
+    cmd_context_score,
     format_context_score_json,
     format_context_score_text,
 )
+from agent_trace.cost import estimate_cost
+from agent_trace.lint import lint_session
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
+
+try:
+    from test_dashboard import _codex_session
+except ImportError:  # pragma: no cover - package-style test discovery
+    from tests.test_dashboard import _codex_session
 
 
 def _write_snapshots(root, snapshots):
@@ -261,6 +271,216 @@ class TestContextScore(unittest.TestCase):
         description = sub_action.choices["context-score"].description
         self.assertIn("Not an outcome score", description)
         self.assertIn("50 = no change vs baseline", description)
+
+    def _run_command(self, *argv):
+        """Run cmd_context_score with these CLI arguments. Return (exit code, stdout, stderr)."""
+        args = build_parser().parse_args(list(argv))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cmd_context_score(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def _chdir(self, path):
+        old = os.getcwd()
+        os.chdir(path)
+        self.addCleanup(os.chdir, old)
+
+    def test_command_reads_the_current_directory_and_the_trace_dir(self):
+        """The command read the context file and the snapshots next to the
+        trace dir, so with a trace dir outside the repository it found
+        neither. With AGENT_STRACE_WORKSPACE set, the sessions are in a
+        workspace of the trace dir and the snapshots stay at its root."""
+        self._chdir(self.tmpdir)
+        now = time.time()
+        for workspace in ("", "team1"):
+            with self.subTest(workspace=workspace), \
+                    patch.dict(os.environ, {"AGENT_STRACE_WORKSPACE": workspace}):
+                traces = Path(tempfile.mkdtemp()) / "traces"
+                store = TraceStore(traces)
+                snapshots = [
+                    _snapshot("old111", now - 1000, "oldsha", "old"),
+                    _snapshot("new222", now - 500, "newsha", "new"),
+                ]
+                for snapshot in snapshots:
+                    snapshot.workspace = os.path.realpath(self.tmpdir)
+                traces.mkdir()
+                (traces / ".config-snapshots.json").write_text(
+                    json.dumps([snapshot.to_dict() for snapshot in snapshots])
+                )
+                _session(store, now - 900, 1, [_tool("Read", file_path="src/app.py"), _end()])
+                _session(store, now - 400, 2, [_tool("Read", file_path="src/app.py"), _end()])
+
+                code, out, _ = self._run_command(
+                    "--trace-dir", str(traces), "context-score",
+                    "--format", "json", "--min-sessions", "1", "--history", "1",
+                )
+
+                self.assertEqual(code, 0)
+                versions = json.loads(out)["versions"]
+                self.assertEqual(
+                    [(v["version_hash"], v["label"], v["session_count"]) for v in versions],
+                    [("oldsha", "old", 1), ("newsha", "new", 1)],
+                )
+
+    def test_command_reads_the_snapshots_of_older_versions(self):
+        """Older versions kept the snapshots of <parent>/custom in
+        <parent>/.agent-traces. They were no longer read, so the command
+        found no version history."""
+        self._chdir(self.tmpdir)
+        now = time.time()
+        traces = self.tmpdir / "custom"
+        store = TraceStore(traces)
+        _write_snapshots(self.tmpdir, [
+            _snapshot("old111", now - 1000, "oldsha", "old"),
+            _snapshot("new222", now - 500, "newsha", "new"),
+        ])
+        _session(store, now - 900, 1, [_tool("Read", file_path="src/app.py"), _end()])
+        _session(store, now - 400, 2, [_tool("Read", file_path="src/app.py"), _end()])
+
+        code, out, _ = self._run_command(
+            "--trace-dir", str(traces), "context-score",
+            "--format", "json", "--min-sessions", "1", "--history", "1",
+        )
+
+        self.assertEqual(code, 0)
+        versions = json.loads(out)["versions"]
+        self.assertEqual(
+            [(v["version_hash"], v["label"], v["session_count"]) for v in versions],
+            [("oldsha", "old", 1), ("newsha", "new", 1)],
+        )
+
+    @unittest.skipIf(os.name == "nt", "Windows cannot remove the current directory")
+    def test_deleted_current_directory_is_an_error(self):
+        gone = self.tmpdir / "gone"
+        gone.mkdir()
+        self._chdir(gone)
+        gone.rmdir()
+        code, out, err = self._run_command("--trace-dir", str(self.trace_dir), "context-score")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, "error: cannot read the current directory: FileNotFoundError\n")
+
+
+class TestContextScoreUnpricedSessions(unittest.TestCase):
+    """Cost is the `agent-strace cost` total; sessions it refuses are not $0."""
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.store = TraceStore(self.tmpdir / ".agent-traces")
+        (self.tmpdir / "AGENTS.md").write_text("Scope:\n- src/**\n")
+
+    def _report(self, **kwargs):
+        kwargs.setdefault("min_sessions", 1)
+        return build_context_score_report(
+            self.store, self.tmpdir, context_file="AGENTS.md", history_days=1, **kwargs
+        )
+
+    def test_unpriceable_sessions_are_left_out_of_avg_cost(self):
+        now = time.time()
+        priced = _codex_session(self.store, started_at=now - 30)
+        _codex_session(self.store, prompt_data=[], started_at=now - 20)
+        broken = _codex_session(self.store, started_at=now - 10)
+        with open(self.store.base_dir / broken / "events.ndjson", "a") as f:
+            f.write("not json\n")
+        want = estimate_cost(self.store, priced).total_cost
+
+        report = self._report()
+        version = report.current
+        costs = {s.session_id: s.cost for s in version.sessions}
+        self.assertEqual(costs.pop(priced), want)
+        self.assertEqual(list(costs.values()), [None, None])
+        self.assertEqual(version.unpriced_sessions, 2)
+        self.assertEqual(version.avg_cost, want)
+
+        buf = io.StringIO()
+        format_context_score_text(report, buf)
+        self.assertIn(f"  cost/session: ${want:.4f} (2 not priced)\n", buf.getvalue())
+        self.assertNotIn("$0.0000", buf.getvalue())
+        data = json.loads(format_context_score_json(report))
+        self.assertEqual(data["current"]["avg_cost"], want)
+        self.assertEqual(data["current"]["unpriced_sessions"], 2)
+
+    def test_no_priced_session_has_unknown_avg_cost(self):
+        _codex_session(self.store, prompt_data=[], started_at=time.time() - 10)
+        report = self._report()
+        self.assertIsNone(report.current.avg_cost)
+        buf = io.StringIO()
+        format_context_score_text(report, buf)
+        self.assertIn("  cost/session: n/a (1 not priced)\n", buf.getvalue())
+        data = json.loads(format_context_score_json(report))
+        self.assertIsNone(data["current"]["avg_cost"])
+
+    def test_unpriced_baseline_does_not_score_cost(self):
+        now = time.time()
+        _write_snapshots(self.tmpdir, [
+            _snapshot("old111", now - 1000, "oldsha", "old"),
+            _snapshot("new222", now - 500, "newsha", "new"),
+        ])
+        for i in range(2):
+            _codex_session(self.store, prompt_data=[], started_at=now - 900 + i)
+        for i in range(2):
+            _codex_session(self.store, started_at=now - 400 + i)
+
+        report = self._report(compare=True, min_sessions=2)
+        self.assertEqual(report.baseline.unpriced_sessions, 2)
+        cost = next(d for d in report.dimensions if d.name == "Cost efficiency")
+        self.assertIsNone(cost.baseline_value)
+        self.assertIsNone(cost.score)
+        self.assertFalse(cost.sufficient_data)
+        tools = next(d for d in report.dimensions if d.name == "Tool efficiency")
+        self.assertTrue(tools.sufficient_data)
+        buf = io.StringIO()
+        format_context_score_text(report, buf)
+        self.assertIn("  cost/session: n/a (2 not priced)\n", buf.getvalue())
+
+    def test_pricing_bugs_are_not_hidden(self):
+        _codex_session(self.store, started_at=time.time() - 10)
+        with patch("agent_trace.context_score.session_cost", side_effect=TypeError("bug")):
+            with self.assertRaises(TypeError):
+                self._report()
+
+
+class TestContextScoreUnlintedSessions(unittest.TestCase):
+    """Sessions lint could not fully check are not counted as 0 findings."""
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.store = TraceStore(self.tmpdir / ".agent-traces")
+        (self.tmpdir / "AGENTS.md").write_text("Scope:\n- src/**\n")
+
+    def _report(self):
+        report = build_context_score_report(
+            self.store, self.tmpdir, context_file="AGENTS.md", history_days=1, min_sessions=1
+        )
+        buf = io.StringIO()
+        format_context_score_text(report, buf)
+        return report, buf.getvalue(), json.loads(format_context_score_json(report))
+
+    def test_refused_session_is_left_out_of_lint_averages(self):
+        now = time.time()
+        linted = _codex_session(self.store, started_at=now - 20)
+        _codex_session(self.store, prompt_data=[], started_at=now - 10)
+        want = float(len(lint_session(self.store, linted).findings))
+
+        report, text, data = self._report()
+        self.assertEqual(report.current.linted_session_count, 1)
+        self.assertEqual(report.current.lint_per_session, want)
+        self.assertIn(f"  lint findings/session: {want:.1f} (1 not linted)\n", text)
+        self.assertEqual(data["current"]["unlinted_sessions"], 1)
+
+    def test_rule_that_could_not_run_makes_lint_unavailable(self):
+        _codex_session(self.store, started_at=time.time() - 10)
+
+        def broken(events, cfg):
+            raise RuntimeError("boom")
+
+        with patch.dict("agent_trace.lint._RULES", {"no-output": broken}):
+            report, text, data = self._report()
+        self.assertIsNone(report.current.lint_per_session)
+        self.assertIsNone(report.current.redundant_reads_per_session)
+        self.assertIsNone(report.current.context_saturation_rate)
+        self.assertIn("  lint findings/session: n/a (1 not linted)\n", text)
+        self.assertIsNone(data["current"]["lint_per_session"])
+        self.assertEqual(data["current"]["unlinted_sessions"], 1)
 
 
 if __name__ == "__main__":

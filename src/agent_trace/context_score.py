@@ -10,21 +10,20 @@ import argparse
 import fnmatch
 import hashlib
 import json
-import os
-import re
 import sys
 import time as _time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
-from .config_watch import ConfigSnapshot, _load_snapshots
-from .cost import estimate_cost
+from .config_watch import ConfigSnapshot, _load_snapshots, current_workspace
+from .cost import session_cost
 from .event_data import require_object_event_data
 from .freshness import _parse_scope_from_agents_md
 from .lint import lint_session
-from .models import EventType, SessionMeta, TraceEvent
+from .models import EventType, SessionMeta, TraceEvent, usable_count, usable_time
 from .postmortem import _detect_agents_md_violations, _load_agents_md
+from .skills import _resolve, file_reads
 from .store import TraceStore
 
 
@@ -39,8 +38,8 @@ CAVEATS = (
     "Before/after only: no task-mix control, no confidence intervals.",
     "Baseline is the oldest version, or the previous version with --compare.",
     "Sessions that start before the first config-watch snapshot count as the current version.",
-    "Cost is estimated from event size (chars/4), not recorded token usage.",
-    "Ignores skills and whether the agent read the context file.",
+    "Cost is the `agent-strace cost` estimate; sessions it cannot price are left out of cost averages.",
+    "Ignores skills and whether the agent read the context file; use skills eval compliance cases for controlled evidence.",
 )
 
 
@@ -50,11 +49,12 @@ class SessionContextMetrics:
     version_hash: str
     version_label: str
     started_at: float
-    cost: float
+    cost: float | None
     tool_calls: int
-    lint_findings: int
-    redundant_reads: int
-    context_saturation: int
+    # None when lint refused the session or a lint rule could not run.
+    lint_findings: int | None
+    redundant_reads: int | None
+    context_saturation: int | None
     scope_violations: int
     instruction_violations: int
 
@@ -72,30 +72,55 @@ class VersionScore:
         return len(self.sessions)
 
     @property
-    def avg_cost(self) -> float:
-        return _avg([s.cost for s in self.sessions])
+    def priced_session_count(self) -> int:
+        return sum(1 for s in self.sessions if s.cost is not None)
+
+    @property
+    def unpriced_sessions(self) -> int:
+        return self.session_count - self.priced_session_count
+
+    @property
+    def avg_cost(self) -> float | None:
+        """Average cost of the priced sessions, or None when none is priced."""
+        costs = [s.cost for s in self.sessions if s.cost is not None]
+        return _avg(costs) if costs else None
 
     @property
     def avg_tool_calls(self) -> float:
         return _avg([s.tool_calls for s in self.sessions])
 
     @property
-    def lint_per_session(self) -> float:
-        return _avg([s.lint_findings for s in self.sessions])
+    def linted_session_count(self) -> int:
+        return sum(1 for s in self.sessions if s.lint_findings is not None)
+
+    @property
+    def unlinted_sessions(self) -> int:
+        return self.session_count - self.linted_session_count
+
+    def _linted(self) -> list[SessionContextMetrics]:
+        return [s for s in self.sessions if s.lint_findings is not None]
+
+    @property
+    def lint_per_session(self) -> float | None:
+        """Average over linted sessions, or None when none was linted."""
+        linted = self._linted()
+        return _avg([s.lint_findings for s in linted]) if linted else None
 
     @property
     def scope_violations_per_session(self) -> float:
         return _avg([s.scope_violations for s in self.sessions])
 
     @property
-    def redundant_reads_per_session(self) -> float:
-        return _avg([s.redundant_reads for s in self.sessions])
+    def redundant_reads_per_session(self) -> float | None:
+        linted = self._linted()
+        return _avg([s.redundant_reads for s in linted]) if linted else None
 
     @property
-    def context_saturation_rate(self) -> float:
-        if not self.sessions:
-            return 0.0
-        return sum(1 for s in self.sessions if s.context_saturation > 0) / len(self.sessions)
+    def context_saturation_rate(self) -> float | None:
+        linted = self._linted()
+        if not linted:
+            return None
+        return sum(1 for s in linted if s.context_saturation > 0) / len(linted)
 
     @property
     def instruction_violation_rate(self) -> float:
@@ -107,7 +132,7 @@ class VersionScore:
 @dataclass
 class DimensionScore:
     name: str
-    current_value: float
+    current_value: float | None
     baseline_value: float | None
     change_pct: float | None
     score: float | None
@@ -209,6 +234,27 @@ def _event_path(event: TraceEvent) -> str:
     return str(args.get("file_path") or args.get("path") or "")
 
 
+def context_file_load_events(
+    events: list[TraceEvent],
+    workspace_root: Path,
+    context_file: str,
+) -> list[TraceEvent]:
+    """Return recorded reads of one repository context file.
+
+    An event reads the files :func:`skills.file_reads` returns, with relative
+    paths resolved against *workspace_root*.
+    """
+    root = str(workspace_root)
+    target = _resolve(context_file, root)
+    if not target:
+        return []
+    return [
+        event
+        for event in events
+        if any(resolved == target for _, resolved in file_reads(event, root))
+    ]
+
+
 def _tool_calls(events: list[TraceEvent]) -> int:
     return sum(1 for event in events if event.event_type == EventType.TOOL_CALL)
 
@@ -226,18 +272,24 @@ def _scope_violations(events: list[TraceEvent], scope_globs: list[str]) -> int:
     return count
 
 
-def _session_cost(store: TraceStore, session_id: str) -> float:
+def _session_cost(events: list[TraceEvent], session_id: str) -> float | None:
+    """Return the `agent-strace cost` total, or None when it refuses the session."""
     try:
-        return estimate_cost(store, session_id).total_cost
-    except Exception:
-        return 0.0
+        return session_cost(events, session_id=session_id)
+    except ValueError:
+        return None
 
 
-def _session_lint(store: TraceStore, session_id: str) -> tuple[int, int, int]:
+def _session_lint(
+    store: TraceStore, session_id: str,
+) -> tuple[int, int, int] | None:
+    """Return lint totals, or None when lint refuses the session or a rule fails."""
     try:
         report = lint_session(store, session_id)
     except Exception:
-        return 0, 0, 0
+        return None
+    if report.rule_errors:
+        return None
     redundant = sum(1 for finding in report.findings if finding.rule == "redundant-read")
     saturation = sum(1 for finding in report.findings if finding.rule == "context-saturation")
     return len(report.findings), redundant, saturation
@@ -266,21 +318,24 @@ def _session_metrics(
 ) -> SessionContextMetrics:
     try:
         events = store.load_events(meta.session_id)
+        loaded = True
     except Exception:
         events = []
+        loaded = False
     require_object_event_data(
         events,
         event_types=_metrics_data_event_types(scope_globs, instruction_lines),
         session_id=meta.session_id,
     )
-    lint_count, redundant_reads, context_saturation = _session_lint(store, meta.session_id)
+    lint = _session_lint(store, meta.session_id)
+    lint_count, redundant_reads, context_saturation = lint if lint else (None, None, None)
     return SessionContextMetrics(
         session_id=meta.session_id,
         version_hash=version_hash,
         version_label=version_label,
         started_at=meta.started_at,
-        cost=_session_cost(store, meta.session_id),
-        tool_calls=_tool_calls(events) or getattr(meta, "tool_calls", 0) or 0,
+        cost=_session_cost(events, meta.session_id) if loaded else None,
+        tool_calls=_tool_calls(events) or usable_count(getattr(meta, "tool_calls", 0)),
         lint_findings=lint_count,
         redundant_reads=redundant_reads,
         context_saturation=context_saturation,
@@ -302,11 +357,11 @@ def _change_score(current: float, baseline: float | None) -> tuple[float | None,
 
 def _dimension(
     name: str,
-    current_value: float,
+    current_value: float | None,
     baseline_value: float | None,
     sufficient_data: bool,
 ) -> DimensionScore:
-    if not sufficient_data:
+    if not sufficient_data or current_value is None or baseline_value is None:
         return DimensionScore(name, current_value, baseline_value, None, None, False)
     change, score = _change_score(current_value, baseline_value)
     return DimensionScore(name, current_value, baseline_value, change, score, True)
@@ -317,7 +372,7 @@ def _suggestions(current: VersionScore | None, context_file: Path) -> list[str]:
         return []
     suggestions: list[str] = []
     token_estimate = len(context_file.read_text(errors="replace")) // 4 if context_file.exists() else 0
-    if current.context_saturation_rate > 0.20 or token_estimate > 800:
+    if (current.context_saturation_rate or 0.0) > 0.20 or token_estimate > 800:
         suggestions.append(
             f"{context_file.name} may be too long; consider splitting scope and conventions."
         )
@@ -325,7 +380,7 @@ def _suggestions(current: VersionScore | None, context_file: Path) -> list[str]:
         suggestions.append(
             "Some instructions appear to be ignored; rephrase them as explicit prohibitions."
         )
-    if current.redundant_reads_per_session >= 1.0:
+    if (current.redundant_reads_per_session or 0.0) >= 1.0:
         suggestions.append(
             "High redundant-read rate; add specific file path exclusions or reading order guidance."
         )
@@ -349,12 +404,19 @@ def build_context_score_report(
     current_hash = _hash_file(file_path)
     now = _time.time()
     window_start = now - history_days * 86400
-    snapshots = sorted(_load_snapshots(workspace_root), key=lambda snapshot: snapshot.timestamp)
+    snapshots = sorted(
+        _load_snapshots(workspace_root, store.storage_root),
+        key=lambda snapshot: snapshot.timestamp,
+    )
 
     scope_globs = _parse_scope_from_agents_md(str(file_path))
     instruction_lines = _load_agents_md(file_path)
     versions: dict[str, VersionScore] = {}
-    metas = [meta for meta in store.list_sessions() if meta.started_at >= window_start]
+    # A start that is not a usable time is in no window.
+    metas = [
+        meta for meta in store.list_sessions()
+        if (started := usable_time(meta.started_at)) is not None and started >= window_start
+    ]
     for meta in metas:
         version_hash, label = _session_version(meta, snapshots, selected_file, current_hash)
         if version_hash not in versions:
@@ -386,12 +448,28 @@ def build_context_score_report(
         and (baseline is None or baseline.session_count >= min_sessions)
     )
 
+    # Cost compares only priced sessions, so each side needs enough of them.
+    cost_sufficient = bool(
+        sufficient
+        and baseline is not None
+        and current is not None
+        and current.priced_session_count >= min_sessions
+        and baseline.priced_session_count >= min_sessions
+    )
+    # Lint compares only linted sessions, the same way.
+    lint_sufficient = bool(
+        sufficient
+        and baseline is not None
+        and current is not None
+        and current.linted_session_count >= min_sessions
+        and baseline.linted_session_count >= min_sessions
+    )
     dimensions: list[DimensionScore] = []
     if current:
         dimensions = [
-            _dimension("Cost efficiency", current.avg_cost, baseline.avg_cost if baseline else None, sufficient and baseline is not None),
+            _dimension("Cost efficiency", current.avg_cost, baseline.avg_cost if baseline else None, cost_sufficient),
             _dimension("Tool efficiency", current.avg_tool_calls, baseline.avg_tool_calls if baseline else None, sufficient and baseline is not None),
-            _dimension("Lint violations", current.lint_per_session, baseline.lint_per_session if baseline else None, sufficient and baseline is not None),
+            _dimension("Lint violations", current.lint_per_session, baseline.lint_per_session if baseline else None, lint_sufficient),
             _dimension("Scope adherence", current.scope_violations_per_session, baseline.scope_violations_per_session if baseline else None, sufficient and baseline is not None),
         ]
 
@@ -421,6 +499,20 @@ def _fmt_change(value: float | None) -> str:
     return f"{value * 100:+.0f}%"
 
 
+def _fmt_avg_cost(version: VersionScore) -> str:
+    cost = "n/a" if version.avg_cost is None else f"${version.avg_cost:.4f}"
+    if version.unpriced_sessions:
+        cost += f" ({version.unpriced_sessions} not priced)"
+    return cost
+
+
+def _fmt_lint(version: VersionScore) -> str:
+    lint = "n/a" if version.lint_per_session is None else f"{version.lint_per_session:.1f}"
+    if version.unlinted_sessions:
+        lint += f" ({version.unlinted_sessions} not linted)"
+    return lint
+
+
 def format_context_score_text(report: ContextScoreReport, out: TextIO = sys.stdout) -> None:
     w = out.write
     current = report.current
@@ -448,18 +540,18 @@ def format_context_score_text(report: ContextScoreReport, out: TextIO = sys.stdo
 
     w("Current version stats:\n")
     w(f"  sessions: {current.session_count}\n")
-    w(f"  cost/session: ${current.avg_cost:.4f}\n")
+    w(f"  cost/session: {_fmt_avg_cost(current)}\n")
     w(f"  tool calls/session: {current.avg_tool_calls:.1f}\n")
-    w(f"  lint findings/session: {current.lint_per_session:.1f}\n")
+    w(f"  lint findings/session: {_fmt_lint(current)}\n")
     w(f"  scope violations/session: {current.scope_violations_per_session:.1f}\n")
 
     if report.baseline:
         base = report.baseline
         w("\nBaseline version stats:\n")
         w(f"  sessions: {base.session_count}\n")
-        w(f"  cost/session: ${base.avg_cost:.4f}\n")
+        w(f"  cost/session: {_fmt_avg_cost(base)}\n")
         w(f"  tool calls/session: {base.avg_tool_calls:.1f}\n")
-        w(f"  lint findings/session: {base.lint_per_session:.1f}\n")
+        w(f"  lint findings/session: {_fmt_lint(base)}\n")
         w(f"  scope violations/session: {base.scope_violations_per_session:.1f}\n")
 
     if report.suggestions:
@@ -479,8 +571,10 @@ def format_context_score_json(report: ContextScoreReport) -> str:
             "last_seen": version.last_seen,
             "session_count": version.session_count,
             "avg_cost": version.avg_cost,
+            "unpriced_sessions": version.unpriced_sessions,
             "avg_tool_calls": version.avg_tool_calls,
             "lint_per_session": version.lint_per_session,
+            "unlinted_sessions": version.unlinted_sessions,
             "scope_violations_per_session": version.scope_violations_per_session,
             "redundant_reads_per_session": version.redundant_reads_per_session,
             "context_saturation_rate": version.context_saturation_rate,
@@ -516,8 +610,10 @@ def format_context_score_json(report: ContextScoreReport) -> str:
 
 
 def cmd_context_score(args: argparse.Namespace) -> int:
+    workspace_root = current_workspace()
+    if workspace_root is None:
+        return 1
     store = TraceStore(args.trace_dir)
-    workspace_root = Path(args.trace_dir).parent
     report = build_context_score_report(
         store,
         workspace_root=workspace_root,

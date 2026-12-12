@@ -6,15 +6,34 @@ Supports filtering by event type and time range.
 
 from __future__ import annotations
 
+import html
+import json
 import sys
 import time
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
-from .event_data import require_object_event_data
-from .models import EventType, TraceEvent, SessionMeta
+from .event_data import (
+    duration_ms_of,
+    event_id_of,
+    object_field,
+    require_object_event_data,
+    require_usable_timestamps,
+    str_field,
+    str_list_field,
+)
+from .inert import inert
+from .models import (
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    usable_count,
+    usable_number,
+    usable_text,
+    usable_time,
+)
 from .store import TraceStore
 from .subagent import _returned_preview, _event_agent_id, subagent_label
 
@@ -141,8 +160,9 @@ def _tool_call_detail(tool_name: str, args: dict) -> str:
         path = args.get("file_path", "")
         old = args.get("old_string", args.get("old_text", ""))
         if path and old:
-            old_preview = str(old)[:60].replace("\n", " ")
-            if len(str(old)) > 60:
+            old = " ".join(str(old).split())
+            old_preview = old[:60]
+            if len(old) > 60:
                 old_preview += "..."
             return f"{path} (replacing: {old_preview})"
         if path:
@@ -165,7 +185,7 @@ def _tool_call_detail(tool_name: str, args: dict) -> str:
 
     # Agent: show the task
     if name == "agent" and "prompt" in args:
-        prompt = str(args["prompt"])
+        prompt = " ".join(str(args["prompt"]).split())
         if len(prompt) > 120:
             prompt = prompt[:120] + "..."
         return prompt
@@ -179,12 +199,25 @@ def _tool_call_detail(tool_name: str, args: dict) -> str:
     return ", ".join(args.keys())
 
 
+def _file_target(data: dict) -> str:
+    for key in ("path", "file_path", "uri"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
-    """Format a single event as a colored terminal line."""
+    """Format a single event as a colored terminal line.
+
+    Each value from the trace goes through inert() inside the colors, so an
+    escape code or a line break in it shows as text. In free text, such as a
+    prompt or a tool result, each run of whitespace becomes one space first.
+    """
     color = EVENT_COLORS.get(event.event_type, C.WHITE)
     icon = EVENT_ICONS.get(event.event_type, " ")
     ts = _format_timestamp(event.timestamp, base_ts)
-    duration = _format_duration(event.duration_ms)
+    duration = _format_duration(duration_ms_of(event))
 
     parts = [
         f"{C.GRAY}{ts}{C.RESET}",
@@ -192,59 +225,68 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
     ]
 
     if event.event_type == EventType.TOOL_CALL:
-        name = event.data.get("tool_name", "?")
-        args = event.data.get("arguments", {})
-        parts.append(f"{color}{C.BOLD}tool_call{C.RESET} {C.WHITE}{name}{C.RESET}")
+        name = str_field(event.data, "tool_name", "?")
+        args = object_field(event.data, "arguments", {})
+        parts.append(f"{color}{C.BOLD}tool_call{C.RESET} {C.WHITE}{inert(name)}{C.RESET}")
         _append_subagent_tag(parts, event)
         # Show the most useful argument value inline
         detail = _tool_call_detail(name, args)
         if detail:
-            parts.append(f"\n{C.GRAY}{'':>14}  {detail}{C.RESET}")
+            parts.append(f"\n{C.GRAY}{'':>14}  {inert(detail)}{C.RESET}")
 
     elif event.event_type == EventType.TOOL_RESULT:
         name = event.data.get("tool_name", "")
         result = event.data.get("result", "")
         preview = event.data.get("content_preview", "")
-        types = event.data.get("content_types", [])
+        types = str_list_field(event.data, "content_types", [])
         type_str = ",".join(types) if types else ""
         parts.append(f"{color}tool_result{C.RESET}")
         if name:
-            parts.append(f"{C.DIM}{name}{C.RESET}")
+            parts.append(f"{C.DIM}{inert(name)}{C.RESET}")
         _append_subagent_tag(parts, event)
         if type_str:
-            parts.append(f"{C.DIM}[{type_str}]{C.RESET}")
+            parts.append(f"{C.DIM}[{inert(type_str)}]{C.RESET}")
         parts.append(f"{duration}")
+        read_meta = event.data.get("read")
+        if isinstance(read_meta, dict):
+            from .read_context import format_read_summary
+
+            parts.append(f"\n{C.GRAY}{'':>14}  {inert(format_read_summary(read_meta))}{C.RESET}")
         # Show a preview of the result
         output = result or preview
         if output:
-            output = _strip_markdown(str(output))
+            output = " ".join(_strip_markdown(str(output)).split())
             output_preview = output[:120]
             if len(output) > 120:
                 output_preview += "..."
-            parts.append(f"\n{C.GRAY}{'':>14}  {output_preview}{C.RESET}")
+            parts.append(f"\n{C.GRAY}{'':>14}  {inert(output_preview)}{C.RESET}")
 
     elif event.event_type == EventType.LLM_REQUEST:
         model = event.data.get("model", "")
         count = event.data.get("message_count", 0)
         parts.append(f"{color}{C.BOLD}llm_request{C.RESET}")
         if model:
-            parts.append(f"{C.DIM}{model}{C.RESET}")
-        parts.append(f"{C.DIM}({count} messages){C.RESET}")
+            parts.append(f"{C.DIM}{inert(model)}{C.RESET}")
+        parts.append(f"{C.DIM}({inert(count)} messages){C.RESET}")
 
     elif event.event_type == EventType.LLM_RESPONSE:
         tokens = event.data.get("total_tokens", 0)
         parts.append(f"{color}llm_response{C.RESET}")
         if tokens:
-            parts.append(f"{C.DIM}({tokens} tokens){C.RESET}")
+            parts.append(f"{C.DIM}({inert(tokens)} tokens){C.RESET}")
+        status = event.data.get("status")
+        if status in ("failed", "cancelled"):
+            parts.append(f"{C.RED}{status}{C.RESET}")
+            error = event.data.get("error")
+            if isinstance(error, str) and error.strip():
+                parts.append(f"{C.DIM}{inert(' '.join(error.split())[:80])}{C.RESET}")
+        _append_subagent_tag(parts, event)
         parts.append(f"{duration}")
 
-    elif event.event_type == EventType.FILE_READ:
-        uri = event.data.get("uri", "")
-        parts.append(f"{color}file_read{C.RESET} {C.DIM}{uri}{C.RESET}")
-
-    elif event.event_type == EventType.FILE_WRITE:
-        uri = event.data.get("uri", "")
-        parts.append(f"{color}file_write{C.RESET} {C.DIM}{uri}{C.RESET}")
+    elif event.event_type in (EventType.FILE_READ, EventType.FILE_WRITE):
+        # Hooks record "path"; the MCP proxy records "uri".
+        target = _file_target(event.data)
+        parts.append(f"{color}{event.event_type.value}{C.RESET} {C.DIM}{inert(target)}{C.RESET}")
 
     elif event.event_type == EventType.ERROR:
         msg = event.data.get("message", "") or event.data.get("error", "")
@@ -252,71 +294,72 @@ def format_event(event: TraceEvent, base_ts: float | None = None) -> str:
         code = event.data.get("code", "")
         parts.append(f"{color}{C.BOLD}error{C.RESET}")
         if name:
-            parts.append(f"{C.RED}{name}{C.RESET}")
+            parts.append(f"{C.RED}{inert(name)}{C.RESET}")
         _append_subagent_tag(parts, event)
         if code:
-            parts.append(f"{C.DIM}(code: {code}){C.RESET}")
+            parts.append(f"{C.DIM}(code: {inert(code)}){C.RESET}")
         if msg:
-            msg = _strip_markdown(str(msg))
+            msg = " ".join(_strip_markdown(str(msg)).split())
             msg_preview = msg[:150]
             if len(msg) > 150:
                 msg_preview += "..."
-            parts.append(f"\n{C.GRAY}{'':>14}  {C.RED}{msg_preview}{C.RESET}")
+            parts.append(f"\n{C.GRAY}{'':>14}  {C.RED}{inert(msg_preview)}{C.RESET}")
 
     elif event.event_type == EventType.SESSION_START:
-        cmd = event.data.get("command", [])
+        cmd = str_list_field(event.data, "command", [])
         parts.append(f"{color}{C.BOLD}session_start{C.RESET}")
         if cmd:
-            parts.append(f"{C.DIM}{' '.join(cmd)}{C.RESET}")
+            parts.append(f"{C.DIM}{inert(' '.join(cmd))}{C.RESET}")
 
     elif event.event_type == EventType.SESSION_END:
         exit_code = event.data.get("exit_code", "?")
         parts.append(f"{color}{C.BOLD}session_end{C.RESET}")
-        parts.append(f"{C.DIM}exit={exit_code}{C.RESET}")
+        parts.append(f"{C.DIM}exit={inert(exit_code)}{C.RESET}")
         parts.append(f"{duration}")
 
     elif event.event_type == EventType.DECISION:
         choice = event.data.get("choice", "")
-        reason = event.data.get("reason", "")
-        parts.append(f"{color}{C.BOLD}decision{C.RESET} {C.WHITE}{choice}{C.RESET}")
+        reason = str_field(event.data, "reason", "")
+        parts.append(f"{color}{C.BOLD}decision{C.RESET} {C.WHITE}{inert(choice)}{C.RESET}")
         if reason:
-            parts.append(f"\n{C.GRAY}{'':>14}  reason: {reason[:120]}{C.RESET}")
+            reason = " ".join(reason.split())
+            parts.append(f"\n{C.GRAY}{'':>14}  reason: {inert(reason[:120])}{C.RESET}")
 
     elif event.event_type == EventType.USER_PROMPT:
-        prompt = event.data.get("prompt", "")
+        prompt = " ".join(str_field(event.data, "prompt", "").split())
         preview = prompt[:150]
         if len(prompt) > 150:
             preview += "..."
         parts.append(f"{color}{C.BOLD}user_prompt{C.RESET}")
-        parts.append(f"\n{C.GRAY}{'':>14}  \"{preview}\"{C.RESET}")
+        parts.append(f"\n{C.GRAY}{'':>14}  \"{inert(preview)}\"{C.RESET}")
 
     elif event.event_type == EventType.ASSISTANT_RESPONSE:
-        text = event.data.get("text", "")
-        text = _strip_markdown(text)
+        text = str_field(event.data, "text", "")
+        text = " ".join(_strip_markdown(text).split())
         preview = text[:200]
         if len(text) > 200:
             preview += "..."
         parts.append(f"{color}{C.BOLD}assistant_response{C.RESET}")
         if preview:
-            parts.append(f"\n{C.GRAY}{'':>14}  \"{preview}\"{C.RESET}")
+            parts.append(f"\n{C.GRAY}{'':>14}  \"{inert(preview)}\"{C.RESET}")
 
     elif event.event_type in (EventType.SUBAGENT_START, EventType.SUBAGENT_STOP):
         parts.append(f"{color}{C.BOLD}{event.event_type.value}{C.RESET}")
         agent = event.data.get("agent_type") or event.data.get("agent_name") or ""
         if agent:
-            parts.append(f"{C.WHITE}{agent}{C.RESET}")
+            parts.append(f"{C.WHITE}{inert(agent)}{C.RESET}")
         child = event.data.get("child_session_id", "")
         if child:
-            parts.append(f"{C.DIM}child={child}{C.RESET}")
+            parts.append(f"{C.DIM}child={inert(child)}{C.RESET}")
         agent_id = _event_agent_id(event.data)
         if agent_id:
-            parts.append(f"{C.DIM}agent={agent_id}{C.RESET}")
+            parts.append(f"{C.DIM}agent={inert(agent_id)}{C.RESET}")
         stop_reason = event.data.get("stop_reason", "")
         if stop_reason:
-            parts.append(f"{C.DIM}({stop_reason}){C.RESET}")
+            parts.append(f"{C.DIM}({inert(stop_reason)}){C.RESET}")
         returned = _returned_preview(event, limit=200)
         if returned:
-            parts.append(f"\n{C.GRAY}{'':>14}  returned: \"{returned}\"{C.RESET}")
+            parts.append(f"\n{C.GRAY}{'':>14}  returned: \"{inert(returned)}\"{C.RESET}")
 
     return " ".join(parts)
 
@@ -325,37 +368,75 @@ def _append_subagent_tag(parts: list[str], event: TraceEvent) -> None:
     """Tag an event recorded inside an in-session subagent."""
     label = subagent_label(event.data)
     if label:
-        parts.append(f"{C.MAGENTA}[subagent {label}]{C.RESET}")
+        parts.append(f"{C.MAGENTA}[subagent {inert(label)}]{C.RESET}")
+
+
+# Shown for a time or duration that meta.json does not hold in a usable form.
+_MISSING = "\u2014"
+
+
+def _duration_seconds(meta: SessionMeta, started: float | None) -> float | None:
+    """Return total_duration_ms in seconds, else ended_at - started_at.
+
+    ``started`` is the usable started_at, or None. Returns None when the
+    duration is unknown: the session never ended, or meta.json holds a
+    value that is not a usable number or time.
+    """
+    total_ms = usable_number(meta.total_duration_ms)
+    if total_ms:
+        return total_ms / 1000
+    ended = usable_time(meta.ended_at)
+    if ended and started is not None:
+        return ended - started
+    return None
+
+
+def _local_time(started: float | None) -> datetime | None:
+    """Return ``started`` as an aware local datetime, or None.
+
+    ``started`` comes from usable_time, so it is 9999-12-30T00:00:00Z or
+    earlier, and ``astimezone()`` accepts it in every time zone. On Windows,
+    ``astimezone()`` can still raise for a time that ``fromtimestamp``
+    accepts: before 1970-01-02, or within a day of the Windows limit near the
+    end of the year 3000.
+    """
+    if started is None:
+        return None
+    try:
+        return datetime.fromtimestamp(started).astimezone()
+    except (OverflowError, ValueError, OSError):
+        return None
 
 
 def format_summary(meta: SessionMeta) -> str:
     """Format session summary."""
-    started = datetime.fromtimestamp(meta.started_at).astimezone()
-    if meta.total_duration_ms:
-        duration_s = meta.total_duration_ms / 1000
-    elif meta.ended_at:
-        duration_s = meta.ended_at - meta.started_at
+    started = usable_time(meta.started_at)
+    started_local = _local_time(started)
+    if started_local is None:
+        started_str = _MISSING
     else:
-        duration_s = None
-
-    duration_str = f"{duration_s:.2f}s" if duration_s is not None else "—"
+        started_str = started_local.strftime("%Y-%m-%d %H:%M:%S %Z")
+    duration_s = _duration_seconds(meta, started)
+    duration_str = f"{duration_s:.2f}s" if duration_s is not None else _MISSING
 
     lines = [
-        f"",
+        "",
         f"{C.BOLD}Session Summary{C.RESET}",
         f"{C.GRAY}{'─' * 50}{C.RESET}",
         f"  Session:    {meta.session_id}",
-        f"  Started:    {started.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"  Started:    {started_str}",
         f"  Duration:   {duration_str}",
-        f"  Tool calls: {meta.tool_calls}",
-        f"  LLM reqs:   {meta.llm_requests}",
-        f"  Errors:     {meta.errors}",
+        f"  Tool calls: {usable_count(meta.tool_calls)}",
+        f"  LLM reqs:   {usable_count(meta.llm_requests)}",
+        f"  Errors:     {usable_count(meta.errors)}",
     ]
 
-    if meta.agent_name:
-        lines.insert(4, f"  Agent:      {meta.agent_name}")
-    if meta.command:
-        lines.insert(4, f"  Command:    {meta.command}")
+    agent = usable_text(meta.agent_name)
+    command = usable_text(meta.command)
+    if agent:
+        lines.insert(4, f"  Agent:      {inert(agent)}")
+    if command:
+        lines.insert(4, f"  Command:    {inert(command)}")
 
     lines.append(f"{C.GRAY}{'─' * 50}{C.RESET}")
     return "\n".join(lines)
@@ -407,6 +488,9 @@ def replay_session(
         session_events,
         indexes=[i for i, event in enumerate(session_events) if id(event) in shown],
     )
+    # The offsets and the summary read timestamps. Check every event, also
+    # the ones --filter and --limit hide.
+    require_usable_timestamps(session_events)
 
     base_ts = events[0].timestamp if events else None
 
@@ -469,27 +553,33 @@ def list_sessions(
 
     for meta in sessions:
         # Display in local time with timezone abbreviation (e.g. "06:45:46 IST")
-        started_local = datetime.fromtimestamp(meta.started_at).astimezone()
-        started_str = started_local.strftime("%Y-%m-%d %H:%M:%S ") + started_local.strftime("%Z")
-
-        # Prefer explicit total_duration_ms; fall back to ended_at - started_at;
-        # show "—" for sessions that never completed (crashed / still running).
-        if meta.total_duration_ms:
-            duration_str = f"{meta.total_duration_ms / 1000:>9.1f}s"
-        elif meta.ended_at:
-            duration_str = f"{meta.ended_at - meta.started_at:>9.1f}s"
+        started = usable_time(meta.started_at)
+        started_local = _local_time(started)
+        if started_local is None:
+            started_str = _MISSING
         else:
-            duration_str = f"{C.DIM}{'—':>9} {C.RESET}"
+            started_str = started_local.strftime("%Y-%m-%d %H:%M:%S ") + started_local.strftime("%Z")
 
-        err_color = C.RED if meta.errors > 0 else C.DIM
+        # Show the missing marker for sessions that never completed (crashed
+        # or still running) and for a time meta.json cannot give.
+        duration_s = _duration_seconds(meta, started)
+        if duration_s is not None:
+            duration_str = f"{duration_s:>9.1f}s"
+        else:
+            duration_str = f"{C.DIM}{_MISSING:>9} {C.RESET}"
+
+        # meta.json can hold any JSON value where a count belongs. One that
+        # is not a usable count shows as 0, as a missing count does.
+        errors = usable_count(meta.errors)
+        err_color = C.RED if errors > 0 else C.DIM
 
         out.write(
             f"  {meta.session_id:<18} "
             f"{started_str:<26} "
             f"{duration_str} "
-            f"{meta.tool_calls:>6} "
-            f"{meta.llm_requests:>5} "
-            f"{err_color}{meta.errors:>4}{C.RESET}\n"
+            f"{usable_count(meta.tool_calls):>6} "
+            f"{usable_count(meta.llm_requests):>5} "
+            f"{err_color}{errors:>4}{C.RESET}\n"
         )
 
     out.write(f"{C.GRAY}{'─' * 70}{C.RESET}\n")
@@ -497,15 +587,28 @@ def list_sessions(
     if tenant_id is not None:
         out.write(f"  {C.DIM}Tenant: {tenant_id}{C.RESET}\n")
     out.write(
-        f"  {C.DIM}Tools = MCP tool calls  "
-        f"LLM = sampling/createMessage or @trace_llm_call  "
-        f"Err = protocol errors{C.RESET}\n\n"
+        f"  {C.DIM}Tools = tool calls  "
+        f"LLM = model requests (hooks record none)  "
+        f"Err = failed tool calls and protocol errors{C.RESET}\n\n"
     )
 
 
 # ---------------------------------------------------------------------------
 # HTML replay viewer (#40)
 # ---------------------------------------------------------------------------
+
+def _script_json(value: object) -> str:
+    """Return compact JSON to embed in an HTML <script> element.
+
+    The HTML parser ends a script at "</script" and treats "<!--" in it
+    specially, whatever the JavaScript says. Writing every <, > and & as a
+    Unicode escape keeps event text from doing either, and JavaScript reads
+    the same value. The default ensure_ascii=True already escapes U+2028 and
+    U+2029.
+    """
+    text = json.dumps(value, separators=(",", ":"))
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
 
 _HTML_TEMPLATE = """\
 <!DOCTYPE html>
@@ -565,7 +668,7 @@ _HTML_TEMPLATE = """\
     <button id="btn-play" onclick="togglePlay()">⏸ Pause</button>
     <button onclick="showAll()">Show all</button>
   </div>
-  <div class="cost-counter">$<span id="cost">0.0000</span></div>
+  <div class="cost-counter"><span id="cost">{cost_initial}</span></div>
 </header>
 <div id="timeline">
   <input type="range" id="scrubber" min="0" max="{max_idx}" value="0" oninput="scrubTo(this.value)">
@@ -605,17 +708,24 @@ function renderEvent(ev, idx) {{
   div.className = 'event type-' + ev.event_type;
   div.id = 'ev-' + idx;
   const dur = ev.duration_ms ? (ev.duration_ms < 1000 ? ev.duration_ms.toFixed(0)+'ms' : (ev.duration_ms/1000).toFixed(1)+'s') : '';
-  div.innerHTML = `
-    <div class="event-header" onclick="toggle(${{idx}})">
-      <span class="ts">${{fmtTs(ev._offset||0)}}</span>
-      <span class="icon">${{icon(ev.event_type)}}</span>
-      <span class="type">${{ev.event_type}}</span>
-      <span class="summary">${{summary(ev)}}</span>
-      <span class="dur">${{dur}}</span>
-    </div>
-    <div class="event-body" id="body-${{idx}}">
-      <pre>${{JSON.stringify(ev.data||{{}}, null, 2)}}</pre>
-    </div>`;
+  // Event text is set with textContent, so markup in it shows as typed.
+  const header = document.createElement('div');
+  header.className = 'event-header';
+  header.addEventListener('click', () => toggle(idx));
+  [['ts', fmtTs(ev._offset||0)], ['icon', icon(ev.event_type)], ['type', ev.event_type],
+   ['summary', summary(ev)], ['dur', dur]].forEach(([cls, text]) => {{
+    const span = document.createElement('span');
+    span.className = cls;
+    span.textContent = text;
+    header.appendChild(span);
+  }});
+  const body = document.createElement('div');
+  body.className = 'event-body';
+  body.id = 'body-' + idx;
+  const pre = document.createElement('pre');
+  pre.textContent = JSON.stringify(ev.data||{{}}, null, 2);
+  body.appendChild(pre);
+  div.append(header, body);
   return div;
 }}
 
@@ -630,7 +740,8 @@ function showEvent(idx) {{
   const div = renderEvent(ev, idx);
   document.getElementById('timeline').appendChild(div);
   requestAnimationFrame(() => div.classList.add('visible'));
-  document.getElementById('cost').textContent = COSTS[idx].toFixed(4);
+  const cost = COSTS[idx];
+  document.getElementById('cost').textContent = cost === null ? 'n/a' : '$' + cost.toFixed(4);
   document.getElementById('scrubber').value = idx;
   currentIdx = idx + 1;
 }}
@@ -699,10 +810,10 @@ def replay_to_html(
 
     Returns the HTML string. If output_path is given, also writes to disk.
     """
-    import json as _json
-    from .cost import _dollars, _event_tokens
+    from .cost import DEFAULT_MODEL, TokenUsage, _usage_dollars, session_cost, session_event_usage
 
-    meta = store.load_meta(session_id)
+    # Refuses a session whose meta.json is missing or corrupt.
+    store.load_meta(session_id)
     events = store.load_events(session_id)
 
     if not events:
@@ -711,6 +822,7 @@ def replay_to_html(
     # The loop below copies each event's data with dict(), which accepts an
     # empty array or an array of pairs, so only refuse what dict() rejects.
     require_object_event_data(events, indexes=_dict_rejected_indexes(events))
+    require_usable_timestamps(events)
 
     base_ts = events[0].timestamp
     duration_s = events[-1].timestamp - base_ts
@@ -719,37 +831,46 @@ def replay_to_html(
     else:
         duration_str = f"{int(duration_s)//60}m {int(duration_s)%60:02d}s"
 
-    # Build event list with offset and running cost
+    # The counter shows the `agent-strace cost` estimate, so it is n/a for a
+    # session that command refuses rather than a guess.
+    try:
+        session_cost(events, DEFAULT_MODEL, session_id=session_id)
+        priced = True
+    except ValueError:
+        priced = False
+
+    # Build event list with offset and running cost.  Pricing the running
+    # usage total makes the last value equal session_cost exactly.
     events_data = []
-    costs_data = []
-    running_cost = 0.0
-    for e in events:
+    costs_data: list[float | None] = []
+    running = TokenUsage()
+    for e, usage in zip(events, session_event_usage(events)):
         d = dict(e.data)
         d_out = {
             "event_type": e.event_type.value,
-            "event_id": e.event_id,
+            "event_id": event_id_of(e),
             "_offset": round(e.timestamp - base_ts, 3),
-            "duration_ms": e.duration_ms,
+            "duration_ms": duration_ms_of(e),
             "data": d,
         }
-        inp, out = _event_tokens(e)
-        running_cost += _dollars(inp, out, "sonnet")
+        running = running + usage
         events_data.append(d_out)
-        costs_data.append(round(running_cost, 6))
+        costs_data.append(_usage_dollars(running, DEFAULT_MODEL) if priced else None)
 
-    html = _HTML_TEMPLATE.format(
-        session_id=session_id[:16],
+    page = _HTML_TEMPLATE.format(
+        session_id=html.escape(session_id[:16]),
         event_count=len(events),
         duration=duration_str,
         max_idx=len(events) - 1,
-        events_json=_json.dumps(events_data, separators=(",", ":")),
-        costs_json=_json.dumps(costs_data, separators=(",", ":")),
+        events_json=_script_json(events_data),
+        costs_json=_script_json(costs_data),
+        cost_initial="$0.0000" if priced else "n/a",
     )
 
     if output_path:
-        Path(output_path).write_text(html, encoding="utf-8")
+        Path(output_path).write_text(page, encoding="utf-8")
 
-    return html
+    return page
 
 
 # ---------------------------------------------------------------------------
@@ -849,8 +970,7 @@ def replay_to_html_diff(
     Events present in only one session are highlighted with a coloured outline.
     Returns the HTML string; writes to output_path if given.
     """
-    import json as _json
-    from .cost import _dollars, _event_tokens
+    from .cost import session_cost
     from .diff import diff_sessions
 
     events_a = store.load_events(session_a)
@@ -858,6 +978,8 @@ def replay_to_html_diff(
     # _event_key reads the data of every event in both sessions.
     require_object_event_data(events_a, session_id=session_a)
     require_object_event_data(events_b, session_id=session_b)
+    require_usable_timestamps(events_a, session_id=session_a)
+    require_usable_timestamps(events_b, session_id=session_b)
 
     def _build_event_data(events: list) -> list[dict]:
         base_ts = events[0].timestamp if events else 0.0
@@ -865,19 +987,12 @@ def replay_to_html_diff(
         for e in events:
             result.append({
                 "event_type": e.event_type.value,
-                "event_id": e.event_id,
+                "event_id": event_id_of(e),
                 "_offset": round(e.timestamp - base_ts, 3),
-                "duration_ms": e.duration_ms,
+                "duration_ms": duration_ms_of(e),
                 "data": dict(e.data),
             })
         return result
-
-    def _session_cost(events: list) -> float:
-        total = 0.0
-        for e in events:
-            inp, out = _event_tokens(e)
-            total += _dollars(inp, out, "sonnet")
-        return total
 
     # Compute which event_ids are unique to each session (by tool_name+type key)
     def _event_key(e) -> str:
@@ -888,8 +1003,16 @@ def replay_to_html_diff(
     only_a_keys = keys_a - keys_b
     only_b_keys = keys_b - keys_a
 
-    only_a_ids = [e.event_id for e in events_a if _event_key(e) in only_a_keys]
-    only_b_ids = [e.event_id for e in events_b if _event_key(e) in only_b_keys]
+    # An event without a usable ID is never highlighted: its "" would match
+    # every other such event.
+    only_a_ids = [
+        event_id_of(e) for e in events_a
+        if event_id_of(e) and _event_key(e) in only_a_keys
+    ]
+    only_b_ids = [
+        event_id_of(e) for e in events_b
+        if event_id_of(e) and _event_key(e) in only_b_keys
+    ]
 
     # Divergence index from diff engine
     try:
@@ -898,21 +1021,23 @@ def replay_to_html_diff(
     except Exception:
         divergence_index = 0.0
 
-    html = _DIFF_HTML_TEMPLATE.format(
-        sid_a=session_a[:16],
-        sid_b=session_b[:16],
+    page = _DIFF_HTML_TEMPLATE.format(
+        sid_a=html.escape(session_a[:16]),
+        sid_b=html.escape(session_b[:16]),
         count_a=len(events_a),
         count_b=len(events_b),
-        cost_a=_session_cost(events_a),
-        cost_b=_session_cost(events_b),
+        # Both streams passed the full object-data check above, so
+        # session_cost cannot refuse them.
+        cost_a=session_cost(events_a, session_id=session_a),
+        cost_b=session_cost(events_b, session_id=session_b),
         divergence_index=divergence_index,
-        events_a_json=_json.dumps(_build_event_data(events_a), separators=(",", ":")),
-        events_b_json=_json.dumps(_build_event_data(events_b), separators=(",", ":")),
-        only_a_json=_json.dumps(only_a_ids, separators=(",", ":")),
-        only_b_json=_json.dumps(only_b_ids, separators=(",", ":")),
+        events_a_json=_script_json(_build_event_data(events_a)),
+        events_b_json=_script_json(_build_event_data(events_b)),
+        only_a_json=_script_json(only_a_ids),
+        only_b_json=_script_json(only_b_ids),
     )
 
     if output_path:
-        Path(output_path).write_text(html, encoding="utf-8")
+        Path(output_path).write_text(page, encoding="utf-8")
 
-    return html
+    return page

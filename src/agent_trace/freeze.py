@@ -11,8 +11,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
-from .models import EventType, TraceEvent
-from .store import TraceStore
+from .inert import inert
+from .models import EventType, TraceEvent, usable_text
+from .store import TraceStore, refusal_reason
 
 
 SCHEMA_VERSION = 1
@@ -173,7 +174,9 @@ def freeze_session(
     events = store.load_events(session_id)
     return RegressionFixture(
         session=session_id,
-        task=task or _session_task(events, meta.command or meta.agent_name),
+        task=task or _session_task(
+            events, usable_text(meta.command) or usable_text(meta.agent_name)
+        ),
         created_at=time.time(),
         steps=extract_steps(events),
     )
@@ -302,11 +305,17 @@ def compare_fixtures(
 
 
 def print_regression_report(report: RegressionReport, out: TextIO = sys.stdout) -> None:
+    """Write a human-readable regression report to *out*.
+
+    The fixture's session and each tool name come from the fixture file or
+    the trace, so each goes through inert() and an escape code or a line
+    break in it shows as text.
+    """
     w = out.write
     status = "FAIL" if report.exceeded else "PASS"
     w("\nTool-call regression report\n")
     w(f"Status:    {status}\n")
-    w(f"Fixture:   {report.fixture}\n")
+    w(f"Fixture:   {inert(report.fixture)}\n")
     w(f"Actual:    {report.actual}\n")
     w(f"Steps:     {report.expected_steps} expected, {report.actual_steps} actual\n")
     w(f"Divergence: {report.divergence_score:.3f} (threshold {report.threshold:.3f})\n")
@@ -316,14 +325,17 @@ def print_regression_report(report: RegressionReport, out: TextIO = sys.stdout) 
     w("Changes:\n")
     for change in report.changes:
         if change.kind == "reordered":
-            w(f"  reordered: {change.tool} expected #{change.expected_seq}, actual #{change.actual_seq}\n")
+            w(f"  reordered: {inert(change.tool)} expected #{change.expected_seq}, actual #{change.actual_seq}\n")
         elif change.kind == "changed_input":
-            w(f"  changed input: {change.tool} expected #{change.expected_seq}, actual #{change.actual_seq}\n")
+            w(f"  changed input: {inert(change.tool)} expected #{change.expected_seq}, actual #{change.actual_seq}\n")
         elif change.kind == "removed":
-            w(f"  removed: {change.tool} expected #{change.expected_seq}\n")
+            w(f"  removed: {inert(change.tool)} expected #{change.expected_seq}\n")
         elif change.kind == "added":
-            w(f"  added: {change.tool} actual #{change.actual_seq}\n")
+            w(f"  added: {inert(change.tool)} actual #{change.actual_seq}\n")
     w("\n")
+
+
+_NO_SESSION = "Session not found. Provide a session ID or record a session first.\n"
 
 
 def _resolve_session(store: TraceStore, raw: str | None) -> str | None:
@@ -339,15 +351,18 @@ def _default_fixture_path(session_id: str) -> Path:
 
 def cmd_freeze(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
-    session_id = _resolve_session(store, getattr(args, "session_id", None))
+    requested = getattr(args, "session_id", None)
+    session_id = _resolve_session(store, requested)
     if not session_id:
-        sys.stderr.write(f"Session not found: {getattr(args, 'session_id', '')}\n")
+        sys.stderr.write(f"Session not found: {requested}\n" if requested else _NO_SESSION)
         return 1
 
     try:
         fixture = freeze_session(store, session_id, task=getattr(args, "task", "") or "")
     except Exception as exc:
-        sys.stderr.write(f"Could not freeze session {session_id}: {exc}\n")
+        sys.stderr.write(
+            f"Could not freeze session {session_id}: {refusal_reason(exc)}\n"
+        )
         return 1
 
     fmt = getattr(args, "format", "text")
@@ -358,7 +373,7 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     if output:
         out_path = Path(output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(fixture.to_json() + "\n")
+        out_path.write_text(fixture.to_json() + "\n", newline="\n")
         message = f"Frozen fixture written to {out_path}\n"
         if fmt == "json":
             sys.stderr.write(message)
@@ -384,13 +399,13 @@ def cmd_regression(args: argparse.Namespace) -> int:
     store = TraceStore(args.trace_dir)
     session_id = _resolve_session(store, getattr(args, "session_id", None))
     if not session_id:
-        sys.stderr.write("Session not found. Provide a session ID or record a session first.\n")
+        sys.stderr.write(_NO_SESSION)
         return 1
 
     try:
         actual = freeze_session(store, session_id)
     except Exception as exc:
-        sys.stderr.write(f"Could not load session {session_id}: {exc}\n")
+        sys.stderr.write(f"Could not load session {session_id}: {refusal_reason(exc)}\n")
         return 1
 
     threshold = float(getattr(args, "threshold", 0.0) or 0.0)

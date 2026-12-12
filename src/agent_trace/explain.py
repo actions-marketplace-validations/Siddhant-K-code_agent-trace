@@ -10,10 +10,17 @@ import argparse
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, TextIO
+from typing import TextIO
 
-from .event_data import require_object_event_data
-from .models import EventType, SessionMeta, TraceEvent
+from .event_data import (
+    object_field,
+    require_object_event_data,
+    require_usable_timestamps,
+    str_field,
+)
+from .inert import inert
+from .models import EventType, TraceEvent, usable_number
+from .review_hint import maybe_print_review_hint
 from .store import TraceStore
 from .subagent import describe_subagent, in_session_subagents
 
@@ -60,8 +67,8 @@ class ExplainResult:
 
 def _tool_command(event: TraceEvent) -> str:
     """Return a normalised command string for a tool_call event."""
-    args = event.data.get("arguments", {})
-    name = event.data.get("tool_name", "").lower()
+    args = object_field(event.data, "arguments", {})
+    name = str_field(event.data, "tool_name", "").lower()
     if name == "bash":
         return str(args.get("command", "")).strip()
     if name in ("read", "write", "edit"):
@@ -77,14 +84,14 @@ def _phase_label(events: list[TraceEvent], index: int) -> str:
     """Derive a short label for a phase from its events."""
     for e in events:
         if e.event_type == EventType.USER_PROMPT:
-            text = e.data.get("prompt", "")
+            text = str_field(e.data, "prompt", "")
             label = text[:50].replace("\n", " ").strip()
             if len(text) > 50:
                 label += "..."
             return label
     # Fall back to dominant tool type
     tool_names = [
-        e.data.get("tool_name", "").lower()
+        str_field(e.data, "tool_name", "").lower()
         for e in events
         if e.event_type == EventType.TOOL_CALL
     ]
@@ -145,8 +152,8 @@ def _annotate_phase(phase: Phase) -> None:
             has_error = True
 
         elif event.event_type == EventType.TOOL_CALL:
-            name = event.data.get("tool_name", "").lower()
-            args = event.data.get("arguments", {})
+            name = str_field(event.data, "tool_name", "").lower()
+            args = object_field(event.data, "arguments", {})
 
             if name == "bash":
                 cmd = str(args.get("command", "")).strip()
@@ -189,7 +196,12 @@ def _fmt_duration(seconds: float) -> str:
 
 
 def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
-    """Write a human-readable explain report to *out*."""
+    """Write a human-readable explain report to *out*.
+
+    Each value from the trace goes through inert(), so an escape code or a
+    line break in it shows as text. In the phase name, each run of whitespace
+    becomes one space first.
+    """
     w = out.write
 
     w(f"\nSession: {result.session_id} "
@@ -201,18 +213,19 @@ def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
         time_range = (
             f"{_fmt_offset(phase.start_offset)}–{_fmt_offset(phase.end_offset)}"
         )
-        w(f"Phase {phase.index}: {phase.name}{status} "
+        name = inert(" ".join(phase.name.split()))
+        w(f"Phase {phase.index}: {name}{status} "
           f"({time_range}, {phase.event_count} events)\n")
 
         if phase.files_read:
             preview = phase.files_read[:5]
             suffix = f" +{len(phase.files_read) - 5} more" if len(phase.files_read) > 5 else ""
-            w(f"  Read: {', '.join(preview)}{suffix}\n")
+            w(f"  Read: {inert(', '.join(preview))}{suffix}\n")
 
         if phase.files_written:
             preview = phase.files_written[:5]
             suffix = f" +{len(phase.files_written) - 5} more" if len(phase.files_written) > 5 else ""
-            w(f"  Wrote: {', '.join(preview)}{suffix}\n")
+            w(f"  Wrote: {inert(', '.join(preview))}{suffix}\n")
 
         for i, cmd in enumerate(phase.commands[:8]):
             cmd_display = cmd[:100] + ("..." if len(cmd) > 100 else "")
@@ -224,13 +237,13 @@ def format_explain(result: ExplainResult, out: TextIO = sys.stdout) -> None:
                     suffix = "  ← retry"
                 elif phase.failed and i == len(phase.commands) - 1:
                     suffix = "  ← retry"
-            w(f"  Ran: {cmd_display}{suffix}\n")
+            w(f"  Ran: {inert(cmd_display)}{suffix}\n")
 
         if len(phase.commands) > 8:
             w(f"  ... and {len(phase.commands) - 8} more commands\n")
 
         for sub in in_session_subagents(phase.events):
-            w(f"  Subagent: {describe_subagent(sub)}\n")
+            w(f"  Subagent: {inert(describe_subagent(sub))}\n")
 
         w("\n")
 
@@ -260,7 +273,7 @@ def explain_session(
     events = store.load_events(session_id)
 
     base_ts = events[0].timestamp if events else meta.started_at
-    total_duration = meta.total_duration_ms / 1000 if meta.total_duration_ms else 0.0
+    total_duration = (usable_number(meta.total_duration_ms) or 0.0) / 1000
 
     phases = build_phases(events, base_ts)
 
@@ -295,9 +308,10 @@ def cmd_explain(args: argparse.Namespace) -> int:
         sys.stderr.write(f"Session not found: {session_id}\n")
         return 1
 
-    require_object_event_data(
-        store.load_events(full_id), event_types=PHASE_DATA_EVENT_TYPES
-    )
+    events = store.load_events(full_id)
+    require_object_event_data(events, event_types=PHASE_DATA_EVENT_TYPES)
+    require_usable_timestamps(events)
     result = explain_session(store, full_id)
     format_explain(result)
+    maybe_print_review_hint(store, full_id, args.trace_dir)
     return 0

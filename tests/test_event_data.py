@@ -1,13 +1,22 @@
-"""Tests for the shared check that refuses non-object event data."""
+"""Tests for the shared event data checks and typed field readers."""
 
+import json
 import types
 import unittest
 
 from agent_trace import disclosure
 from agent_trace.event_data import (
     NonObjectEventDataError,
+    left_out_event_warning,
+    list_field,
+    number_field,
+    object_field,
+    refused_event_warning,
+    refused_timestamp_warning,
     require_object_event_data,
     skipped_event_warning,
+    str_field,
+    str_list_field,
 )
 from agent_trace.models import EventType, TraceEvent
 
@@ -146,6 +155,248 @@ class TestSkippedEventWarning(unittest.TestCase):
                     "[watch] Skipped checks for one tool_result event because its data "
                     f"is {phrase}, not an object.\n",
                 )
+
+
+class TestRefusedEventWarning(unittest.TestCase):
+    def test_warning_names_the_event_type_and_json_type_only(self):
+        for data, phrase in (
+            (["SECRET-ARRAY"], "an array"),
+            ("SECRET-STRING", "a string"),
+            ("", "a string"),
+            (42, "a number"),
+            (0, "a number"),
+            (True, "a boolean"),
+            (None, "null"),
+        ):
+            with self.subTest(data=data):
+                event = TraceEvent(
+                    event_type=EventType.TOOL_CALL,
+                    event_id="SECRET-EVENT-ID",
+                    data=data,
+                )
+                self.assertEqual(
+                    refused_event_warning("server", event),
+                    "[server] Refused one tool_call event because its data "
+                    f"is {phrase}, not an object.\n",
+                )
+
+
+class TestRefusedTimestampWarning(unittest.TestCase):
+    def test_warning_names_the_event_type_only(self):
+        for timestamp in ("SECRET-TIME", None, float("nan"), -5, 1767225600000):
+            with self.subTest(timestamp=timestamp):
+                event = TraceEvent(
+                    event_type=EventType.TOOL_CALL,
+                    timestamp=timestamp,
+                    event_id="SECRET-EVENT-ID",
+                    data={"command": "SECRET-COMMAND"},
+                )
+                self.assertEqual(
+                    refused_timestamp_warning("server", event),
+                    "[server] Refused one tool_call event because its timestamp "
+                    "is not a Unix time in seconds.\n",
+                )
+
+
+class TestLeftOutEventWarning(unittest.TestCase):
+    def test_warning_names_the_event_type_and_json_type_only(self):
+        for data, phrase in (
+            (["SECRET-ARRAY"], "an array"),
+            ("SECRET-STRING", "a string"),
+            (42, "a number"),
+            (True, "a boolean"),
+            (None, "null"),
+        ):
+            with self.subTest(data=data):
+                event = TraceEvent(
+                    event_type=EventType.TOOL_RESULT,
+                    event_id="SECRET-EVENT-ID",
+                    data=data,
+                )
+                self.assertEqual(
+                    left_out_event_warning("stream", event),
+                    "[stream] Left one tool_result event out of the OTLP stream because "
+                    f"its data is {phrase}, not an object.\n",
+                )
+
+
+_MISSING = object()
+_SAMPLES = {
+    "string": "Bash",
+    "empty string": "",
+    "numeric string": "12",
+    "int": 12,
+    "float": 1.5,
+    "true": True,
+    "false": False,
+    "null": None,
+    "array": ["x", 1],
+    "string array": ["x", "y"],
+    "tuple": ("x", "y"),
+    "object": {"k": "v"},
+}
+
+
+class TestTypedFieldReaders(unittest.TestCase):
+    """A value of another JSON type reads the same as an absent key."""
+
+    def _check(self, reader, accepted: set[str]) -> None:
+        for name, value in _SAMPLES.items():
+            with self.subTest(reader=reader.__name__, value=name):
+                expected = value if name in accepted else _MISSING
+                self.assertIs(reader({"key": value}, "key", _MISSING), expected)
+        with self.subTest(reader=reader.__name__, value="absent"):
+            self.assertIs(reader({}, "key", _MISSING), _MISSING)
+
+    def test_str_field_accepts_strings_only(self):
+        self._check(str_field, {"string", "empty string", "numeric string"})
+
+    def test_number_field_accepts_int_and_float_but_not_bool_or_numeric_strings(self):
+        self._check(number_field, {"int", "float"})
+
+    def test_object_field_accepts_objects_only(self):
+        self._check(object_field, {"object"})
+
+    def test_list_field_accepts_arrays_only(self):
+        self._check(list_field, {"array", "string array", "tuple"})
+
+    def test_str_list_field_accepts_arrays_of_strings_only(self):
+        self._check(str_list_field, {"string array", "tuple"})
+        self.assertEqual(str_list_field({"key": []}, "key", _MISSING), [])
+
+    def test_defaults_match_the_absent_key_defaults_callers_used(self):
+        self.assertEqual(str_field({}, "key"), "")
+        self.assertEqual(number_field({}, "key"), 0)
+        self.assertIsNone(object_field({}, "key"))
+        self.assertIsNone(list_field({}, "key"))
+        self.assertIsNone(str_list_field({}, "key"))
+
+    def test_non_object_data_still_raises(self):
+        # require_object_event_data alone decides which sessions are refused,
+        # so the readers must fail on non-object data where dict.get did.
+        for data in (None, ["key"], "key", 42, True):
+            for reader in (str_field, number_field, object_field, list_field, str_list_field):
+                with self.subTest(data=data, reader=reader.__name__):
+                    with self.assertRaises(AttributeError):
+                        reader(data, "key", _MISSING)
+
+
+# The arguments GitHub Copilot CLI 1.0.112 sent for an apply_patch call.
+_PATCH = (
+    "*** Begin Patch\n*** Add File: notes/hello.txt\n+hi\n*** Delete File: README.md\n"
+    "*** Add File: README.md\n+demo\n*** End Patch\n"
+)
+
+
+def _tool_call(data) -> TraceEvent:
+    return TraceEvent(event_type=EventType.TOOL_CALL, timestamp=1.0, data=data)
+
+
+class TestToolArguments(unittest.TestCase):
+    """tool_arguments decodes the stored arguments and keeps the text stored."""
+
+    def test_objects_serialized_objects_and_text(self):
+        from agent_trace.event_data import tool_arguments
+
+        args = {"path": "/app/a.py"}
+        cases = (
+            ("object", {"arguments": args}, (args, None)),
+            ("JSON text", {"arguments": json.dumps(args)}, (args, json.dumps(args))),
+            ("Python literal", {"arguments": repr(args)}, (args, repr(args))),
+            ("patch text", {"arguments": _PATCH}, ({}, _PATCH)),
+            ("tool_input object", {"tool_input": args}, (args, None)),
+            ("tool_input JSON text", {"tool_input": json.dumps(args)}, (args, json.dumps(args))),
+            ("patch text, then a tool_input object", {"arguments": _PATCH, "tool_input": args}, (args, _PATCH)),
+            ("array text", {"arguments": "[1]"}, ({}, "[1]")),
+            ("number", {"arguments": 42}, ({}, None)),
+            ("absent", {}, ({}, None)),
+        )
+        for label, data, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(tool_arguments(_tool_call({"tool_name": "t", **data})), expected)
+
+    def test_data_that_is_not_an_object(self):
+        from agent_trace.event_data import tool_arguments
+
+        for data in ("text", 42, None, ["arguments"]):
+            with self.subTest(data=data):
+                self.assertEqual(tool_arguments(_tool_call(data)), ({}, None))
+
+    def test_over_the_limit_only_json_text_is_decoded(self):
+        from agent_trace.event_data import MAX_ARGUMENT_CHARS, tool_arguments
+
+        args = {"path": "/app/a.py", "content": "x" * MAX_ARGUMENT_CHARS}
+        text = json.dumps(args)
+        self.assertEqual(tool_arguments(_tool_call({"arguments": text})), (args, text))
+        literal = repr(args)
+        self.assertTrue(literal.startswith("{'path': "), literal[:20])
+        self.assertEqual(tool_arguments(_tool_call({"arguments": literal})), ({}, literal))
+
+
+class TestPatchPaths(unittest.TestCase):
+    """patch_paths reads the path on each patch marker line, once each."""
+
+    def test_marker_lines(self):
+        from agent_trace.event_data import patch_paths
+
+        cases = (
+            ("captured Copilot patch", _PATCH, ["notes/hello.txt", "README.md"]),
+            (
+                "move",
+                "*** Begin Patch\n*** Update File: src/old.env\n*** Move to: config/new.env\n"
+                "@@\n-a\n+b\n*** End Patch\n",
+                ["src/old.env", "config/new.env"],
+            ),
+            ("CRLF", "*** Begin Patch\r\n*** Add File: a.py\r\n+x\r\n*** End Patch\r\n", ["a.py"]),
+            ("no Begin Patch", "*** Update File: a.py\n@@\n-a\n+b\n", ["a.py"]),
+            ("trailing spaces", "*** Add File: a.py  \n", ["a.py"]),
+            ("space in the path", "*** Add File: docs/my notes.md\n", ["docs/my notes.md"]),
+        )
+        for label, text, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(patch_paths(text), expected)
+
+    def test_content_and_malformed_lines_name_no_path(self):
+        from agent_trace.event_data import patch_paths
+
+        for text in (
+            "-*** Add File: a.py",
+            "+*** Add File: a.py",
+            " *** Delete File: a.py",
+            "@@ *** Move to: a.py",
+            "  *** Update File: a.py",
+            "*** Add File: ",
+            "*** Add File:a.py",
+            "*** End Patch",
+            "",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(patch_paths(text), [])
+
+
+class TestChangePaths(unittest.TestCase):
+    """change_paths reads both Codex change shapes, including move targets."""
+
+    def test_rollout_mapping_and_app_server_list(self):
+        from agent_trace.event_data import change_paths
+
+        cases = (
+            ({"a.py": {"add": {}}, "b.py": {"update": {"move_path": "c.py"}}},
+             ["a.py", "b.py", "c.py"]),
+            ([{"path": "a.py", "kind": {"type": "update", "move_path": "d.py"}},
+              {"path": "a.py"}, "x", {"path": 3}],
+             ["a.py", "d.py"]),
+        )
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                self.assertEqual(change_paths(changes), expected)
+
+    def test_other_values_name_no_path(self):
+        from agent_trace.event_data import change_paths
+
+        for changes in (None, 5, True, "a.py", {}, [], {"": {}}):
+            with self.subTest(changes=changes):
+                self.assertEqual(change_paths(changes), [])
 
 
 if __name__ == "__main__":

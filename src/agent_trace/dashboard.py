@@ -22,8 +22,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
 
+from .cost import session_cost
 from .event_data import require_object_event_data
-from .models import EventType, SessionMeta, TraceEvent
+from .failures import count_session_errors
+from .fileutil import split_lf_lines
+from .inert import inert
+from .session_outcome import recorded_session_status
+from .models import (
+    SINCE_DAYS_FORM,
+    EventType,
+    SessionMeta,
+    TraceEvent,
+    parse_since_days,
+    usable_count,
+    usable_number,
+    usable_text,
+    usable_time,
+)
 from .store import TraceStore
 
 
@@ -40,9 +55,10 @@ class SessionSummary:
     llm_requests: int
     errors: int
     total_tokens: int
-    estimated_cost: float
+    # Same as `agent-strace cost`; None when the session cannot be priced.
+    estimated_cost: float | None
     agent_name: str
-    succeeded: bool   # True if no errors recorded
+    succeeded: bool   # No errors, and session_end does not say timeout or killed
 
 
 @dataclass
@@ -54,6 +70,7 @@ class DashboardReport:
     total_errors: int
     avg_duration_s: float
     success_rate: float   # 0.0–1.0
+    unpriced_sessions: int = 0   # left out of total_cost
 
 
 # ---------------------------------------------------------------------------
@@ -75,7 +92,7 @@ class TrendPoint:
     started_at: float
     error_rate: float        # errors / tool_calls
     retry_rate: float        # consecutive same-tool calls / tool_calls
-    cost: float
+    cost: float | None       # same as `agent-strace cost`; None if unpriced
     duration_s: float
     eval_scores: list[EvalScorePoint] = field(default_factory=list)
 
@@ -109,7 +126,7 @@ def load_annotations(store: TraceStore) -> list[TrendAnnotation]:
     if not p.exists():
         return []
     result = []
-    for line in p.read_text().splitlines():
+    for line in split_lf_lines(p.read_text(encoding="utf-8")):
         line = line.strip()
         if not line:
             continue
@@ -124,7 +141,7 @@ def load_annotations(store: TraceStore) -> list[TrendAnnotation]:
 def save_annotation(store: TraceStore, annotation: TrendAnnotation) -> None:
     p = _annotations_path(store)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a") as f:
+    with open(p, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps({"date": annotation.date, "note": annotation.note}) + "\n")
 
 
@@ -154,20 +171,30 @@ def _load_eval_scores(store: TraceStore, session_id: str) -> list[EvalScorePoint
 # Trend metrics extraction
 # ---------------------------------------------------------------------------
 
+def _priced(events: list[TraceEvent], session_id: str) -> float | None:
+    """Return the session's `agent-strace cost` total, or None if it refuses it."""
+    try:
+        return session_cost(events, session_id=session_id)
+    except ValueError:
+        return None
+
+
 def _extract_trend_point(
     store: TraceStore,
     meta: SessionMeta,
 ) -> TrendPoint:
+    loaded = True
     try:
         events: list[TraceEvent] = store.load_events(meta.session_id)
     except Exception:
         events = []
+        loaded = False
     require_object_event_data(
         events, event_types={EventType.TOOL_CALL}, session_id=meta.session_id
     )
 
     tool_calls = 0
-    errors = 0
+    errors = count_session_errors(events)
     retries = 0
     prev_tool: str | None = None
     prev_count = 0
@@ -183,13 +210,11 @@ def _extract_trend_point(
             else:
                 prev_tool = name
                 prev_count = 1
-        elif ev.event_type == EventType.ERROR:
-            errors += 1
 
     error_rate = errors / max(tool_calls, 1)
     retry_rate = retries / max(tool_calls, 1)
-    cost = meta.total_tokens / 1_000_000 * 3.0
-    duration_s = meta.total_duration_ms / 1000 if meta.total_duration_ms else 0.0
+    cost = _priced(events, meta.session_id) if loaded else None
+    duration_s = (usable_number(meta.total_duration_ms) or 0.0) / 1000
 
     eval_scores = _load_eval_scores(store, meta.session_id)
 
@@ -216,8 +241,12 @@ def build_trend_report(
     all_meta = store.list_sessions()
 
     if since_days is not None:
+        # A start that is not a usable time is in no window.
         cutoff = time.time() - since_days * 86400
-        all_meta = [m for m in all_meta if m.started_at >= cutoff]
+        all_meta = [
+            m for m in all_meta
+            if (started := usable_time(m.started_at)) is not None and started >= cutoff
+        ]
 
     sessions = all_meta[:limit]
     # Oldest first for charts
@@ -246,6 +275,13 @@ def build_trend_report(
 # ---------------------------------------------------------------------------
 
 def format_trend_terminal(report: TrendReport, out: TextIO = sys.stdout) -> None:
+    """Print the trend summary.
+
+    Judge names come from eval.json and annotations from annotations.jsonl,
+    so each goes through inert(), and an escape code or a line break in it
+    shows as text. In an annotation note, each run of whitespace becomes one
+    space first.
+    """
     w = out.write
     n = len(report.points)
     if n == 0:
@@ -274,11 +310,11 @@ def format_trend_terminal(report: TrendReport, out: TextIO = sys.stdout) -> None
             late = _pass_rate(report.points[mid:]) if mid < n else float("nan")
 
             if early != early or late != late:  # nan check
-                w(f"  {judge:<30} (no eval scores)\n")
+                w(f"  {inert(judge):<30} (no eval scores)\n")
             else:
                 delta = late - early
                 arrow = "↑" if delta > 0.01 else ("↓" if delta < -0.01 else "→")
-                w(f"  {judge:<30} {early*100:.0f}% → {late*100:.0f}%  {arrow} {delta*100:+.0f}pp\n")
+                w(f"  {inert(judge):<30} {early*100:.0f}% → {late*100:.0f}%  {arrow} {delta*100:+.0f}pp\n")
         w("\n")
 
     # Behavioral trends
@@ -297,14 +333,20 @@ def format_trend_terminal(report: TrendReport, out: TextIO = sys.stdout) -> None
     _trend_line([p.error_rate for p in report.points], "Error rate")
     _trend_line([p.retry_rate for p in report.points], "Retry rate")
     w("\nCost trend:\n")
-    _trend_line([p.cost for p in report.points], "Avg cost/session ($)")
+    _trend_line(
+        [p.cost for p in report.points if p.cost is not None], "Avg cost/session ($)"
+    )
+    unpriced = sum(1 for p in report.points if p.cost is None)
+    if unpriced:
+        w(f"  {'Sessions not priced':<30} {unpriced}\n")
     _trend_line([p.duration_s for p in report.points], "Avg duration (s)")
     w("\n")
 
     if report.annotations:
         w("Annotations:\n")
         for ann in report.annotations:
-            w(f"  {ann.date}  {ann.note}\n")
+            note = " ".join(str(ann.note).split())
+            w(f"  {inert(ann.date)}  {inert(note)}\n")
         w("\n")
 
 
@@ -361,15 +403,31 @@ def _svg_sparkline(
     )
 
 
+def _usable_starts(points: list[TrendPoint]) -> list[float]:
+    """Return the starts of the points that are usable times."""
+    return [
+        started for p in points
+        if (started := usable_time(p.started_at)) is not None
+    ]
+
+
 def _annotation_x_fracs(
     points: list[TrendPoint],
     annotations: list[TrendAnnotation],
 ) -> list[tuple[float, str]]:
-    """Map annotation dates to x-axis fractions based on session timestamps."""
+    """Map annotation dates to x-axis fractions based on session timestamps.
+
+    The axis runs from the earliest to the latest usable start. A start that
+    is not a usable time is left out, and with no usable start no annotation
+    is placed.
+    """
     if not points or not annotations:
         return []
-    t_min = points[0].started_at
-    t_max = points[-1].started_at
+    starts = _usable_starts(points)
+    if not starts:
+        return []
+    t_min = min(starts)
+    t_max = max(starts)
     t_rng = t_max - t_min or 1.0
     result = []
     for ann in annotations:
@@ -422,7 +480,11 @@ def render_html_trend(report: TrendReport) -> str:
     # Behavioral charts
     error_spark = _spark([p.error_rate for p in pts], "#f85149")
     retry_spark = _spark([p.retry_rate for p in pts], "#ffa657")
-    cost_spark = _spark([p.cost for p in pts], "#3fb950")
+    cost_spark = _spark([p.cost for p in pts if p.cost is not None], "#3fb950")
+    unpriced = sum(1 for p in pts if p.cost is None)
+    cost_note = (
+        f' <span class="badge">{unpriced} not priced</span>' if unpriced else ""
+    )
     dur_spark = _spark([p.duration_s for p in pts], "#d2a8ff")
 
     # Annotation list
@@ -436,9 +498,10 @@ def render_html_trend(report: TrendReport) -> str:
     # Session table (last 20)
     table_rows = ""
     for p in reversed(pts[-20:]):
-        dt = datetime.fromtimestamp(p.started_at, tz=timezone.utc).strftime("%m-%d %H:%M")
+        dt = _fmt_ts(p.started_at)
+        # A judge name in eval.json can be any JSON value, so escape it as text.
         scores_str = ", ".join(
-            f"{e.judge}={e.score:.2f}" for e in p.eval_scores
+            f"{html.escape(str(e.judge))}={e.score:.2f}" for e in p.eval_scores
         ) or "—"
         table_rows += (
             f"<tr>"
@@ -446,16 +509,17 @@ def render_html_trend(report: TrendReport) -> str:
             f"<td>{dt}</td>"
             f"<td>{p.error_rate:.2%}</td>"
             f"<td>{p.retry_rate:.2%}</td>"
-            f"<td>${p.cost:.4f}</td>"
+            f"<td>{_fmt_cost(p.cost)}</td>"
             f"<td>{scores_str}</td>"
             f"</tr>\n"
         )
 
     n = len(pts)
     period = ""
-    if pts:
-        t0 = datetime.fromtimestamp(pts[0].started_at, tz=timezone.utc).strftime("%Y-%m-%d")
-        t1 = datetime.fromtimestamp(pts[-1].started_at, tz=timezone.utc).strftime("%Y-%m-%d")
+    starts = _usable_starts(pts)
+    if starts:
+        t0 = datetime.fromtimestamp(min(starts), tz=timezone.utc).strftime("%Y-%m-%d")
+        t1 = datetime.fromtimestamp(max(starts), tz=timezone.utc).strftime("%Y-%m-%d")
         period = f"{t0} to {t1}"
 
     return f"""<!DOCTYPE html>
@@ -502,7 +566,7 @@ polyline{{fill:none}}
     {retry_spark}
   </div>
   <div class="chart-block">
-    <div class="chart-label">Estimated cost ($)</div>
+    <div class="chart-label">Estimated cost ($){cost_note}</div>
     {cost_spark}
   </div>
   <div class="chart-block">
@@ -540,30 +604,48 @@ def build_dashboard(
     all_meta = store.list_sessions()
 
     if agent_filter:
-        all_meta = [m for m in all_meta if agent_filter.lower() in m.agent_name.lower()]
+        all_meta = [
+            m for m in all_meta
+            if agent_filter.lower() in usable_text(m.agent_name).lower()
+        ]
 
     sessions = all_meta[:limit]
 
     summaries: list[SessionSummary] = []
     for meta in sessions:
-        duration_s = meta.total_duration_ms / 1000 if meta.total_duration_ms else 0.0
-        # Estimate cost cheaply from token count stored in meta
-        cost = meta.total_tokens / 1_000_000 * 3.0  # rough sonnet input price
+        duration_s = (usable_number(meta.total_duration_ms) or 0.0) / 1000
+        errors = usable_count(meta.errors)
+        ended_cleanly = True
+        try:
+            events = store.load_events(meta.session_id)
+        except (OSError, ValueError):
+            cost = None
+        else:
+            cost = _priced(events, meta.session_id)
+            # A session recorded before failed model requests were counted
+            # stored a lower count than its events show.
+            errors = max(errors, count_session_errors(events))
+            # A session_end that says the run timed out or was killed is
+            # not a success, even with no error events.
+            ended_cleanly = recorded_session_status(events) in {
+                "completed", "not_recorded",
+            }
 
         summaries.append(SessionSummary(
             session_id=meta.session_id,
             started_at=meta.started_at,
             duration_s=duration_s,
-            tool_calls=meta.tool_calls,
-            llm_requests=meta.llm_requests,
-            errors=meta.errors,
-            total_tokens=meta.total_tokens,
+            tool_calls=usable_count(meta.tool_calls),
+            llm_requests=usable_count(meta.llm_requests),
+            errors=errors,
+            total_tokens=usable_count(meta.total_tokens),
             estimated_cost=cost,
-            agent_name=meta.agent_name or "unknown",
-            succeeded=meta.errors == 0,
+            agent_name=usable_text(meta.agent_name) or "unknown",
+            succeeded=errors == 0 and ended_cleanly,
         ))
 
-    total_cost = sum(s.estimated_cost for s in summaries)
+    costs = [s.estimated_cost for s in summaries if s.estimated_cost is not None]
+    total_cost = sum(costs)
     total_tokens = sum(s.total_tokens for s in summaries)
     total_tools = sum(s.tool_calls for s in summaries)
     total_errors = sum(s.errors for s in summaries)
@@ -584,6 +666,7 @@ def build_dashboard(
         total_errors=total_errors,
         avg_duration_s=avg_dur,
         success_rate=success_rate,
+        unpriced_sessions=len(summaries) - len(costs),
     )
 
 
@@ -597,25 +680,42 @@ def _fmt_dur(s: float) -> str:
     return f"{int(s)//60}m{int(s)%60:02d}s"
 
 
-def _fmt_ts(ts: float) -> str:
+def _fmt_cost(cost: float | None) -> str:
+    return "n/a" if cost is None else f"${cost:.4f}"
+
+
+def _fmt_ts(ts: object) -> str:
+    """Format a session start in UTC, or "?" when it is not a usable time."""
+    started = usable_time(ts)
+    if started is None:
+        return "?"
     try:
-        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        dt = datetime.fromtimestamp(started, tz=timezone.utc)
         return dt.strftime("%m-%d %H:%M")
     except Exception:
         return "?"
 
 
 def format_dashboard(report: DashboardReport, out: TextIO = sys.stdout) -> None:
+    """Print the dashboard table.
+
+    The counts can come from a session's meta.json, which can hold any JSON
+    value, so each goes through inert(), and an escape code or a line break
+    in it shows as text.
+    """
     w = out.write
     n = len(report.summaries)
 
     w(f"\nDashboard — {n} session{'s' if n != 1 else ''}\n\n")
 
     # Summary row
-    w(f"  Total cost:    ~${report.total_cost:.4f}\n")
+    unpriced = (
+        f" ({report.unpriced_sessions} not priced)" if report.unpriced_sessions else ""
+    )
+    w(f"  Total cost:    ~${report.total_cost:.4f}{unpriced}\n")
     w(f"  Total tokens:  {report.total_tokens:,}\n")
     w(f"  Tool calls:    {report.total_tool_calls:,}\n")
-    w(f"  Errors:        {report.total_errors}\n")
+    w(f"  Errors:        {inert(report.total_errors)}\n")
     w(f"  Avg duration:  {_fmt_dur(report.avg_duration_s)}\n")
     w(f"  Success rate:  {report.success_rate*100:.0f}%\n\n")
 
@@ -629,11 +729,12 @@ def format_dashboard(report: DashboardReport, out: TextIO = sys.stdout) -> None:
 
     for s in report.summaries:
         status = "✓" if s.succeeded else "✗"
+        cost = "n/a".rjust(8) if s.estimated_cost is None else f"${s.estimated_cost:>7.4f}"
         w(
             f"  {s.session_id[:12]:<14}  {_fmt_ts(s.started_at):<12}  "
-            f"{_fmt_dur(s.duration_s):>7}  {s.tool_calls:>5}  "
-            f"{s.llm_requests:>4}  {s.errors:>3}  "
-            f"{s.total_tokens:>8,}  ${s.estimated_cost:>7.4f}  {status}\n"
+            f"{_fmt_dur(s.duration_s):>7}  {inert(s.tool_calls):>5}  "
+            f"{inert(s.llm_requests):>4}  {inert(s.errors):>3}  "
+            f"{s.total_tokens:>8,}  {cost}  {status}\n"
         )
 
     w("\n")
@@ -641,14 +742,15 @@ def format_dashboard(report: DashboardReport, out: TextIO = sys.stdout) -> None:
     # Trend: last 10 sessions cost
     if len(report.summaries) >= 3:
         recent = list(reversed(report.summaries[:10]))
-        costs = [s.estimated_cost for s in recent]
-        max_cost = max(costs) or 1.0
-        w("  Cost trend (oldest → newest):\n  ")
-        bars = "▁▂▃▄▅▆▇█"
-        for c in costs:
-            idx = min(int(c / max_cost * (len(bars) - 1)), len(bars) - 1)
-            w(bars[idx])
-        w("\n\n")
+        costs = [s.estimated_cost for s in recent if s.estimated_cost is not None]
+        if costs:
+            max_cost = max(costs) or 1.0
+            w("  Cost trend (oldest → newest):\n  ")
+            bars = "▁▂▃▄▅▆▇█"
+            for c in costs:
+                idx = min(int(c / max_cost * (len(bars) - 1)), len(bars) - 1)
+                w(bars[idx])
+            w("\n\n")
 
 
 # ---------------------------------------------------------------------------
@@ -656,7 +758,11 @@ def format_dashboard(report: DashboardReport, out: TextIO = sys.stdout) -> None:
 # ---------------------------------------------------------------------------
 
 def render_html_dashboard(report: DashboardReport) -> str:
-    """Produce a self-contained HTML dashboard page."""
+    """Produce a self-contained HTML dashboard page.
+
+    The counts can come from a session's meta.json, which can hold any JSON
+    value, so each is escaped as text.
+    """
     rows_html = ""
     for s in report.summaries:
         status_cls = "ok" if s.succeeded else "err"
@@ -666,18 +772,24 @@ def render_html_dashboard(report: DashboardReport) -> str:
             f"<td>{html.escape(s.session_id[:12])}</td>"
             f"<td>{html.escape(_fmt_ts(s.started_at))}</td>"
             f"<td>{html.escape(_fmt_dur(s.duration_s))}</td>"
-            f"<td>{s.tool_calls}</td>"
-            f"<td>{s.llm_requests}</td>"
-            f"<td>{s.errors}</td>"
+            f"<td>{html.escape(str(s.tool_calls))}</td>"
+            f"<td>{html.escape(str(s.llm_requests))}</td>"
+            f"<td>{html.escape(str(s.errors))}</td>"
             f"<td>{s.total_tokens:,}</td>"
-            f"<td>${s.estimated_cost:.4f}</td>"
+            f"<td>{_fmt_cost(s.estimated_cost)}</td>"
             f"<td>{status_sym}</td>"
             f"</tr>\n"
         )
 
     # Sparkline data for Chart.js-free inline SVG
-    costs = [s.estimated_cost for s in reversed(report.summaries[:20])]
-    max_c = max(costs) or 1.0
+    costs = [
+        s.estimated_cost for s in reversed(report.summaries[:20])
+        if s.estimated_cost is not None
+    ]
+    max_c = max(costs, default=0.0) or 1.0
+    unpriced_note = (
+        f" ({report.unpriced_sessions} not priced)" if report.unpriced_sessions else ""
+    )
     spark_points = ""
     if costs:
         w = 200
@@ -715,10 +827,10 @@ polyline{{fill:none;stroke:#58a6ff;stroke-width:1.5}}
 <h1>agent-strace dashboard</h1>
 <div class="stats">
   <div class="stat"><div class="label">Sessions</div><div class="value">{len(report.summaries)}</div></div>
-  <div class="stat"><div class="label">Est. cost</div><div class="value">${report.total_cost:.4f}</div></div>
+  <div class="stat"><div class="label">Est. cost</div><div class="value">${report.total_cost:.4f}{unpriced_note}</div></div>
   <div class="stat"><div class="label">Total tokens</div><div class="value">{report.total_tokens:,}</div></div>
   <div class="stat"><div class="label">Tool calls</div><div class="value">{report.total_tool_calls:,}</div></div>
-  <div class="stat"><div class="label">Errors</div><div class="value">{report.total_errors}</div></div>
+  <div class="stat"><div class="label">Errors</div><div class="value">{html.escape(str(report.total_errors))}</div></div>
   <div class="stat"><div class="label">Success rate</div><div class="value">{report.success_rate*100:.0f}%</div></div>
   <div class="stat"><div class="label">Avg duration</div><div class="value">{_fmt_dur(report.avg_duration_s)}</div></div>
 </div>
@@ -766,8 +878,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     if trend:
         since_raw = getattr(args, "since", None)
         since_days: float | None = None
-        if since_raw:
-            since_days = float(since_raw.rstrip("d"))
+        if since_raw is not None:
+            since_days = parse_since_days(since_raw)
+            if since_days is None:
+                sys.stderr.write(f"invalid --since value: {SINCE_DAYS_FORM}\n")
+                return 1
 
         trend_report = build_trend_report(store, since_days=since_days)
 

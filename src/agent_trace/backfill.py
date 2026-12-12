@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 import unicodedata
@@ -25,15 +24,18 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from .failures import count_session_errors
+from .fileutil import split_lf_lines
 from .hooks import _PROVIDER_AGENT
-from .models import EventType, SessionMeta, TraceEvent
+from .models import EventType, SessionMeta, TraceEvent, usable_time
 from .store import (
     _TENANT_ADMIN_AUXILIARY_DIRS,
     TraceStore,
     _fsync_directory,
+    is_not_utf8,
     validate_session_id,
     validate_stored_id,
-    validate_tenant_id,
+    validate_optional_tenant_id,
 )
 
 BACKFILL_SOURCE = "backfilled"
@@ -183,11 +185,12 @@ def derive_meta(
         ended_at=ended_at,
         agent_name=name,
         command=f"{name} ({BACKFILL_SOURCE})",
-        # Same counters the hooks maintain: one per PreToolUse and one per
-        # failed PostToolUse.  llm_request is counted like the proxy paths.
+        # Same counters the hooks maintain: one per PreToolUse, and one per
+        # failed PostToolUse or failed model request.  llm_request is
+        # counted like the proxy paths.
         tool_calls=sum(1 for e in events if e.event_type == EventType.TOOL_CALL),
         llm_requests=sum(1 for e in events if e.event_type == EventType.LLM_REQUEST),
-        errors=sum(1 for e in events if e.event_type == EventType.ERROR),
+        errors=count_session_errors(events),
         total_duration_ms=(ended_at - started_at) * 1000,
         workspace_id=workspace_id,
         # Attribution describes who started the capture.  Collecting it now
@@ -210,39 +213,54 @@ class _Skip(Exception):
         self.detail = detail
 
 
-def _is_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+def _is_usable_time(value: object) -> bool:
+    return usable_time(value) is not None
 
 
 def _read_events(path: Path, session_id: str) -> tuple[list[TraceEvent], str]:
     """Parse an event stream strictly.  Returns events and the tenant ID."""
     try:
-        text = path.read_bytes().decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _Skip("unparseable_events", f"not UTF-8: {exc.reason}") from exc
+        text = path.read_bytes().decode("utf-8", "surrogateescape")
     except OSError as exc:
         raise _Skip("unreadable_events", exc.strerror or str(exc)) from exc
     events: list[TraceEvent] = []
     tenants: set[str] = set()
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(split_lf_lines(text), 1):
         if not line.strip():
             continue
+        if is_not_utf8(line):
+            raise _Skip("unparseable_events", f"line {number}: not valid UTF-8")
         try:
             event = TraceEvent.from_json(line)
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            # from_json gives a line with no timestamp the time it is read.
+            # It also gives a line with no event_id a new random ID each time
+            # it is read.
+            record = json.loads(line)
+        except (
+            json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError,
+            RecursionError,  # nested too deep
+        ) as exc:
             raise _Skip("unparseable_events", f"line {number}: {type(exc).__name__}") from exc
-        if not _is_number(event.timestamp):
+        if "timestamp" not in record:
+            raise _Skip("unparseable_events", f"line {number}: no timestamp")
+        if not _is_usable_time(event.timestamp):
             raise _Skip("unparseable_events", f"line {number}: invalid timestamp")
+        for name in ("event_id", "parent_id"):
+            # Error counting uses them as keys, and exports encode them as text.
+            if not isinstance(getattr(event, name), str):
+                raise _Skip("unparseable_events", f"line {number}: {name} is not a string")
+        if "event_id" not in record:
+            raise _Skip("unparseable_events", f"line {number}: no event_id")
+        if not event.event_id:
+            raise _Skip("unparseable_events", f"line {number}: empty event_id")
         if event.session_id and event.session_id != session_id:
             raise _Skip("session_id_mismatch", f"line {number}")
-        if event.tenant_id:
+        if "tenant_id" in record:
             try:
-                tenants.add(validate_tenant_id(event.tenant_id))
-            except (ValueError, TypeError) as exc:
+                tenant_id = validate_optional_tenant_id(event.tenant_id)
+                if tenant_id:
+                    tenants.add(tenant_id)
+            except (ValueError, RecursionError) as exc:
                 raise _Skip("invalid_tenant", f"line {number}") from exc
         events.append(event)
     if not events:
@@ -304,12 +322,18 @@ def _check_erasure_audit(store: TraceStore) -> None:
         raise _Skip("unreadable_erasure_audit", str(exc)) from exc
 
 
-def _child_tenants(store: TraceStore) -> dict[str, set[str]]:
-    """Map parent session ID to the tenant IDs of its existing children."""
-    children: dict[str, set[str]] = {}
+def _child_tenants(store: TraceStore) -> dict[str, set[str | None]]:
+    """Map parent session ID to the tenant IDs of its existing children.
+
+    A child tenant that is not a string maps to None. None never matches the
+    parent's tenant, so the child blocks the rebuild. Reading it as "" would
+    let an untenanted parent rebuild while the child's tenant is unknown.
+    """
+    children: dict[str, set[str | None]] = {}
     for meta in store.list_sessions():
         if meta.parent_session_id:
-            children.setdefault(meta.parent_session_id, set()).add(meta.tenant_id)
+            tenant = meta.tenant_id if isinstance(meta.tenant_id, str) else None
+            children.setdefault(meta.parent_session_id, set()).add(tenant)
     return children
 
 
@@ -319,7 +343,7 @@ def _write_meta_exclusive(store: TraceStore, session_id: str, meta: SessionMeta)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o666)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(meta.to_json())
             handle.flush()
             os.fsync(handle.fileno())
@@ -336,7 +360,7 @@ def _examine(
     agent_name: str,
     deleting: set[str],
     tagging: set[str],
-    children: dict[str, set[str]],
+    children: dict[str, set[str | None]],
 ) -> tuple[BackfillItem, SessionMeta | None]:
     item = BackfillItem(
         session_id=entry.name,
@@ -369,13 +393,17 @@ def _examine(
     child_tenants = children.get(session_id, set())
     if child_tenants and child_tenants != {tenant_id}:
         raise _Skip("cross_tenant_child", "a child session has a different tenant")
-    meta, source = derive_meta(
-        session_id,
-        events,
-        agent_name=agent_name,
-        tenant_id=tenant_id,
-        workspace_id=store.workspace_id,
-    )
+    try:
+        meta, source = derive_meta(
+            session_id,
+            events,
+            agent_name=agent_name,
+            tenant_id=tenant_id,
+            workspace_id=store.workspace_id,
+        )
+    except RecursionError as exc:
+        # Counting errors turns some values into text, which can need more stack than parsing.
+        raise _Skip("unparseable_events", "an event is nested too deep to read") from exc
     store._redact_meta(meta)
     item.event_count = len(events)
     item.agent_name_source = source

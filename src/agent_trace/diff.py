@@ -11,14 +11,20 @@ Three modes:
 from __future__ import annotations
 
 import argparse
-import json
+import os
 import sys
 from dataclasses import dataclass, field
 from typing import TextIO
 
-from .event_data import require_object_event_data
-from .explain import PHASE_DATA_EVENT_TYPES, Phase, build_phases, explain_session
-from .models import EventType
+from .event_data import (
+    object_field,
+    require_object_event_data,
+    require_usable_timestamps,
+    str_field,
+)
+from .explain import PHASE_DATA_EVENT_TYPES, Phase, explain_session
+from .inert import inert
+from .models import EventType, usable_count, usable_text
 from .store import TraceStore
 
 
@@ -28,7 +34,7 @@ from .store import TraceStore
 
 @dataclass
 class PhaseDiff:
-    index: int
+    index: int                   # position among the aligned (matched) phase pairs
     label_a: str
     label_b: str
     same_label: bool
@@ -38,13 +44,18 @@ class PhaseDiff:
     cmds_only_b: list[str]
     a_failed: bool
     b_failed: bool
+    # 0-based phase index in each session; -1 means not set (use index)
+    index_a: int = -1
+    index_b: int = -1
 
 
 @dataclass
 class SessionDiff:
     session_a: str
     session_b: str
-    divergence_index: int        # first phase index where behaviour differs (-1 = identical)
+    # 0-based phase index where the sessions first differ (-1 = identical).
+    # Every phase before it matches, so it is the same index in both sessions.
+    divergence_index: int
     phase_diffs: list[PhaseDiff]
     # Summary metrics
     duration_a: float
@@ -55,6 +66,9 @@ class SessionDiff:
     tool_calls_b: int
     retries_a: int
     retries_b: int
+    # Phases with no match in the other session: (0-based phase index, name)
+    phases_only_a: list[tuple[int, str]] = field(default_factory=list)
+    phases_only_b: list[tuple[int, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -116,9 +130,16 @@ def diff_sessions(
 
     phase_diffs: list[PhaseDiff] = []
     divergence_index = -1
+    prev_i = prev_j = -1
 
-    # Walk aligned pairs
+    # Walk aligned pairs in phase order. Until the first divergence every
+    # pair is (k, k), so a gap before a pair starts at the same index in
+    # both sessions.
     for pair_idx, (i, j) in enumerate(aligned):
+        if divergence_index == -1 and (i > prev_i + 1 or j > prev_j + 1):
+            divergence_index = prev_i + 1
+        prev_i, prev_j = i, j
+
         pa = phases_a[i]
         pb = phases_b[j]
 
@@ -139,7 +160,7 @@ def diff_sessions(
         )
 
         if differs and divergence_index == -1:
-            divergence_index = pair_idx
+            divergence_index = i
 
         phase_diffs.append(PhaseDiff(
             index=pair_idx,
@@ -152,12 +173,16 @@ def diff_sessions(
             cmds_only_b=only_b_cmds,
             a_failed=pa.failed,
             b_failed=pb.failed,
+            index_a=i,
+            index_b=j,
         ))
 
-    # Phases only in A or only in B count as divergence
-    if aligned_set_a != set(range(len(phases_a))) or aligned_set_b != set(range(len(phases_b))):
-        if divergence_index == -1:
-            divergence_index = len(phase_diffs)
+    phases_only_a = [(i, p.name) for i, p in enumerate(phases_a) if i not in aligned_set_a]
+    phases_only_b = [(j, p.name) for j, p in enumerate(phases_b) if j not in aligned_set_b]
+
+    # Trailing phases only in A or only in B count as divergence
+    if (phases_only_a or phases_only_b) and divergence_index == -1:
+        divergence_index = prev_i + 1
 
     meta_a = store.load_meta(session_a)
     meta_b = store.load_meta(session_b)
@@ -171,10 +196,12 @@ def diff_sessions(
         duration_b=result_b.total_duration,
         events_a=result_a.total_events,
         events_b=result_b.total_events,
-        tool_calls_a=meta_a.tool_calls,
-        tool_calls_b=meta_b.tool_calls,
+        tool_calls_a=usable_count(meta_a.tool_calls),
+        tool_calls_b=usable_count(meta_b.tool_calls),
         retries_a=result_a.total_retries,
         retries_b=result_b.total_retries,
+        phases_only_a=phases_only_a,
+        phases_only_b=phases_only_b,
     )
 
 
@@ -189,6 +216,12 @@ def _fmt_duration(s: float) -> str:
 
 
 def format_diff(result: SessionDiff, out: TextIO = sys.stdout) -> None:
+    """Write the structural diff to *out*.
+
+    Each value from the trace goes through inert(), so an escape code or a
+    line break in it shows as text. In the phase name, each run of whitespace
+    becomes one space first.
+    """
     w = out.write
     a = result.session_a[:12]
     b = result.session_b[:12]
@@ -202,13 +235,41 @@ def format_diff(result: SessionDiff, out: TextIO = sys.stdout) -> None:
     else:
         w(f"Diverged at phase {result.divergence_index + 1}:\n\n")
 
+    def _name(label: str) -> str:
+        return inert(' '.join(label.split()))
+
+    # Phases in only one session are listed in phase order among the aligned
+    # pairs. With no common phases the header already says so.
+    only_a = list(result.phases_only_a) if result.phase_diffs else []
+    only_b = list(result.phases_only_b) if result.phase_diffs else []
+
+    def _flush_only(limit_a: float, limit_b: float) -> None:
+        wrote = False
+        while only_a and only_a[0][0] < limit_a:
+            idx, label = only_a.pop(0)
+            w(f"  Phase {idx + 1} ({a} only): {_name(label)}\n")
+            wrote = True
+        while only_b and only_b[0][0] < limit_b:
+            idx, label = only_b.pop(0)
+            w(f"  Phase {idx + 1} ({b} only): {_name(label)}\n")
+            wrote = True
+        if wrote:
+            w("\n")
+
     for pd in result.phase_diffs:
+        ia = pd.index_a if pd.index_a >= 0 else pd.index
+        ib = pd.index_b if pd.index_b >= 0 else pd.index
+        _flush_only(ia, ib)
+
         if not (pd.files_only_a or pd.files_only_b
                 or pd.cmds_only_a or pd.cmds_only_b
                 or pd.a_failed != pd.b_failed):
             continue
 
-        w(f"  Phase {pd.index + 1}: {pd.label_a}\n")
+        if ia == ib:
+            w(f"  Phase {ia + 1}: {_name(pd.label_a)}\n")
+        else:
+            w(f"  Phase {ia + 1} in {a}, {ib + 1} in {b}: {_name(pd.label_a)}\n")
 
         if pd.a_failed and not pd.b_failed:
             w(f"    {a}: FAILED    {b}: passed\n")
@@ -216,22 +277,24 @@ def format_diff(result: SessionDiff, out: TextIO = sys.stdout) -> None:
             w(f"    {a}: passed    {b}: FAILED\n")
 
         for f in pd.cmds_only_a:
-            w(f"    {a} only:  $ {f[:70]}\n")
+            w(f"    {a} only:  $ {inert(f[:70])}\n")
         for f in pd.cmds_only_b:
-            w(f"    {b} only:  $ {f[:70]}\n")
+            w(f"    {b} only:  $ {inert(f[:70])}\n")
         for f in pd.files_only_a:
-            w(f"    {a} only:  {f}\n")
+            w(f"    {a} only:  {inert(f)}\n")
         for f in pd.files_only_b:
-            w(f"    {b} only:  {f}\n")
+            w(f"    {b} only:  {inert(f)}\n")
         w("\n")
+
+    _flush_only(float("inf"), float("inf"))
 
     w(f"  {a}: {_fmt_duration(result.duration_a)}, "
       f"{result.events_a} events, "
-      f"{result.tool_calls_a} tools, "
+      f"{inert(result.tool_calls_a)} tools, "
       f"{result.retries_a} retries\n")
     w(f"  {b}: {_fmt_duration(result.duration_b)}, "
       f"{result.events_b} events, "
-      f"{result.tool_calls_b} tools, "
+      f"{inert(result.tool_calls_b)} tools, "
       f"{result.retries_b} retries\n\n")
 
 
@@ -315,14 +378,20 @@ def semantic_diff(
     # Eval scores
     eval_a: dict = {}
     eval_b: dict = {}
-    try:
-        from .eval import run_evals
-        import os
-        if os.path.exists(eval_config):
-            eval_a = {r.scorer_name: r.score for r in run_evals(store, session_a, eval_config)}
-            eval_b = {r.scorer_name: r.score for r in run_evals(store, session_b, eval_config)}
-    except Exception:
-        pass
+    if os.path.exists(eval_config):
+        from .eval.config import load_config
+        from .eval.runner import run_eval
+
+        # An unreadable config or session leaves both score maps empty so the
+        # comparison stays like-for-like; programming errors still propagate.
+        try:
+            config = load_config(eval_config)
+            eval_a, eval_b = (
+                {r.scorer: r.score for r in run_eval(store, sid, config).results}
+                for sid in (session_a, session_b)
+            )
+        except (OSError, ValueError):
+            eval_a, eval_b = {}, {}
 
     # Verdict: B is better if it has fewer errors, lower cost, shorter duration
     # and is not worse on any metric
@@ -330,7 +399,7 @@ def semantic_diff(
         a_wins = 0
         b_wins = 0
         metrics = [
-            (meta_a.errors, meta_b.errors, True),       # lower is better
+            (usable_count(meta_a.errors), usable_count(meta_b.errors), True),  # lower is better
             (cost_a, cost_b, True),
             (result_a.total_duration, result_b.total_duration, True),
             (result_a.total_retries, result_b.total_retries, True),
@@ -354,12 +423,12 @@ def semantic_diff(
         duration_b=result_b.total_duration,
         cost_a=cost_a,
         cost_b=cost_b,
-        errors_a=meta_a.errors,
-        errors_b=meta_b.errors,
-        tool_calls_a=meta_a.tool_calls,
-        tool_calls_b=meta_b.tool_calls,
-        llm_requests_a=meta_a.llm_requests,
-        llm_requests_b=meta_b.llm_requests,
+        errors_a=usable_count(meta_a.errors),
+        errors_b=usable_count(meta_b.errors),
+        tool_calls_a=usable_count(meta_a.tool_calls),
+        tool_calls_b=usable_count(meta_b.tool_calls),
+        llm_requests_a=usable_count(meta_a.llm_requests),
+        llm_requests_b=usable_count(meta_b.llm_requests),
         retries_a=result_a.total_retries,
         retries_b=result_b.total_retries,
         files_read_both=sorted(reads_a & reads_b),
@@ -386,6 +455,11 @@ def _pct_change(a: float, b: float) -> str:
 
 
 def format_semantic_diff(report: SemanticDiffReport, out: TextIO = sys.stdout) -> None:
+    """Write the semantic diff to *out*.
+
+    Each value from the trace, the session meta or the eval config goes
+    through inert(), so an escape code or a line break in it shows as text.
+    """
     w = out.write
     a = report.session_a[:12]
     b = report.session_b[:12]
@@ -397,7 +471,7 @@ def format_semantic_diff(report: SemanticDiffReport, out: TextIO = sys.stdout) -
 
     def _row(label: str, va, vb, fmt=str, lower_better: bool = True) -> None:
         change = _pct_change(float(va), float(vb)) if isinstance(va, (int, float)) else ""
-        w(f"  {label:<30}  {fmt(va):>12}  {fmt(vb):>12}  {change:>8}\n")
+        w(f"  {label:<30}  {inert(fmt(va)):>12}  {inert(fmt(vb)):>12}  {change:>8}\n")
 
     _row("Duration", _fmt_duration(report.duration_a), _fmt_duration(report.duration_b), fmt=str)
     _row("Cost", f"${report.cost_a:.4f}", f"${report.cost_b:.4f}", fmt=str)
@@ -409,11 +483,11 @@ def format_semantic_diff(report: SemanticDiffReport, out: TextIO = sys.stdout) -
 
     def _file_rows(label: str, both: list, a_only: list, b_only: list) -> None:
         if both:
-            w(f"  {label} (both)    {', '.join(both[:3])}{'...' if len(both)>3 else ''}\n")
+            w(f"  {label} (both)    {inert(', '.join(both[:3]))}{'...' if len(both)>3 else ''}\n")
         for f in a_only[:3]:
-            w(f"  {label} (A only)  {f}\n")
+            w(f"  {label} (A only)  {inert(f)}\n")
         for f in b_only[:3]:
-            w(f"  {label} (B only)  {f}\n")
+            w(f"  {label} (B only)  {inert(f)}\n")
 
     _file_rows("Files read", report.files_read_both, report.files_read_a_only, report.files_read_b_only)
     _file_rows("Files written", report.files_written_both, report.files_written_a_only, report.files_written_b_only)
@@ -425,10 +499,10 @@ def format_semantic_diff(report: SemanticDiffReport, out: TextIO = sys.stdout) -
         for scorer in all_scorers:
             sa = report.eval_scores_a.get(scorer, "n/a")
             sb = report.eval_scores_b.get(scorer, "n/a")
-            w(f"  Eval {scorer:<25}  {str(sa):>12}  {str(sb):>12}\n")
+            w(f"  Eval {inert(scorer):<25}  {inert(sa):>12}  {inert(sb):>12}\n")
 
     w("─" * 69 + "\n")
-    w(f"  Verdict: {report.verdict}\n\n")
+    w(f"  Verdict: {inert(report.verdict)}\n\n")
 
 
 # ---------------------------------------------------------------------------
@@ -467,8 +541,8 @@ def _count_redundant_reads(events) -> int:
     redundant = 0
     for e in events:
         if e.event_type == EventType.TOOL_CALL:
-            name = e.data.get("tool_name", "").lower()
-            args = e.data.get("arguments", {}) or {}
+            name = str_field(e.data, "tool_name", "").lower()
+            args = object_field(e.data, "arguments", {}) or {}
             if name in ("read", "read_file", "view"):
                 path = str(args.get("file_path") or args.get("path") or "")
                 if path:
@@ -494,9 +568,9 @@ def _count_context_resets(events) -> int:
 def _build_label(store: TraceStore, session_id: str) -> str:
     """Build a short display label from session meta."""
     try:
-        meta = store.load_meta(session_id)
-        if meta.agent_name:
-            return meta.agent_name[:20]
+        name = usable_text(store.load_meta(session_id).agent_name)
+        if name:
+            return name[:20]
     except Exception:
         pass
     return session_id[:12]
@@ -529,22 +603,22 @@ def compare_sessions(
 
     # Files modified
     files_mod_a = len({
-        str((e.data.get("arguments") or {}).get("file_path") or
-            (e.data.get("arguments") or {}).get("path") or "")
+        str(object_field(e.data, "arguments", {}).get("file_path") or
+            object_field(e.data, "arguments", {}).get("path") or "")
         for e in events_a
         if e.event_type == EventType.TOOL_CALL
-        and e.data.get("tool_name", "").lower() in ("write", "edit", "create", "str_replace")
-        and ((e.data.get("arguments") or {}).get("file_path") or
-             (e.data.get("arguments") or {}).get("path"))
+        and str_field(e.data, "tool_name", "").lower() in ("write", "edit", "create", "str_replace")
+        and (object_field(e.data, "arguments", {}).get("file_path") or
+             object_field(e.data, "arguments", {}).get("path"))
     })
     files_mod_b = len({
-        str((e.data.get("arguments") or {}).get("file_path") or
-            (e.data.get("arguments") or {}).get("path") or "")
+        str(object_field(e.data, "arguments", {}).get("file_path") or
+            object_field(e.data, "arguments", {}).get("path") or "")
         for e in events_b
         if e.event_type == EventType.TOOL_CALL
-        and e.data.get("tool_name", "").lower() in ("write", "edit", "create", "str_replace")
-        and ((e.data.get("arguments") or {}).get("file_path") or
-             (e.data.get("arguments") or {}).get("path"))
+        and str_field(e.data, "tool_name", "").lower() in ("write", "edit", "create", "str_replace")
+        and (object_field(e.data, "arguments", {}).get("file_path") or
+             object_field(e.data, "arguments", {}).get("path"))
     })
 
     # Approach divergence: compare phase sequences
@@ -560,7 +634,6 @@ def compare_sessions(
             files_b = set(pb.files_read + pb.files_written)
             diff_files = (files_a ^ files_b) - {""}
             if diff_files:
-                sample = sorted(diff_files)[:2]
                 divergence_points.append((
                     i + 1,
                     f"{pa.name} (used {', '.join(sorted(files_a - files_b)[:2]) or '—'})",
@@ -576,7 +649,8 @@ def compare_sessions(
         comparisons = [
             (cost_a, cost_b, "cheaper"),
             (dur_a, dur_b, "faster"),
-            (float(meta_a.errors), float(meta_b.errors), "fewer errors"),
+            (float(usable_count(meta_a.errors)), float(usable_count(meta_b.errors)),
+             "fewer errors"),
         ]
         a_wins, b_wins = 0, 0
         parts_a: list[str] = []
@@ -607,25 +681,30 @@ def compare_sessions(
         duration_b=result_b.total_duration,
         cost_a=cost_a,
         cost_b=cost_b,
-        tool_calls_a=meta_a.tool_calls,
-        tool_calls_b=meta_b.tool_calls,
+        tool_calls_a=usable_count(meta_a.tool_calls),
+        tool_calls_b=usable_count(meta_b.tool_calls),
         redundant_reads_a=_count_redundant_reads(events_a),
         redundant_reads_b=_count_redundant_reads(events_b),
         context_resets_a=_count_context_resets(events_a),
         context_resets_b=_count_context_resets(events_b),
         files_modified_a=files_mod_a,
         files_modified_b=files_mod_b,
-        errors_a=meta_a.errors,
-        errors_b=meta_b.errors,
+        errors_a=usable_count(meta_a.errors),
+        errors_b=usable_count(meta_b.errors),
         divergence_points=divergence_points,
         verdict=_verdict(),
     )
 
 
 def format_compare(report: CompareReport, out: TextIO = sys.stdout) -> None:
+    """Write the side-by-side comparison to *out*.
+
+    Each value from the trace or the session meta goes through inert(), so
+    an escape code or a line break in it shows as text.
+    """
     w = out.write
-    la = report.label_a[:18]
-    lb = report.label_b[:18]
+    la = inert(report.label_a[:18])
+    lb = inert(report.label_b[:18])
     sep = "─" * 65
 
     w(f"\nSession Comparison\n{sep}\n")
@@ -643,7 +722,7 @@ def format_compare(report: CompareReport, out: TextIO = sys.stdout) -> None:
              same_note: str = "") -> None:
         change = _pct(raw_a, raw_b) if raw_a or raw_b else ""
         note = f"  ({same_note})" if same_note else ""
-        w(f"  {label:<30}  {va:>16}  {vb:>16}  {change:>8}{note}\n")
+        w(f"  {label:<30}  {inert(va):>16}  {inert(vb):>16}  {change:>8}{note}\n")
 
     def _fmt_dur(s: float) -> str:
         if s < 60:
@@ -676,11 +755,11 @@ def format_compare(report: CompareReport, out: TextIO = sys.stdout) -> None:
     if report.divergence_points:
         w("Approach divergence:\n")
         for step, da, db in report.divergence_points:
-            w(f"  Step {step}: {report.label_a[:10]} — {da[:50]}\n")
-            w(f"         {report.label_b[:10]} — {db[:50]}\n")
+            w(f"  Step {step}: {inert(report.label_a[:10])} — {inert(da[:50])}\n")
+            w(f"         {inert(report.label_b[:10])} — {inert(db[:50])}\n")
         w(f"{sep}\n")
 
-    w(f"Verdict: {report.verdict}\n{sep}\n\n")
+    w(f"Verdict: {inert(report.verdict)}\n{sep}\n\n")
 
 
 # ---------------------------------------------------------------------------
@@ -702,11 +781,13 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
     # Every diff mode builds explain phases for both sessions.
     for full_id in (id_a, id_b):
+        events = store.load_events(full_id)
         require_object_event_data(
-            store.load_events(full_id),
+            events,
             event_types=PHASE_DATA_EVENT_TYPES,
             session_id=full_id,
         )
+        require_usable_timestamps(events, session_id=full_id)
 
     if getattr(args, "compare", False):
         report = compare_sessions(store, id_a, id_b)

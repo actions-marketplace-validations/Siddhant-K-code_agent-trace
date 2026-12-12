@@ -1,13 +1,19 @@
-"""Read-only verification of installed Codex and Claude Code hooks (not runtime capture)."""
+"""Read-only verification of installed Codex, Claude Code and Copilot CLI hooks (not runtime capture)."""
 
 from __future__ import annotations
 
+import functools
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NamedTuple
+
+from .fileutil import split_lf_lines
 
 try:
     import tomllib as _tomllib
@@ -27,6 +33,8 @@ _CLAUDE_SETUP_HINT = "Run agent-strace setup --cli claude and add the printed ho
 # Codex applies [features] keys in sorted order, so "hooks" wins over its
 # legacy alias "codex_hooks" when both are set.
 _HOOKS_FEATURE_KEYS = ("hooks", "codex_hooks")
+# [features].plugins (default true) turns every Codex plugin on or off.
+_FEATURE_KEYS = _HOOKS_FEATURE_KEYS + ("plugins",)
 _NOT_BOOLEAN = object()
 _WS = re.compile(r"[ \t]*")
 _BLANK = re.compile(r"(?:[ \t\r\n]|#[^\n]*)*")
@@ -38,7 +46,7 @@ _SCALAR = re.compile(r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:[0-9A-Za-z_+.:-]*|[0-9A-Za-z_
 
 
 class _FeatureFlagReader:
-    """Find top-level [features] hook flags in TOML without tomllib (Python 3.10).
+    """Find top-level [features] flags and [plugins] entries in TOML without tomllib (Python 3.10).
 
     Other values are skipped rather than validated, so some invalid TOML that
     tomllib rejects is accepted here. Escapes in quoted keys are not decoded.
@@ -48,6 +56,11 @@ class _FeatureFlagReader:
         self.text = text
         self.pos = 0
         self.flags: dict[str, object] = {}
+        # {plugin key: enabled}: None when unset, _NOT_BOOLEAN for a value Codex rejects.
+        self.plugins: dict[str, object] = {}
+        # True when [plugins] or one of its entries is not a table.
+        self.plugins_invalid = False
+        self._plugin_enabled_keys: set[str] = set()
 
     def read(self) -> dict[str, object]:
         table: tuple[str, ...] | None = ()
@@ -56,7 +69,7 @@ class _FeatureFlagReader:
             if self.pos == len(self.text):
                 return self.flags
             if self._accept("[["):
-                self._record(self._key(), [])
+                self._record(self._key(), [], array=True)
                 self._expect("]]")
                 table = None  # Array-of-tables entries are never the top-level table.
             elif self._accept("["):
@@ -71,7 +84,10 @@ class _FeatureFlagReader:
                     self._record(table + key, value)
             self._end_line()
 
-    def _record(self, path: tuple[str, ...], value: object) -> None:
+    def _record(self, path: tuple[str, ...], value: object, array: bool = False) -> None:
+        if path[:1] == ("plugins",):
+            self._record_plugin(path[1:], value, array)
+            return
         if path[:1] != ("features",):
             return
         if len(path) == 1:
@@ -80,7 +96,7 @@ class _FeatureFlagReader:
                     self._record(path + key, item)
             return
         name = path[1]
-        if name not in _HOOKS_FEATURE_KEYS:
+        if name not in _FEATURE_KEYS:
             return
         if len(path) == 2 and not isinstance(value, list):
             if name in self.flags:
@@ -88,6 +104,30 @@ class _FeatureFlagReader:
             self.flags[name] = value
         else:
             self.flags[name] = _NOT_BOOLEAN  # A table where Codex expects a boolean.
+
+    def _record_plugin(self, path: tuple[str, ...], value: object, array: bool) -> None:
+        """Record [plugins] as Codex reads it: a table of tables with an optional enabled."""
+        is_table = isinstance(value, list) and not array
+        if len(path) < 2:
+            if not is_table:
+                self.plugins_invalid = True
+                return
+            if path:
+                self.plugins.setdefault(path[0], None)
+            for key, item in value:
+                self._record_plugin(path + key, item, False)
+            return
+        name = path[0]
+        self.plugins.setdefault(name, None)
+        if path[1] != "enabled":
+            return
+        if len(path) > 2:
+            self.plugins[name] = _NOT_BOOLEAN  # A table where Codex expects a boolean.
+            return
+        if name in self._plugin_enabled_keys:
+            raise self._error(f"duplicate key plugins.{name}.enabled")
+        self._plugin_enabled_keys.add(name)
+        self.plugins[name] = value if isinstance(value, bool) else _NOT_BOOLEAN
 
     def _value(self) -> object:
         """Return True, False, inline-table (key, value) pairs, or _NOT_BOOLEAN."""
@@ -197,11 +237,41 @@ class _FeatureFlagReader:
 def _read_hooks_feature_flags(text: str) -> dict[str, object]:
     """Return hooks flags set in the top-level [features] table, as found."""
     if _tomllib is None:
-        return _FeatureFlagReader(text).read()
+        flags = _FeatureFlagReader(text).read()
+        return {key: flags[key] for key in _HOOKS_FEATURE_KEYS if key in flags}
     features = _tomllib.loads(text).get("features")
     if not isinstance(features, dict):
         return {}
     return {key: features[key] for key in _HOOKS_FEATURE_KEYS if key in features}
+
+
+def _read_codex_plugin_config(text: str) -> tuple[bool, dict[str, bool | None]]:
+    """Return (plugins feature on, {plugin key: enabled or None}) from Codex config.toml text.
+
+    Raises ValueError when Codex would load no plugins from this config: the
+    TOML is invalid, [features].plugins is not a boolean, or a [plugins]
+    entry is not a table with an optional boolean enabled. Like
+    check_codex_hooks_feature, only top-level tables are read.
+    """
+    if _tomllib is None:
+        reader = _FeatureFlagReader(text)
+        feature = reader.read().get("plugins", True)
+        if reader.plugins_invalid:
+            raise ValueError("[plugins] must be a table of tables")
+        plugins = reader.plugins
+    else:
+        data = _tomllib.loads(text)
+        features = data.get("features")
+        feature = features.get("plugins", True) if isinstance(features, dict) else True
+        tables = data.get("plugins", {})
+        if not isinstance(tables, dict) or not all(isinstance(t, dict) for t in tables.values()):
+            raise ValueError("[plugins] must be a table of tables")
+        plugins = {key: table.get("enabled") for key, table in tables.items()}
+    if not isinstance(feature, bool):
+        raise ValueError("[features].plugins must be true or false")
+    if not all(enabled is None or isinstance(enabled, bool) for enabled in plugins.values()):
+        raise ValueError("[plugins] enabled values must be true or false")
+    return feature, plugins
 
 
 def check_codex_hooks_feature(config_path: Path) -> tuple[list[str], str]:
@@ -265,7 +335,7 @@ def _matcher_matches(event: str, actual: object, expected: object) -> bool:
 
 
 def _expected_commands(expected: dict) -> dict[str, dict[str, dict]]:
-    """Map each expected event to its AgentTrace commands, without redaction flags."""
+    """Map each expected event to its agent-trace commands, without redaction flags."""
     # Verification flags must not change the expected mode: installation with
     # --redact or --no-redact must verify with default CLI arguments.
     by_event: dict[str, dict[str, dict]] = {}
@@ -280,7 +350,7 @@ def _expected_commands(expected: dict) -> dict[str, dict[str, dict]]:
 
 
 def _agenttrace_handlers(groups: list) -> Iterator[tuple[object, dict, str]]:
-    """Yield (matcher, handler, command) for each AgentTrace handler of one event."""
+    """Yield (matcher, handler, command) for each agent-trace handler of one event."""
     for group in groups:
         if not isinstance(group, dict):
             continue
@@ -310,7 +380,7 @@ def _check_agenttrace_hooks(
     provider: str,
     handler_problem: Callable[[str, dict], str | None] | None = None,
 ) -> tuple[list[str], set[str]]:
-    """Check that each expected AgentTrace hook is installed once with the right fields.
+    """Check that each expected agent-trace hook is installed once with the right fields.
 
     Returns (problems, redaction modes of the valid hooks). handler_problem
     reports provider-specific handler fields that stop a hook from running.
@@ -331,18 +401,18 @@ def _check_agenttrace_hooks(
             canonical, mode = _command_and_mode(command)
             key = (event, canonical)
             if key in seen:
-                problems.append(f"{event}: duplicate AgentTrace hook command {command!r}.")
+                problems.append(f"{event}: duplicate agent-trace hook command {command!r}.")
                 continue
             seen.add(key)
             required = expected_by_event.get(event, {}).get(canonical)
             if required is None:
                 if canonical in all_expected_commands:
                     problems.append(
-                        f"{event}: AgentTrace hook {command!r} is assigned to the wrong event."
+                        f"{event}: agent-trace hook {command!r} is assigned to the wrong event."
                     )
                 else:
                     problems.append(
-                        f"{event}: stale or unexpected AgentTrace hook command {command!r}."
+                        f"{event}: stale or unexpected agent-trace hook command {command!r}."
                     )
                 continue
 
@@ -375,7 +445,7 @@ def _check_agenttrace_hooks(
 
     if len(modes) > 1:
         problems.append(
-            f"{provider} AgentTrace hooks use inconsistent redaction modes: "
+            f"{provider} agent-trace hooks use inconsistent redaction modes: "
             + ", ".join(sorted(modes))
             + ". Install one mode consistently."
         )
@@ -388,7 +458,7 @@ def _check_executable(version: str, provider: str) -> tuple[list[str], str | Non
     if executable is None:
         return [
             "The agent-strace executable is not on PATH. Install this "
-            f"AgentTrace release into the same environment used by {provider}."
+            f"agent-trace release into the same environment used by {provider}."
         ], None
     try:
         probe = subprocess.run(
@@ -403,10 +473,268 @@ def _check_executable(version: str, provider: str) -> tuple[list[str], str | Non
     expected_version = f"agent-strace {version}"
     if probe.returncode != 0 or probe.stdout.strip() != expected_version:
         return [
-            f"AgentTrace CLI version mismatch: expected {expected_version!r}; "
+            f"agent-trace CLI version mismatch: expected {expected_version!r}; "
             f"got {probe.stdout.strip()!r} (exit {probe.returncode})."
         ], executable
     return [], executable
+
+
+# Codex plugin loading, as implemented by Codex 0.143.0 through 0.171.0.
+_CODEX_PLUGIN_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
+_CODEX_VERSION_DIR = re.compile(r"[A-Za-z0-9._+-]+")
+_SEMVER_PRE = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    rf"(?:-({_SEMVER_PRE}(?:\.{_SEMVER_PRE})*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+)
+_CODEX_PLUGIN_MANIFESTS = (
+    Path(".codex-plugin", "plugin.json"),
+    Path(".claude-plugin", "plugin.json"),
+)
+
+
+class CodexPlugin(NamedTuple):
+    """An enabled agent-trace Codex plugin and the hooks Codex loads from it."""
+
+    key: str
+    root: Path
+    hooks: dict
+    hooks_files: list[Path]
+
+
+def _semver_key(version: str) -> tuple | None:
+    """Return a sort key that orders versions like the Rust semver crate, or None."""
+    match = _SEMVER.fullmatch(version)
+    if match is None:
+        return None
+    core = tuple(int(part) for part in match.group(1, 2, 3))
+    if max(core) >= 2**64:
+        return None
+    pre, build = match.group(4), match.group(5)
+    pre_key = (1, ()) if pre is None else (0, tuple(
+        (0, len(part), part) if part.isdigit() else (1, part) for part in pre.split(".")
+    ))
+    build_key = () if build is None else tuple(
+        (0, len(part.lstrip("0")), part.lstrip("0"), len(part)) if part.isdigit() else (1, part)
+        for part in build.split(".")
+    )
+    return (*core, pre_key, build_key)
+
+
+def _compare_plugin_versions(left: str, right: str) -> int:
+    keys = (_semver_key(left), _semver_key(right))
+    if None in keys:
+        keys = (left, right)
+    return (keys[0] > keys[1]) - (keys[0] < keys[1])
+
+
+def _codex_active_plugin_dir(base: Path) -> Path | None:
+    """Return the cached plugin version Codex loads: "local", else the newest."""
+    try:
+        with os.scandir(base) as entries:
+            versions = [
+                entry.name
+                for entry in entries
+                if _CODEX_VERSION_DIR.fullmatch(entry.name)
+                and entry.is_dir(follow_symlinks=False)
+            ]
+    except OSError:
+        return None
+    if not versions:
+        return None
+    if "local" in versions:
+        return base / "local"
+    return base / max(versions, key=functools.cmp_to_key(_compare_plugin_versions))
+
+
+def _codex_plugin_path(root: Path, value: str) -> Path | None:
+    """Resolve a plugin.json path as Codex does, or None when Codex ignores it."""
+    relative = value[2:] if value.startswith("./") else ""
+    if not relative:
+        return None
+    windows = os.name == "nt"
+    parts = re.split(r"[/\\]", relative) if windows else relative.split("/")
+    if ".." in parts or relative.startswith("/"):
+        return None
+    if windows and (relative.startswith("\\") or re.match(r"[A-Za-z]:", relative)):
+        return None
+    return root / relative
+
+
+def _load_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _codex_hooks_map(data: object) -> dict | None:
+    """Return the hooks of one Codex hooks file, or None when Codex rejects it."""
+    if not isinstance(data, dict) or not set(data) <= {"description", "hooks"}:
+        return None
+    if not isinstance(data.get("description", ""), (str, type(None))):
+        return None
+    hooks = data.get("hooks", {})
+    return hooks if isinstance(hooks, dict) else None
+
+
+def _codex_plugin_hooks(root: Path) -> tuple[dict, list[Path]]:
+    """Return (hooks by event, files they came from) that Codex loads from a plugin."""
+    manifest_path = next(
+        (root / path for path in _CODEX_PLUGIN_MANIFESTS if (root / path).is_file()), None
+    )
+    manifest = _load_json(manifest_path) if manifest_path else None
+    if not isinstance(manifest, dict):
+        return {}, []
+    declared = manifest.get("hooks")
+    if isinstance(declared, str):
+        declared = [declared]
+    paths: list[Path] = []
+    inline = None
+    if isinstance(declared, list) and all(isinstance(item, str) for item in declared):
+        paths = [
+            path for path in (_codex_plugin_path(root, item) for item in declared) if path
+        ]
+    else:
+        items = [declared] if isinstance(declared, dict) else declared if isinstance(declared, list) else []
+        maps = [_codex_hooks_map(item) for item in items]
+        if maps and None not in maps:
+            inline = maps
+    if inline is not None:
+        sources = [(manifest_path, hooks) for hooks in inline]
+    else:
+        default = root / "hooks" / "hooks.json"
+        if not paths and default.is_file():
+            paths = [default]
+        sources = [(path, _codex_hooks_map(_load_json(path))) for path in paths]
+
+    merged: dict = {}
+    files: list[Path] = []
+    for path, hooks in sources:
+        if not hooks:
+            continue
+        if path not in files:
+            files.append(path)
+        for event, groups in hooks.items():
+            previous = merged.get(event)
+            if isinstance(previous, list) and isinstance(groups, list):
+                merged[event] = previous + groups
+            elif event not in merged or isinstance(previous, list):
+                merged[event] = groups
+    return merged, files
+
+
+def _has_agenttrace_hooks(hooks: object) -> bool:
+    return isinstance(hooks, dict) and any(
+        isinstance(groups, list) and next(_agenttrace_handlers(groups), None) is not None
+        for groups in hooks.values()
+    )
+
+
+def _only_agenttrace_hooks(data: object) -> bool:
+    """True when a hooks file holds agent-trace hooks and nothing else."""
+    if not isinstance(data, dict) or set(data) != {"hooks"}:
+        return False
+    hooks = data["hooks"]
+    if not isinstance(hooks, dict) or not _has_agenttrace_hooks(hooks):
+        return False
+    for groups in hooks.values():
+        if not isinstance(groups, list):
+            return False
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                return False
+            if len(list(_agenttrace_handlers([group]))) != len(group["hooks"]):
+                return False
+    return True
+
+
+def codex_has_agenttrace_hooks(path: Path) -> bool:
+    """True when the Codex hooks file at path has at least one agent-trace hook."""
+    data = _load_json(path)
+    return isinstance(data, dict) and _has_agenttrace_hooks(data.get("hooks"))
+
+
+def codex_hooks_cleanup(hooks_path: Path) -> str:
+    """Say how to take the agent-trace hooks out of a Codex hooks.json.
+
+    Returns a phrase to follow "To keep only the plugin, ". It ends with a
+    path or command and no period, so the command can be pasted as is.
+    """
+    if not _only_agenttrace_hooks(_load_json(hooks_path)):
+        return f"delete the entries that run `agent-strace hook` from {hooks_path}"
+    backup = hooks_path.with_name(f"{hooks_path.name}.agent-strace.bak")
+    if backup.is_file() and not codex_has_agenttrace_hooks(backup):
+        return (
+            "restore the hooks.json you had before agent-strace setup: "
+            f"cp {shlex.quote(str(backup))} {shlex.quote(str(hooks_path))}"
+        )
+    return f"run: rm {shlex.quote(str(hooks_path))}"
+
+
+def _join(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def codex_plugin_remove_commands(plugins: list[CodexPlugin]) -> str:
+    return _join([f"`codex plugin remove {plugin.key}`" for plugin in plugins])
+
+
+def find_codex_plugins(config_dir: Path) -> list[CodexPlugin]:
+    """Return the enabled agent-trace Codex plugins that give Codex agent-trace hooks.
+
+    Matches agent-strace@<any marketplace> in config_dir/config.toml, then
+    reads the cached version Codex loads. Like check_codex_hooks_feature,
+    only top-level tables are read. Nothing is written.
+    """
+    try:
+        text = (config_dir / "config.toml").read_text(encoding="utf-8-sig")
+        feature, entries = _read_codex_plugin_config(text)
+    except (OSError, UnicodeError, ValueError):
+        return []
+    if not feature:
+        return []
+    # Codex 0.171 and later apply [plugins._default] to entries without enabled.
+    default_enabled = entries.get("_default") is not False
+    plugins = []
+    for key in sorted(entries):
+        name, _, marketplace = key.rpartition("@")
+        enabled = entries[key]
+        if enabled is None:
+            enabled = default_enabled
+        if name != "agent-strace" or not enabled or not _CODEX_PLUGIN_SEGMENT.fullmatch(marketplace):
+            continue
+        root = _codex_active_plugin_dir(config_dir / "plugins" / "cache" / marketplace / name)
+        if root is None:
+            continue
+        hooks, files = _codex_plugin_hooks(root)
+        if _has_agenttrace_hooks(hooks):
+            plugins.append(CodexPlugin(key, root, hooks, files))
+    return plugins
+
+
+def _codex_duplicate_warnings(hooks_path: Path, plugins: list[CodexPlugin]) -> list[str]:
+    """Explain agent-trace hooks that Codex loads more than once, and how to keep one."""
+    manual = codex_has_agenttrace_hooks(hooks_path)
+    count = len(plugins) + int(manual)
+    times = "twice" if count == 2 else f"{count} times"
+    warnings = []
+    if len(plugins) > 1:
+        both = "both" if len(plugins) == 2 else "all"
+        warnings.append(
+            f"The agent-trace Codex plugins {_join([plugin.key for plugin in plugins])} are "
+            f"{both} enabled, so Codex records every event {times}. To keep only "
+            f"{plugins[0].key}, run {codex_plugin_remove_commands(plugins[1:])}."
+        )
+    if manual:
+        plugin = "plugin" if len(plugins) == 1 else "plugins"
+        warnings.append(
+            f"{hooks_path} also has agent-trace hooks, so Codex records every event {times}. "
+            f"To keep only {hooks_path}, run {codex_plugin_remove_commands(plugins)}. "
+            f"To keep only the {plugin}, {codex_hooks_cleanup(hooks_path)}"
+        )
+    return warnings
 
 
 def verify_codex_setup(
@@ -416,34 +744,44 @@ def verify_codex_setup(
     *,
     config_path: Path | None = None,
     details: dict | None = None,
+    plugins: list[CodexPlugin] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify the correct event, command, and type exactly once, without writes.
 
-    Only installed AgentTrace entries are inspected; arbitrary user hooks and
+    Only installed agent-trace entries are inspected; arbitrary user hooks and
     documented Codex fields on handlers remain valid. When config_path is
-    given, its [features] table must not disable Codex hooks.
+    given, its [features] table must not disable Codex hooks. When plugins
+    holds enabled agent-trace Codex plugins (see find_codex_plugins), the hooks
+    of the first one are checked instead of hooks_path, and warnings gets a
+    note for each other copy of the agent-trace hooks that Codex also runs.
     """
     problems: list[str] = []
     feature_summary = None
     if config_path is not None:
         problems, feature_summary = check_codex_hooks_feature(config_path)
-    if not hooks_path.is_file():
-        problems.append(
-            f"Missing Codex hooks config: {hooks_path}. "
-            "Run agent-strace setup --cli codex to install it."
-        )
-        return False, problems
+    if plugins:
+        hooks = plugins[0].hooks
+        if warnings is not None:
+            warnings += _codex_duplicate_warnings(hooks_path, plugins)
+    else:
+        if not hooks_path.is_file():
+            problems.append(
+                f"Missing Codex hooks config: {hooks_path}. "
+                "Run agent-strace setup --cli codex to install it."
+            )
+            return False, problems
 
-    try:
-        installed = json.loads(hooks_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError) as exc:
-        problems.append(f"Cannot read valid Codex hooks JSON at {hooks_path}: {exc}")
-        return False, problems
+        try:
+            installed = json.loads(hooks_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            problems.append(f"Cannot read valid Codex hooks JSON at {hooks_path}: {exc}")
+            return False, problems
 
-    hooks = installed.get("hooks") if isinstance(installed, dict) else None
-    if not isinstance(hooks, dict):
-        problems.append(f"Invalid Codex hooks structure in {hooks_path}: missing hooks object.")
-        return False, problems
+        hooks = installed.get("hooks") if isinstance(installed, dict) else None
+        if not isinstance(hooks, dict):
+            problems.append(f"Invalid Codex hooks structure in {hooks_path}: missing hooks object.")
+            return False, problems
 
     hook_problems, modes = _check_agenttrace_hooks(hooks, expected, "Codex")
     executable_problems, executable = _check_executable(version, "Codex")
@@ -463,7 +801,7 @@ def verify_codex_setup(
 
 
 def _claude_handler_problem(event: str, entry: dict) -> str | None:
-    """Report Claude Code handler fields that stop an AgentTrace hook from running."""
+    """Report Claude Code handler fields that stop an agent-trace hook from running."""
     if "if" in entry:
         if event in _CLAUDE_TOOL_EVENTS:
             return 'has an "if" condition, so Claude Code runs it only for matching tool calls. Remove "if".'
@@ -565,7 +903,7 @@ def _agenttrace_handlers_by_event(hooks: dict) -> dict[str, list[dict]]:
 def _claude_extra_hooks(
     path: Path, scope: str, settings: dict, user_handlers: dict[str, list[dict]]
 ) -> tuple[int, str | None]:
-    """Return (AgentTrace handler count, problem) for a file other than user settings.
+    """Return (agent-trace handler count, problem) for a file other than user settings.
 
     Claude Code runs a handler defined in several settings files once, so
     only exact copies of the user settings handlers are safe.
@@ -585,7 +923,7 @@ def _claude_extra_hooks(
         else "Remove them, or make them identical to the user settings hooks."
     )
     return count, (
-        f"Claude Code {scope} settings {path} have AgentTrace hooks for "
+        f"Claude Code {scope} settings {path} have agent-trace hooks for "
         f"{', '.join(differing)} that are not exact copies of the user settings hooks. "
         "Claude Code merges hooks from all settings files and runs only identical "
         f"handlers once, so these can record events twice or with another redaction mode. {fix}"
@@ -608,12 +946,12 @@ def verify_claude_setup(
     managed_dir: Path | None = None,
     details: dict | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify the AgentTrace hooks in Claude Code user settings, without writes.
+    """Verify the agent-trace hooks in Claude Code user settings, without writes.
 
     settings_path is the user settings file that setup targets, and each
     expected hook must appear there once. Project and local settings in
     project_dir and the managed settings files in managed_dir are read too,
-    because they can turn hooks off or add AgentTrace hooks that also run.
+    because they can turn hooks off or add agent-trace hooks that also run.
     Unrelated user hooks are allowed.
     """
     problems: list[str] = []
@@ -628,7 +966,7 @@ def verify_claude_setup(
         user_handlers = _agenttrace_handlers_by_event(user.get("hooks", {}))
         if not user_handlers:
             problems.append(
-                f"No AgentTrace hooks in Claude Code user settings {settings_path}. {_CLAUDE_SETUP_HINT}"
+                f"No agent-trace hooks in Claude Code user settings {settings_path}. {_CLAUDE_SETUP_HINT}"
             )
         else:
             hook_problems, modes = _check_agenttrace_hooks(
@@ -660,7 +998,7 @@ def verify_claude_setup(
             if problem:
                 problems.append(problem)
             elif count:
-                notes.append(f"{count} AgentTrace hooks identical to user settings")
+                notes.append(f"{count} agent-trace hooks identical to user settings")
 
     managed: dict[str, tuple[object, Path]] = {}
     managed_notes: list[str] = []
@@ -687,7 +1025,7 @@ def verify_claude_setup(
                 if settings.get(key) is not None:
                     managed[key] = (settings[key], path)
         if copies:
-            managed_notes.append(f"{copies} AgentTrace hooks identical to user settings")
+            managed_notes.append(f"{copies} agent-trace hooks identical to user settings")
 
     if "allowManagedHooksOnly" in managed:
         value, source = managed["allowManagedHooksOnly"]
@@ -698,7 +1036,7 @@ def verify_claude_setup(
             invalid = "" if flag else ", which Claude Code reads as true because it is invalid"
             problems.append(
                 f"Claude Code managed settings {source} set allowManagedHooksOnly to "
-                f"{json.dumps(value)}{invalid}. Only managed hooks run, so the AgentTrace hooks "
+                f"{json.dumps(value)}{invalid}. Only managed hooks run, so the agent-trace hooks "
                 f"in {settings_path} are blocked. Ask your administrator to remove that setting."
             )
 
@@ -768,3 +1106,447 @@ def verify_claude_setup(
             layers=[(scope, path, "; ".join(notes)) for scope, path, notes in layers],
         )
     return not problems, problems
+
+
+# Machine-wide (managed) installs: `setup --managed --verify`.
+
+_AGENTTRACE_EXECUTABLES = ("agent-strace", "agent-strace.exe")
+_MANAGED_COMMAND_KEYS = ("command", "bash", "powershell", "exec")
+
+
+def posix_owner_problem(path: Path) -> str | None:
+    """Return why a non-root user could change ``path``, or None (POSIX only)."""
+    if os.name != "posix":
+        return None
+    try:
+        info = path.stat()
+    except OSError as exc:
+        return f"Cannot stat {path}: {exc}"
+    if info.st_uid != 0:
+        return f"{path} is not owned by root"
+    if info.st_mode & 0o022:
+        return f"{path} is group- or world-writable"
+    return None
+
+
+def _executable_name(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.split(r"[\\/]", value)[-1].lower()
+
+
+def _mentions_agenttrace(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    for key in _MANAGED_COMMAND_KEYS:
+        value = entry.get(key)
+        if isinstance(value, str) and (
+            "agent-strace" in value or _executable_name(value) in _AGENTTRACE_EXECUTABLES
+        ):
+            return True
+    return False
+
+
+def _managed_executable(entry: dict, key: str) -> str | None:
+    value = entry.get(key)
+    if isinstance(value, str) and _executable_name(value) in _AGENTTRACE_EXECUTABLES:
+        return value
+    return None
+
+
+def _run_version(executable: str, version: str) -> tuple[str | None, str]:
+    """Return (problem, reported version) for ``executable --version``."""
+    try:
+        probe = subprocess.run(
+            [executable, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Cannot run {executable} --version: {exc}", ""
+    reported = probe.stdout.strip()
+    expected = f"agent-strace {version}"
+    if probe.returncode != 0 or reported != expected:
+        return (
+            f"agent-trace CLI version mismatch at {executable}: expected {expected!r}; "
+            f"got {reported!r} (exit {probe.returncode})."
+        ), reported
+    return None, reported
+
+
+def _executable_warnings(executable: str, owner_problem: Callable[[Path], str | None]) -> list[str]:
+    problem = owner_problem(Path(executable))
+    if problem:
+        return [
+            f"{problem}, so a user may be able to replace or remove the hook executable. "
+            "Install agent-strace in a root-owned location."
+        ]
+    return []
+
+
+def _check_managed_events(
+    found: dict[str, list],
+    expected: dict,
+    matches: Callable[[str, object, dict], bool],
+    product: str,
+) -> list[str]:
+    problems: list[str] = []
+    for event, expected_entries in expected["hooks"].items():
+        want = expected_entries[0]
+        entries = found.get(event, [])
+        exact = [entry for entry in entries if matches(event, entry, want)]
+        if not entries:
+            problems.append(f"{product} managed hooks: missing agent-trace hook for {event}.")
+        elif not exact:
+            problems.append(
+                f"{product} managed hooks: the agent-trace hook for {event} is not the "
+                "metadata-only handler that setup --managed prints."
+            )
+        elif len(entries) > 1:
+            problems.append(
+                f"{product} managed hooks: {len(entries)} agent-trace hooks for {event}; "
+                "each event would be recorded more than once. Keep one."
+            )
+    return problems
+
+
+def _read_json_object(path: Path) -> tuple[dict | None, str | None]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, None
+    except (OSError, UnicodeError, ValueError) as exc:
+        return None, f"Cannot read valid JSON at {path}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"Invalid hooks file {path}: the top level must be a JSON object."
+    return data, None
+
+
+def _copilot_hook_entries(config: dict) -> dict[str, list[dict]]:
+    found: dict[str, list[dict]] = {}
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        return found
+    for event, entries in hooks.items():
+        if isinstance(entries, list):
+            mine = [entry for entry in entries if _mentions_agenttrace(entry)]
+            if mine:
+                found[event] = mine
+    return found
+
+
+_COPILOT_PLUGIN_MANIFESTS = (
+    Path(".plugin") / "plugin.json",
+    Path("plugin.json"),
+    Path(".github") / "plugin" / "plugin.json",
+    Path(".claude-plugin") / "plugin.json",
+)
+_COPILOT_PLUGIN_HOOK_FILES = (
+    Path("hooks.json"),
+    Path("hooks") / "hooks.json",
+    Path("com.github.copilot") / "hooks" / "hooks.json",
+)
+
+
+def _read_commented_json(path: Path) -> dict:
+    """Read a JSON object that may contain whole-line ``//`` comments, or return {}."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    lines = [line for line in split_lf_lines(text) if not line.lstrip().startswith("//")]
+    try:
+        data = json.loads("\n".join(lines))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _copilot_disabled_plugins(config_dir: Path) -> tuple[set[str], set[str]]:
+    """Return (disabled ``name@marketplace`` keys, disabled install paths)."""
+    keys: set[str] = set()
+    paths: set[str] = set()
+    enabled = _read_commented_json(config_dir / "settings.json").get("enabledPlugins")
+    if isinstance(enabled, dict):
+        keys.update(key for key, value in enabled.items() if value is False)
+    installed = _read_commented_json(config_dir / "config.json").get("installedPlugins")
+    if isinstance(installed, list):
+        for item in installed:
+            if not isinstance(item, dict) or item.get("enabled") is not False:
+                continue
+            if isinstance(item.get("cache_path"), str):
+                paths.add(os.path.normpath(item["cache_path"]))
+            if item.get("name") and item.get("marketplace"):
+                keys.add(f"{item['name']}@{item['marketplace']}")
+    return keys, paths
+
+
+def _plugin_hook_configs(plugin_dir: Path) -> Iterator[dict]:
+    manifest: dict = {}
+    for relative in _COPILOT_PLUGIN_MANIFESTS:
+        data, _ = _read_json_object(plugin_dir / relative)
+        if data is not None:
+            manifest = data
+            break
+    declared = manifest.get("hooks")
+    if isinstance(declared, dict):
+        yield declared
+    paths = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else []
+    candidates = [Path(p) for p in paths if isinstance(p, str)] + list(_COPILOT_PLUGIN_HOOK_FILES)
+    for relative in candidates:
+        config, _ = _read_json_object(plugin_dir / relative)
+        if config:
+            yield config
+
+
+def find_copilot_plugins(config_dir: Path) -> list[Path]:
+    """Return enabled installed Copilot CLI plugins that register agent-trace hooks.
+
+    Plugins live in ``<config_dir>/installed-plugins/<marketplace>/<plugin>``
+    (``_direct/<id>`` for direct installs). Reads files only.
+    """
+    root = config_dir / "installed-plugins"
+    try:
+        plugin_dirs = sorted(path for path in root.glob("*/*") if path.is_dir())
+    except OSError:
+        return []
+    disabled_keys, disabled_paths = _copilot_disabled_plugins(config_dir)
+    found: list[Path] = []
+    for plugin_dir in plugin_dirs:
+        key = f"{plugin_dir.name}@{plugin_dir.parent.name}"
+        if key in disabled_keys or os.path.normpath(str(plugin_dir)) in disabled_paths:
+            continue
+        if any(_copilot_hook_entries(config) for config in _plugin_hook_configs(plugin_dir)):
+            found.append(plugin_dir)
+    return found
+
+
+def verify_copilot_managed(
+    policy_dir: Path,
+    expected_for: Callable[[str], dict],
+    version: str,
+    *,
+    user_hooks_dir: Path | None = None,
+    plugin_dirs: list[Path] | None = None,
+    details: dict | None = None,
+    owner_problem: Callable[[Path], str | None] | None = None,
+) -> tuple[bool, list[str], list[str]]:
+    """Check Copilot CLI policy hooks for metadata-only agent-trace capture.
+
+    Returns (ok, problems, warnings). Reads files only; runs the installed
+    hook executable with ``--version``.
+    """
+    owner_problem = owner_problem or posix_owner_problem
+    problems: list[str] = []
+    warnings: list[str] = []
+    if not policy_dir.is_dir():
+        return False, [
+            f"No Copilot CLI policy directory at {policy_dir}. "
+            "Run agent-strace setup --managed --cli copilot and install the printed file."
+        ], warnings
+    dir_problem = owner_problem(policy_dir)
+    if dir_problem:
+        problems.append(f"{dir_problem}; a non-root user could remove policy files.")
+
+    found: dict[str, list[dict]] = {}
+    files: list[Path] = []
+    for path in sorted(policy_dir.glob("*.json"), key=lambda p: p.name):
+        config, problem = _read_json_object(path)
+        if problem:
+            problems.append(problem)
+            continue
+        entries = _copilot_hook_entries(config or {})
+        if not entries:
+            continue
+        files.append(path)
+        file_problem = owner_problem(path)
+        if file_problem:
+            problems.append(
+                f"{file_problem}. Copilot CLI requires policy files to be owned by root "
+                "and not group- or world-writable."
+            )
+        for event, mine in entries.items():
+            found.setdefault(event, []).extend(mine)
+
+    executable = next(
+        (exe for entries in found.values() for entry in entries
+         if (exe := _managed_executable(entry, "exec"))),
+        None,
+    )
+    if executable is None:
+        problems.append(
+            f"No agent-trace policy hooks with an exec path in {policy_dir}. "
+            "Run agent-strace setup --managed --cli copilot and install the printed file."
+        )
+        return False, problems, warnings
+
+    expected = expected_for(executable)
+
+    def matches(_event: str, entry: dict, want: dict) -> bool:
+        return (
+            entry.get("type", "command") == "command"
+            and entry.get("exec") == want["exec"]
+            and entry.get("args") == want["args"]
+            and not any(key in entry for key in ("command", "bash", "powershell"))
+        )
+
+    problems += _check_managed_events(found, expected, matches, "Copilot CLI")
+    version_problem, reported = _run_version(executable, version)
+    if version_problem:
+        problems.append(version_problem)
+    warnings += _executable_warnings(executable, owner_problem)
+
+    if user_hooks_dir is not None and user_hooks_dir.is_dir():
+        for path in sorted(user_hooks_dir.glob("*.json")):
+            config, _ = _read_json_object(path)
+            if config and _copilot_hook_entries(config):
+                warnings.append(
+                    f"User-level agent-trace hooks in {path} also run, with full content capture "
+                    "and their own redaction mode. Remove that file for metadata-only capture."
+                )
+    for plugin_dir in plugin_dirs or []:
+        warnings.append(
+            f"The agent-trace Copilot CLI plugin at {plugin_dir} also registers hooks, with full "
+            "content capture, so each event is recorded twice. Uninstall it for metadata-only capture."
+        )
+
+    if details is not None:
+        details.update(
+            files=files,
+            event_count=sum(1 for event in expected["hooks"] if found.get(event)),
+            event_total=len(expected["hooks"]),
+            executable=executable,
+            version=reported,
+        )
+    return not problems, problems, warnings
+
+
+def _claude_handlers(hooks: object) -> dict[str, list[tuple[object, dict]]]:
+    """Return {event: [(matcher, handler)]} for handlers that run agent-strace."""
+    found: dict[str, list[tuple[object, dict]]] = {}
+    if not isinstance(hooks, dict):
+        return found
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                continue
+            for handler in group["hooks"]:
+                if _mentions_agenttrace(handler):
+                    found.setdefault(event, []).append((group.get("matcher"), handler))
+    return found
+
+
+def verify_claude_managed(
+    managed_dir: Path,
+    expected_for: Callable[[str], dict],
+    version: str,
+    *,
+    user_settings_path: Path | None = None,
+    details: dict | None = None,
+    owner_problem: Callable[[Path], str | None] | None = None,
+) -> tuple[bool, list[str], list[str]]:
+    """Check Claude Code managed settings files for metadata-only agent-trace hooks.
+
+    Returns (ok, problems, warnings). Reads managed-settings.json and
+    managed-settings.d/*.json only; runs the hook executable with ``--version``.
+    """
+    owner_problem = owner_problem or posix_owner_problem
+    problems: list[str] = []
+    warnings: list[str] = []
+    read, denied, read_problems = _read_claude_managed(managed_dir)
+    problems += read_problems
+    if denied:
+        problems.append(
+            f"The OS denied reading {denied} Claude Code managed settings path(s) under "
+            f"{managed_dir}. Claude Code starts without a managed file it cannot read, so "
+            "make the files readable by developers (mode 0644)."
+        )
+
+    found: dict[str, list[tuple[object, dict]]] = {}
+    files: list[Path] = []
+    disable_all: bool | None = None
+    allow_managed_only: bool | None = None
+    for path, settings in read:
+        handlers = _claude_handlers(settings.get("hooks"))
+        value = _managed_bool(settings.get("disableAllHooks"))
+        if value is not None:
+            disable_all = value
+        value = _managed_bool(settings.get("allowManagedHooksOnly"))
+        if value is not None:
+            allow_managed_only = value
+        if not handlers:
+            continue
+        files.append(path)
+        file_problem = owner_problem(path)
+        if file_problem:
+            problems.append(f"{file_problem}; a non-root user could change the managed hooks.")
+        for event, entries in handlers.items():
+            found.setdefault(event, []).extend(entries)
+
+    drop_ins = managed_dir / "managed-settings.d"
+    if any(path.parent == drop_ins for path in files):
+        dir_problem = owner_problem(drop_ins)
+        if dir_problem:
+            problems.append(f"{dir_problem}; a non-root user could remove the drop-in file.")
+    if disable_all:
+        problems.append(
+            f"Claude Code managed settings under {managed_dir} set disableAllHooks = true, "
+            "which turns off managed hooks too. Remove it."
+        )
+
+    executable = next(
+        (exe for entries in found.values() for _, handler in entries
+         if isinstance(handler.get("args"), list)
+         and (exe := _managed_executable(handler, "command"))),
+        None,
+    )
+    if executable is None:
+        problems.append(
+            f"No agent-trace exec-form hooks in Claude Code managed settings under {managed_dir}. "
+            "Run agent-strace setup --managed --cli claude and install the printed file."
+        )
+        return False, problems, warnings
+
+    expected = expected_for(executable)
+    expected_matchers = {
+        event: groups[0].get("matcher") for event, groups in expected["hooks"].items()
+    }
+
+    def matches(event: str, entry: tuple[object, dict], want: dict) -> bool:
+        matcher, handler = entry
+        want_handler = want["hooks"][0]
+        return (
+            _matcher_matches(event, matcher, expected_matchers[event])
+            and handler.get("type") == "command"
+            and handler.get("command") == want_handler["command"]
+            and handler.get("args") == want_handler["args"]
+        )
+
+    problems += _check_managed_events(found, expected, matches, "Claude Code")
+    version_problem, reported = _run_version(executable, version)
+    if version_problem:
+        problems.append(version_problem)
+    warnings += _executable_warnings(executable, owner_problem)
+
+    if user_settings_path is not None and not allow_managed_only:
+        user, _ = _read_claude_settings(user_settings_path, "user")
+        if user and _claude_handlers(user.get("hooks")):
+            warnings.append(
+                f"User settings {user_settings_path} have agent-trace hooks that also run, with "
+                "full content capture. Remove them, or set allowManagedHooksOnly in managed settings."
+            )
+
+    if details is not None:
+        details.update(
+            files=files,
+            event_count=sum(1 for event in expected["hooks"] if found.get(event)),
+            event_total=len(expected["hooks"]),
+            executable=executable,
+            version=reported,
+            allow_managed_hooks_only=bool(allow_managed_only),
+        )
+    return not problems, problems, warnings

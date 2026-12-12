@@ -1,7 +1,165 @@
 # Skill adoption: `agent-strace skills`
 
-What the trace shows about each skill, in four steps. There is no score, grade,
-or verdict: facts are counts (`count/n`) and inferences are labelled *signals*.
+Find out which of your agent skills never load. For each skill, the report
+shows whether it was available, loaded, and followed, and what happened after
+the load. There is no score, grade, or verdict: facts are counts (`count/n`)
+and inferences are labelled *signals*.
+
+## Quick start
+
+**Claude Code, no setup.** Read the transcripts Claude Code already keeps:
+
+```bash
+uvx agent-strace skills --from-claude              # last 30 days
+uvx agent-strace skills --from-claude --since 90d  # wider window
+```
+
+This imports `~/.claude/projects/*/*.jsonl` (or `$CLAUDE_CONFIG_DIR/projects`,
+or `--claude-dir DIR`) and prints the report. It writes no persistent trace
+store; it uses a temporary directory deleted on exit. Imported events are
+redacted the same way as `import` and hook capture. Claude Code
+deletes transcripts after 30 days by default (`cleanupPeriodDays`), so the
+history may be short.
+
+The first lines say how many transcripts were read and how many sessions the
+report covers, with the reason for any gap:
+
+```text
+Read 7 Claude Code session(s) from ~/.claude/projects. No persistent trace store was written; the temporary directory is deleted on exit.
+Skills across 2 of 7 sessions since 2026-10-16 (5 started before the window). Availability reflects the filesystem now, not session time.
+```
+
+Sessions are left out when they started before the `--since` window or are
+unreadable or malformed. With `--from-claude`, `--from-copilot` and
+`--from-codex`, sessions that [`skills eval`](skills-eval.md) ran in its
+temporary workspaces (`agent-strace-skills-eval-<case>-<random>/workspace`) are
+left out too: their prompts are written to trigger skills, and the skill copies
+they load are deleted afterwards. A stderr line gives the count. Transcripts
+that share a session ID are merged into one session, and the `Read` line says
+so. Widen the window with `--since 90d`.
+
+**GitHub Copilot and Codex, no setup.** Read the session logs these agents
+already keep:
+
+```bash
+uvx agent-strace skills --from-copilot   # Copilot CLI and the Copilot app
+uvx agent-strace skills --from-codex     # Codex CLI, IDE extension and app
+```
+
+| Flag | Reads | Directory |
+|---|---|---|
+| `--from-copilot` | `session-state/*/events.jsonl` | `--copilot-dir`, else `$COPILOT_HOME`, else `~/.copilot` |
+| `--from-codex` | `sessions/**/rollout-*.jsonl` and `archived_sessions/**/rollout-*.jsonl` | `--codex-dir`, else `$CODEX_HOME`, else `~/.codex` |
+
+Both work like `--from-claude`: a temporary store deleted on exit, the same
+report, the same redaction. Only what the report needs is imported: tool names,
+file paths, commands (for follow signals), result status and exit codes, and
+from each prompt only a leading `/name` and any `$name`. Prompt text, model
+output and reasoning are never read into the store.
+
+These sessions record which skills the agent was offered, so availability is
+the list each session recorded, not today's filesystem. A session that recorded
+no list (for example, no skills were installed then) falls back to skill
+directories on disk now. The first line says how many sessions did each:
+
+```text
+Read 506 GitHub Copilot session(s) from ~/.copilot/session-state. 479 recorded their available skills; the rest use skill directories on disk now. No persistent trace store was written; the temporary directory is deleted on exit.
+```
+
+What each reader counts:
+
+| | GitHub Copilot | Codex |
+|---|---|---|
+| Available | `<available_skills>` in the system message | `<skills_instructions>` or `world_state` skills list |
+| Model load | `skill` tool call, or a `skill.invoked` event | read of a listed `SKILL.md` (Codex has no load event) |
+| User load | typed prompt starts `/name` or mentions `$name` | prompt mentions `$name`, or a `<skill>` block injected for the user |
+| Skipped | session directories with no `events.jsonl` | files whose first record is not `session_meta`; approval review threads |
+
+- Copilot lists skills by name only. A skill's path comes from a
+  `skill.invoked` event in any session, when that name always had the same
+  path. Otherwise the definition is looked up by name in the skill directories,
+  and a skill found nowhere is reported with `definition_found: false`.
+- Skill directories that recorded `skill.invoked` paths point to, such as the
+  Copilot app's skills or a plugin's, are scanned like `--skills-dir`, if they
+  still exist. Project skills are left out. Copilot CLI keeps builtin skills in
+  a versioned package directory and deletes old versions when it upgrades, so
+  a recorded builtin path that is gone resolves to the newest installed
+  version that has the skill.
+- Copilot `user.message` events with a `source` of `skill-<name>`, `system`,
+  `autopilot` or `agent-<id>` are not prompts: they are injected skill bodies,
+  runtime continuations, and messages from another session. Only typed prompts
+  count as user loads.
+- Codex archived sessions are included, because the report is about history.
+  Approval review threads (`thread_source: guardian_review`) are excluded:
+  they are reviewer runs, not user sessions.
+- A Codex subagent fork starts with a copy of its parent's history, up to the
+  record its `subagent_history_start_ordinal` names (a 0-based index that
+  counts the fork's own `session_meta` as 0). The copy only adds to the fork's
+  available skills; loads in it count for the parent, not again for the fork.
+- Definitions (commands, resources, invocation settings) are always read from
+  `SKILL.md` on disk now. Add plugin or app-bundled directories with
+  `--skills-dir`.
+
+> [!NOTE]
+> Both log formats are internal to the agents and undocumented. They can
+> change in any release. The readers skip unknown events, missing fields and a
+> truncated last line, and count unreadable files in the `Read` line.
+
+**Any supported agent.** Record sessions, then report:
+
+```bash
+uv tool install agent-strace       # hooks need agent-strace on PATH
+agent-strace setup --cli copilot   # or claude, codex, gemini, cursor
+# use the agent as usual for a few sessions, then, in the same repository:
+agent-strace skills
+agent-strace skills <session-id>   # one session in detail
+```
+
+Copilot CLI users can install the [plugin](copilot-plugin.md) instead of
+running `setup`. Sessions go to `.agent-traces/` in the repository you opened,
+so run `agent-strace skills` there, or point `--trace-dir` or
+`$AGENT_TRACE_DIR` at the store. With no sessions recorded, the command prints
+these setup steps instead of an empty report.
+
+The never-loaded list needs a skill to be available in at least
+`--min-sessions` sessions (default 5). Lower it for a small store:
+`agent-strace skills --min-sessions 2`.
+
+**Next step.** A never-loaded skill is a lead. To check whether it loads when a
+task needs it, run [`agent-strace skills eval`](skills-eval.md).
+
+### Supported agents
+
+| Agent | Source | Model load seen as |
+|---|---|---|
+| Claude Code | `--from-claude` (existing transcripts) or `setup --cli claude` | `Skill` tool call |
+| GitHub Copilot CLI and app | `--from-copilot` (existing logs), `setup --cli copilot`, or the plugin | `skill` tool call |
+| Gemini CLI | `setup --cli gemini` | `activate_skill` tool call |
+| OpenAI Codex | `--from-codex` (existing logs) or `setup --cli codex` | read of a `SKILL.md` |
+| Cursor | `setup --cli cursor` | read of a `SKILL.md` |
+
+For every agent, a recorded prompt that starts with `/name` or mentions
+`$name` counts as a user load.
+
+Other agents traced through the MCP proxy or the Python decorator count when
+they read a `SKILL.md` or call one of the tools above. What each hook records
+differs by agent: see the [capture matrix](capture-matrix.md).
+
+`--from-claude` reads top-level session transcripts only. Subagent transcripts
+are not read. A transcript's first recorded `cwd` is used as the session's
+repository for skill discovery.
+
+### What it cannot tell you
+
+- Whether a task needed the skill. "Never loaded" can mean "never relevant".
+- What skills existed when an old session ran, except with `--from-copilot`
+  and `--from-codex`, which read the list each session recorded. Otherwise
+  availability is read from today's filesystem.
+- Whether the skill caused any outcome.
+
+The full list is under [Limits](#limits).
+
+## How the report works
 
 ```mermaid
 flowchart LR
@@ -46,7 +204,11 @@ flowchart TB
   value comes from this command's environment, so run it with the
   `CODEX_HOME` that Codex sees. Reports show the resolved directory.
 - **Availability is read from today's filesystem.** Older sessions see skills
-  added later. Narrow `--since` to reduce this.
+  added later. Narrow `--since` to reduce this. `--from-copilot` and
+  `--from-codex` use the list each session recorded instead (see
+  [Quick start](#quick-start)); JSON `availability_basis` is `recorded`, or
+  `mixed` when some sessions recorded none, with per-basis counts in
+  `availability_basis_sessions`.
 
 ### Who can invoke a skill
 
@@ -139,8 +301,14 @@ Indigo is invoked by the model. Green is invoked by the user.
   `arguments` or `tool_input`, and serialized strings are parsed.
 - A `SKILL.md` read is a read tool, a `file_read` event, or a shell reader
   (`cat`, `head`, `sed -n`, …). Editing `SKILL.md` is not a load.
+- When the session recorded its skill list (`--from-copilot`, `--from-codex`),
+  only a read of a listed skill's `SKILL.md` is a load. Reading another
+  `SKILL.md`, for example while editing skills in a repo, is not.
+- A path the reader cannot resolve, such as `$d/SKILL.md` in a shell loop, is
+  not a load.
 - Prompt loads match only available skill names, so `/tmp` or `$HOME` is not
-  a load.
+  a load. Claude Code transcripts store `/name` as
+  `<command-name>/name</command-name>`, which counts the same way.
 - Each load records its event id, seconds since start, whether it came before
   the first edit, and whether it succeeded (only when a linked `tool_result` or
   `error` exists).
@@ -201,7 +369,7 @@ sequenceDiagram
     participant T as Trace
     U->>A: prompt
     A->>T: load skill
-    Note over T: seconds_since_start<br/>loaded_before_first_edit, load_succeeded
+    Note over T: seconds_since_start<br/>(latest start or resume)<br/>loaded_before_first_edit, load_succeeded
     A->>T: first matching command
     Note over T: seconds_to_first_signal<br/>first_signal_before_next_prompt = true
     A->>T: test command and result
@@ -214,14 +382,22 @@ Outcome facts sit next to the load. They do not mean the skill caused them.
 - `tests_run` uses the [session review projection](session-review-projection.md)
   test classifier.
 - `last_test` shows the linked result's `exit_code` and `success` when they
-  were recorded. Result text is not parsed.
-- `errors` and `session_end_recorded` are also reported.
+  were recorded. `runner_summary` maps each test runner to `passed` or
+  `failed` when the result holds that runner's final summary, read by the
+  same strict rules as [review Validation](review.md#findings). The text
+  output prints it as `unittest summary passed`. No other result text is
+  parsed or printed.
+- `errors` counts error events and failed tool results (`success: false`,
+  `is_error: true`, or a non-zero exit code). Hooks record a failed tool call
+  as an error event; transcripts and the MCP proxies (`record`, `record-http`)
+  record it as a failed result, so both count.
+- `session_end_recorded` is also reported.
 
 ## Aggregate mode
 
 ```mermaid
 flowchart TD
-    W["Sessions in window<br/>--since, default 30d"] --> P["Per skill<br/>available · loaded<br/>load rate · user/model<br/>median time to load<br/>pre-edit · follow<br/>tests after load"]:::fact
+    W["Sessions in window<br/>--since, default 30d"] --> P["Per skill<br/>available · loaded<br/>load rate · user, model loads<br/>median time from start/resume to load<br/>pre-edit · follow<br/>tests after load"]:::fact
     P --> N["Never loaded<br/>available: N+ sessions<br/>loaded: 0"]:::none
     P --> UO["User-only, never invoked<br/>disable-model-invocation: true<br/>available: N+ · invoked: 0"]:::nm
     P --> C["Loaded vs not loaded<br/>tests, errors,<br/>session_end<br/>N+ in both groups"]:::signal
@@ -250,7 +426,8 @@ as `caveats.never_loaded` and as one line in the text output:
 - **Availability is not relevance.** No task in the window may have needed the
   skill.
 - **Availability reflects today's filesystem.** Sessions from before a skill
-  was installed are over-counted.
+  was installed are over-counted. With a recorded list, this caveat names the
+  sessions that recorded none instead.
 - **User-only skills are listed separately.** See below.
 - **Hints are pattern matches.** A skill with an alias or forwarder hint may
   be unloaded because the model loads its target instead.
@@ -276,7 +453,8 @@ task, so the groups differ in task mix.
 
 This command cannot measure:
 
-- what the skill set looked like when an old session ran;
+- what the skill set looked like when an old session ran, unless the session
+  recorded it (`--from-copilot`, `--from-codex`);
 - whether a task should have triggered a skill (see
   [skills eval](skills-eval.md));
 - client settings that change who can invoke a skill;
@@ -289,7 +467,10 @@ This command cannot measure:
 - whether a skill caused an outcome.
 
 Malformed events and unreadable sessions are skipped and counted in
-`events_skipped_malformed` and `sessions_skipped_unreadable`.
+`events_skipped_malformed` and `sessions_skipped_unreadable`. In aggregate
+mode, `sessions_total` counts sessions in the store and `sessions_excluded`
+counts those left out, by reason: `before_window` and `unreadable`, plus
+`skills_eval` with `--from-claude`, `--from-copilot` and `--from-codex`.
 
 **Older stores:** stores captured before the subagent capture fix can hold
 many Copilot CLI subagent sessions with `events.ndjson` but no `meta.json`.

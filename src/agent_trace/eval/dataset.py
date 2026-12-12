@@ -15,6 +15,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..fileutil import split_lf_lines
+from ..models import usable_time
+
 if TYPE_CHECKING:
     from ..store import TraceStore
 
@@ -48,7 +51,7 @@ def _ensure_dir(path: Path) -> None:
 def add_entry(dataset_path: str | Path, entry: DatasetEntry) -> None:
     p = Path(dataset_path)
     _ensure_dir(p)
-    with open(p, "a", encoding="utf-8") as f:
+    with open(p, "a", encoding="utf-8", newline="\n") as f:
         f.write(entry.to_json() + "\n")
 
 
@@ -57,7 +60,7 @@ def list_entries(dataset_path: str | Path) -> list[DatasetEntry]:
     if not p.exists():
         return []
     entries = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in split_lf_lines(p.read_text(encoding="utf-8")):
         line = line.strip()
         if line:
             try:
@@ -91,8 +94,15 @@ def _session_passes_filter(
       wide-blast          — distinct files written > 10
       long-duration:Ns    — session duration > N seconds
       low-eval-score:N    — eval.json overall score < N
+
+    has-errors also matches a failed model request, which the session error
+    count includes (see failures.py). cost-above uses the `agent-strace cost`
+    total, so a session that command refuses never matches.
     """
-    from ..models import EventType
+    from ..cost import session_cost
+    from ..event_data import str_field
+    from ..failures import count_session_errors
+    from ..models import EventType, usable_number
 
     try:
         events = store.load_events(session_id)
@@ -103,7 +113,7 @@ def _session_passes_filter(
     spec = filter_spec.strip().lower()
 
     if spec == "has-errors":
-        return any(e.event_type == EventType.ERROR for e in events)
+        return count_session_errors(events) > 0
 
     if spec == "high-retry":
         tool_calls = [e for e in events if e.event_type == EventType.TOOL_CALL]
@@ -128,14 +138,18 @@ def _session_passes_filter(
             threshold_dollars = float(spec.split(":", 1)[1])
         except ValueError:
             return False
-        cost = meta.total_tokens / 1_000_000 * 3.0
+        try:
+            cost = session_cost(events, session_id=session_id)
+        except ValueError:
+            # `agent-strace cost` refuses this session, so it has no cost.
+            return False
         return cost > threshold_dollars
 
     if spec == "wide-blast":
         files: set[str] = set()
         for ev in events:
             if ev.event_type == EventType.FILE_WRITE:
-                p = ev.data.get("path") or ev.data.get("file_path") or ""
+                p = str_field(ev.data, "path", "") or str_field(ev.data, "file_path", "")
                 if p:
                     files.add(p)
         return len(files) > 10
@@ -145,7 +159,7 @@ def _session_passes_filter(
             max_s = float(spec.split(":", 1)[1].rstrip("s"))
         except ValueError:
             return False
-        duration = meta.total_duration_ms / 1000 if meta.total_duration_ms else 0.0
+        duration = (usable_number(meta.total_duration_ms) or 0.0) / 1000
         return duration > max_s
 
     if spec.startswith("low-eval-score:"):
@@ -187,7 +201,8 @@ def auto_populate(
     existing = {e.session_id for e in list_entries(dataset_path)}
 
     for meta in store.list_sessions():
-        if meta.started_at < cutoff:
+        started = usable_time(meta.started_at)
+        if started is None or started < cutoff:
             continue
         if meta.session_id in existing:
             continue
@@ -218,6 +233,8 @@ def cmd_dataset(args: argparse.Namespace) -> int:
         if not session_id:
             sys.stderr.write("--session is required\n")
             return 1
+        from ..store import validate_session_argument
+        validate_session_argument(session_id)
         entry = DatasetEntry(session_id=session_id, label=label)
         add_entry(dataset_path, entry)
         sys.stderr.write(f"Added session {session_id} to dataset {dataset_path}\n")
@@ -241,13 +258,21 @@ def cmd_dataset(args: argparse.Namespace) -> int:
         return 0
 
     if dataset_command == "auto":
+        from ..models import SINCE_DAYS_FORM, parse_since_days
         from ..store import TraceStore, resolve_trace_dir
         filter_spec = getattr(args, "filter", "has-errors") or "has-errors"
-        since_raw = getattr(args, "since", "7d") or "7d"
-        since_days = float(since_raw.rstrip("d"))
+        since_raw = getattr(args, "since", None)
+        since_days = parse_since_days("7d" if since_raw is None else since_raw)
+        if since_days is None:
+            sys.stderr.write(f"invalid --since value: {SINCE_DAYS_FORM}\n")
+            return 1
         label = getattr(args, "label", "") or filter_spec
         trace_dir = resolve_trace_dir(getattr(args, "trace_dir", None))
         store = TraceStore(trace_dir)
+        if not dataset_path:
+            # Same location `optimize --dataset NAME` reads from.
+            name = getattr(args, "name", "") or "default"
+            dataset_path = store.base_dir / "datasets" / f"{name}.jsonl"
         added = auto_populate(store, dataset_path, filter_spec, since_days=since_days, label=label)
         sys.stdout.write(f"Added {added} session(s) to {dataset_path} (filter: {filter_spec})\n")
         return 0

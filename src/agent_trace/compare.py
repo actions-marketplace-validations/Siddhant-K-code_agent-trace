@@ -13,12 +13,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import asdict
-from typing import TextIO
 
 from .diff import compare_sessions, format_compare, CompareReport
-from .event_data import require_object_event_data
-from .models import EventType, SessionMeta
+from .event_data import require_object_event_data, require_usable_timestamps
+from .inert import inert
+from .models import EventType, usable_text
 from .store import TraceStore
 
 
@@ -118,8 +117,8 @@ def _sessions_by_tag(store: TraceStore, tag: str, last: int = 2) -> list[str]:
     all_sessions = store.list_sessions()
     matched = [
         s for s in all_sessions
-        if tag.lower() in (s.agent_name or "").lower()
-        or tag.lower() in (s.command or "").lower()
+        if tag.lower() in usable_text(s.agent_name).lower()
+        or tag.lower() in usable_text(s.command).lower()
     ]
     # list_sessions returns newest-first
     return [s.session_id for s in matched[:last]]
@@ -159,12 +158,23 @@ def _get_user_prompt(store: TraceStore, session_id: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 def cmd_compare(args: argparse.Namespace) -> int:
+    """Compare two sessions and write the report.
+
+    The stored prompt that --rerun prints goes through inert() one line at a
+    time, and each of its lines starts with two spaces, so no line of it can
+    pass for a line of the message. Its lines, spaces and indentation stay,
+    and an escape code, a tab or a CR in it shows as text. Each backslash in
+    it shows as two first, so every backslash on a printed line starts an
+    escape, and a tab and a typed backslash-t print differently. Read as a
+    Python string literal, each printed line gives back its line of the
+    prompt. The text of a failed comparison goes through inert() after each
+    run of whitespace becomes one space.
+    """
     store = TraceStore(args.trace_dir)
     fmt = getattr(args, "format", "text")
     tag = getattr(args, "tag", None)
     last = getattr(args, "last", 2)
     rerun = getattr(args, "rerun", False)
-    model = getattr(args, "model", None)
 
     # Resolve the two session IDs
     session_a: str | None = None
@@ -213,9 +223,14 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     "Cannot --rerun without a recorded prompt.\n"
                 )
                 return 1
+            shown = "\n".join(
+                "  " + inert(line.replace("\\", "\\\\"))
+                for line in str(prompt).split("\n")
+            )
             sys.stderr.write(
                 f"[compare] --rerun is not yet automated. "
-                f"Original prompt for {session_a[:12]}:\n\n{prompt}\n\n"
+                f"Original prompt for {session_a[:12]}:\n\n"
+                f"{shown}\n\n"
                 "Run the agent with this prompt, then compare the two sessions manually.\n"
             )
             return 1
@@ -230,11 +245,20 @@ def cmd_compare(args: argparse.Namespace) -> int:
             return 1
         session_b = full_b
 
+    # compare_sessions reads every timestamp of both sessions. Check them
+    # here, because the try below turns any error into "[compare] Failed:".
+    for session_id in (session_a, session_b):
+        try:
+            events = store.load_events(session_id)
+        except Exception:
+            continue
+        require_usable_timestamps(events, session_id=session_id)
+
     # Run comparison
     try:
         report = compare_sessions(store, session_a, session_b)
     except Exception as exc:
-        sys.stderr.write(f"[compare] Failed: {exc}\n")
+        sys.stderr.write(f"[compare] Failed: {inert(' '.join(str(exc).split()))}\n")
         return 1
 
     for session_id in (session_a, session_b):

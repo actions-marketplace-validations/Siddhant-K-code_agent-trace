@@ -14,12 +14,28 @@ import json
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, TextIO
+from typing import TextIO
 
-from .cost import DEFAULT_MODEL, PRICING, _dollars, _estimate_tokens, _event_tokens
-from .event_data import require_object_event_data
-from .explain import PHASE_DATA_EVENT_TYPES, ExplainResult, Phase, explain_session
-from .models import EventType, TraceEvent
+from .cost import (
+    DEFAULT_MODEL,
+    TokenUsage,
+    _usage_dollars,
+    session_event_usage,
+)
+from .event_data import (
+    duration_ms_of,
+    event_id_of,
+    object_field,
+    parent_id_of,
+    require_object_event_data,
+    require_usable_timestamps,
+    str_field,
+)
+from .explain import PHASE_DATA_EVENT_TYPES, Phase, explain_session
+from .failures import SessionErrors, response_failure, session_errors
+from .inert import inert
+from .models import EventType, TraceEvent, usable_time
+from .pairing import Pairer, tool_pairer
 from .store import TraceStore
 
 
@@ -31,12 +47,15 @@ from .store import TraceStore
 class TimelineEntry:
     """One rendered line in the timeline."""
     offset: float           # seconds from session start
-    status: str             # "ok", "fail", "info"
+    status: str             # "ok", "fail", "cancelled", "info"
     label: str              # short description
     detail: str = ""        # optional second line
     duration_ms: float | None = None
     tokens: int = 0
     cost: float = 0.0
+    # False for a "fail" entry the session error count leaves out: a failed
+    # model response whose request an error entry already counts.
+    counted: bool = True
 
 
 @dataclass
@@ -77,8 +96,8 @@ def _fmt_offset(seconds: float) -> str:
 
 def _tool_label(event: TraceEvent) -> tuple[str, str]:
     """Return (label, detail) for a tool_call event."""
-    name = event.data.get("tool_name", "?")
-    args = event.data.get("arguments", {})
+    name = str_field(event.data, "tool_name", "?")
+    args = object_field(event.data, "arguments", {})
     n = name.lower()
 
     if n == "bash":
@@ -104,10 +123,10 @@ def _tool_label(event: TraceEvent) -> tuple[str, str]:
         return f"Grep /{args.get('pattern', '')}/", str(args.get("path", ""))
 
     if n == "webfetch":
-        return f"Fetch {args.get('url', '')[:80]}", ""
+        return f"Fetch {str_field(args, 'url', '')[:80]}", ""
 
     if n == "websearch":
-        return f"Search \"{args.get('query', '')[:80]}\"", ""
+        return f"Search \"{str_field(args, 'query', '')[:80]}\"", ""
 
     # Generic: show first string arg
     for k, v in args.items():
@@ -117,13 +136,8 @@ def _tool_label(event: TraceEvent) -> tuple[str, str]:
     return name, ""
 
 
-def _phase_cost(phase: Phase, model: str) -> float:
-    inp = out = 0
-    for e in phase.events:
-        i, o = _event_tokens(e)
-        inp += i
-        out += o
-    return _dollars(inp, out, model)
+def _phase_cost(usages: list[TokenUsage], model: str) -> float:
+    return _usage_dollars(sum(usages, TokenUsage()), model)
 
 
 # build_timeline reads the data of every event of these types.
@@ -139,22 +153,48 @@ TIMELINE_DATA_EVENT_TYPES = PHASE_DATA_EVENT_TYPES | frozenset({
 })
 
 
-def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEntry]:
+def _build_entries(
+    phase: Phase,
+    base_ts: float,
+    model: str,
+    event_usage: list[TokenUsage] | None = None,
+    errors: SessionErrors | None = None,
+    start: int = 0,
+) -> list[TimelineEntry]:
+    """Build the entries of *phase*.
+
+    *event_usage* holds each event's token usage, taken from the whole
+    session.  *errors* holds the session's errors, and *start* is the
+    position of the phase's first event in the session.  Without them, the
+    phase's events are counted on their own.
+    """
+    if event_usage is None:
+        event_usage = session_event_usage(phase.events)
+    if errors is None:
+        errors = session_errors(phase.events)
+        start = 0
     entries: list[TimelineEntry] = []
 
-    # Track tool_call events so we can pair them with tool_results for retry detection
-    pending_calls: dict[str, TraceEvent] = {}   # event_id -> tool_call event
+    # Pair tool results with the entries of their calls (see pairing.py).
+    tool_calls: Pairer[int] = tool_pairer()     # tool_call -> entry index
+    call_ids: set[str] = set()
+    open_calls: list[int] = []                  # call entries with no response yet
     call_counts: dict[str, int] = {}            # normalised key -> count
 
-    for event in phase.events:
+    for position, (event, usage) in enumerate(
+        zip(phase.events, event_usage), start=start,
+    ):
         offset = event.timestamp - base_ts
-        inp, out = _event_tokens(event)
-        tokens = inp + out
-        cost = _dollars(inp, out, model)
+        tokens = usage.input_tokens + usage.output_tokens
+        cost = _usage_dollars(usage, model)
 
         if event.event_type == EventType.TOOL_CALL:
             label, detail = _tool_label(event)
-            pending_calls[event.event_id] = event
+            tool_calls.add(event, len(entries))
+            event_id = event_id_of(event)
+            if event_id:
+                call_ids.add(event_id)
+            open_calls.append(len(entries))
 
             # Retry detection: same tool+args key seen before
             key = f"{event.data.get('tool_name','')}:{json.dumps(event.data.get('arguments',{}), sort_keys=True)}"
@@ -166,7 +206,7 @@ def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEnt
                 status="info",
                 label=label + retry_tag,
                 detail=detail,
-                duration_ms=event.duration_ms,
+                duration_ms=duration_ms_of(event),
                 tokens=tokens,
                 cost=cost,
             ))
@@ -175,13 +215,19 @@ def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEnt
             # Mark the matching call entry as ok/fail based on result
             result_text = str(event.data.get("result", ""))
             is_error = event.data.get("is_error", False) or "error" in result_text.lower()[:50]
-            # Update the last entry for this tool if it's still "info"
-            for entry in reversed(entries):
-                if entry.status == "info" and entry.label.split(" (attempt")[0]:
-                    entry.status = "fail" if is_error else "ok"
-                    if event.duration_ms:
-                        entry.duration_ms = event.duration_ms
-                    break
+            index = tool_calls.match(event)
+            if index is None and open_calls and parent_id_of(event) not in call_ids:
+                # No parent_id names a call in this phase: assume the newest
+                # call still waiting for a response.
+                index = open_calls[-1]
+            if index is not None:
+                if index in open_calls:
+                    open_calls.remove(index)
+                entry = entries[index]
+                entry.status = "fail" if is_error else "ok"
+                duration = duration_ms_of(event)
+                if duration:
+                    entry.duration_ms = duration
 
         elif event.event_type == EventType.LLM_REQUEST:
             model_name = event.data.get("model", "")
@@ -198,14 +244,21 @@ def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEnt
 
         elif event.event_type == EventType.LLM_RESPONSE:
             tok = event.data.get("total_tokens", tokens)
+            status, label, detail = "ok", "LLM response", f"{tok} tokens"
+            failure = response_failure(event)
+            if failure is not None:
+                status = "cancelled" if failure.cancelled else "fail"
+                label = f"LLM response {'cancelled' if failure.cancelled else 'failed'}"
+                detail = failure.message[:120] or (detail if tok else "")
             entries.append(TimelineEntry(
                 offset=offset,
-                status="ok",
-                label="LLM response",
-                detail=f"{tok} tokens",
-                duration_ms=event.duration_ms,
+                status=status,
+                label=label,
+                detail=detail,
+                duration_ms=duration_ms_of(event),
                 tokens=tok,
                 cost=cost,
+                counted=position in errors.failed_responses,
             ))
 
         elif event.event_type == EventType.FILE_READ:
@@ -225,6 +278,11 @@ def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEnt
             ))
 
         elif event.event_type == EventType.ERROR:
+            # An error answers the call it names; the call entry keeps its
+            # status, since the error gets its own "fail" entry.
+            index = tool_calls.match(event)
+            if index is not None and index in open_calls:
+                open_calls.remove(index)
             msg = event.data.get("message", "") or event.data.get("error", "")
             tool = event.data.get("tool_name", "")
             label = f"Error: {tool}" if tool else "Error"
@@ -237,7 +295,7 @@ def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEnt
 
         elif event.event_type == EventType.DECISION:
             choice = event.data.get("choice", "")
-            reason = event.data.get("reason", "")
+            reason = str_field(event.data, "reason", "")
             entries.append(TimelineEntry(
                 offset=offset,
                 status="info",
@@ -246,7 +304,7 @@ def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEnt
             ))
 
         elif event.event_type == EventType.USER_PROMPT:
-            text = event.data.get("prompt", "")
+            text = str_field(event.data, "prompt", "")
             preview = text[:100].replace("\n", " ")
             if len(text) > 100:
                 preview += "..."
@@ -258,7 +316,7 @@ def _build_entries(phase: Phase, base_ts: float, model: str) -> list[TimelineEnt
             ))
 
         elif event.event_type == EventType.ASSISTANT_RESPONSE:
-            text = event.data.get("text", "")
+            text = str_field(event.data, "text", "")
             preview = text[:100].replace("\n", " ")
             if len(text) > 100:
                 preview += "..."
@@ -279,10 +337,18 @@ def build_timeline(
     session_id: str,
     model: str = DEFAULT_MODEL,
 ) -> TimelineResult:
-    """Build a structured timeline for *session_id*."""
+    """Build a structured timeline for *session_id*.
+
+    Offsets count from the session start. A start that is not a usable time
+    reads as missing, so they count from the first event, as they do for a
+    session with no meta. With no events either, they count from 0.
+    """
     explain = explain_session(store, session_id)
     meta = store.load_meta(session_id)
-    base_ts = meta.started_at if meta else (explain.phases[0].events[0].timestamp if explain.phases else 0.0)
+    if meta and usable_time(meta.started_at) is not None:
+        base_ts = meta.started_at
+    else:
+        base_ts = explain.phases[0].events[0].timestamp if explain.phases else 0.0
 
     total_cost = 0.0
     wasted_cost = 0.0
@@ -290,12 +356,21 @@ def build_timeline(
     retry_count = 0
     phases: list[TimelinePhase] = []
 
-    for phase in explain.phases:
-        phase_cost = _phase_cost(phase, model)
-        entries = _build_entries(phase, base_ts, model)
+    # Phases hold every event of the session, in order.
+    events = [event for phase in explain.phases for event in phase.events]
+    event_usage = session_event_usage(events)
+    errors = session_errors(events)
+    position = 0
 
-        # Count errors and retries from entries
-        phase_errors = sum(1 for e in entries if e.status == "fail")
+    for phase in explain.phases:
+        usages = event_usage[position:position + len(phase.events)]
+        phase_cost = _phase_cost(usages, model)
+        entries = _build_entries(phase, base_ts, model, usages, errors, position)
+        position += len(phase.events)
+
+        # Count errors and retries from entries.  A failed model request
+        # counts once (see failures.py); a cancelled one is not an error.
+        phase_errors = sum(1 for e in entries if e.status == "fail" and e.counted)
         # Retry count: entries with "(attempt N)" where N > 1
         phase_retries = sum(
             1 for e in entries
@@ -347,11 +422,34 @@ def _fmt_duration(ms: float | None) -> str:
 
 
 def _status_icon(status: str) -> str:
-    return {"ok": "✓", "fail": "✗", "info": "·"}.get(status, "·")
+    return {"ok": "✓", "fail": "✗", "cancelled": "⊘", "info": "·"}.get(status, "·")
+
+
+# Entries whose detail is free text: a prompt, a response, an error message
+# or a decision reason. Every other detail holds a command, a path, a model
+# or a count, so a line break in it shows as an escape.
+_FREE_TEXT_DETAIL_LABELS = frozenset({
+    "User prompt",
+    "Response",
+    "Error",
+    "LLM response failed",
+    "LLM response cancelled",
+})
+_FREE_TEXT_DETAIL_PREFIXES = ("Error: ", "Decision: ")
+
+
+def _detail_is_free_text(label: str) -> bool:
+    return label in _FREE_TEXT_DETAIL_LABELS or label.startswith(_FREE_TEXT_DETAIL_PREFIXES)
 
 
 def format_timeline(result: TimelineResult, out: TextIO = sys.stdout) -> None:
-    """Write a human-readable timeline to *out*."""
+    """Write a human-readable timeline to *out*.
+
+    Each value from the trace goes through inert(), so an escape code or a
+    line break in it shows as text. In free text, such as a phase name, a
+    prompt or an error message, each run of whitespace becomes one space
+    first.
+    """
     w = out.write
 
     started = datetime.fromtimestamp(result.started_at, tz=timezone.utc)
@@ -371,15 +469,19 @@ def format_timeline(result: TimelineResult, out: TextIO = sys.stdout) -> None:
         time_range = f"{_fmt_offset(phase.start_offset)}–{_fmt_offset(phase.end_offset)}"
         failed_tag = " — FAILED" if phase.failed else ""
         cost_tag = f"  ${phase.total_cost:.4f}" if phase.total_cost else ""
-        w(f"Phase {phase.index}: {phase.name}{failed_tag} ({time_range}){cost_tag}\n")
+        name = inert(" ".join(phase.name.split()))
+        w(f"Phase {phase.index}: {name}{failed_tag} ({time_range}){cost_tag}\n")
 
         for entry in phase.entries:
             icon = _status_icon(entry.status)
             dur = _fmt_duration(entry.duration_ms)
             cost = f"  ${entry.cost:.4f}" if entry.cost >= 0.0001 else ""
-            w(f"  {icon} {entry.label}{dur}{cost}\n")
+            w(f"  {icon} {inert(entry.label)}{dur}{cost}\n")
             if entry.detail:
-                w(f"      {entry.detail}\n")
+                detail = entry.detail
+                if _detail_is_free_text(entry.label):
+                    detail = " ".join(detail.split())
+                w(f"      {inert(detail)}\n")
 
         if phase.retry_count:
             w(f"\n  ⚠ {phase.retry_count} retr{'ies' if phase.retry_count != 1 else 'y'} in this phase\n")
@@ -453,9 +555,9 @@ def cmd_timeline(args: argparse.Namespace) -> int:
     model = getattr(args, "model", DEFAULT_MODEL) or DEFAULT_MODEL
     fmt = getattr(args, "format", "text") or "text"
 
-    require_object_event_data(
-        store.load_events(full_id), event_types=TIMELINE_DATA_EVENT_TYPES
-    )
+    events = store.load_events(full_id)
+    require_object_event_data(events, event_types=TIMELINE_DATA_EVENT_TYPES)
+    require_usable_timestamps(events)
     result = build_timeline(store, full_id, model=model)
 
     if fmt == "json":

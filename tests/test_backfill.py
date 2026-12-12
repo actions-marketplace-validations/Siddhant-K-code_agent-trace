@@ -21,12 +21,16 @@ from agent_trace.backfill import (
     infer_agent_name,
 )
 from agent_trace.cli import build_parser
+from agent_trace.failures import count_session_errors
 from agent_trace.hooks import IMPLICIT_SESSION_SOURCE
 from agent_trace.models import EventType, SessionMeta, TraceEvent
-from agent_trace.store import TraceStore
+from agent_trace.store import TraceStore, validate_optional_tenant_id
 from agent_trace.tenancy import delete_tenant_data
 
 T0 = 1_700_000_000.0
+# Python 3.14 limits JSON nesting by stack size, not by a count, so it can
+# parse 100000 levels. A million levels raise RecursionError on 3.10+.
+TOO_DEEP = 1_000_000
 
 
 def _event(event_type, offset, data=None, **kwargs):
@@ -67,6 +71,13 @@ def write_metaless(base: Path, session_id: str, events) -> Path:
         lines.append(previous)
     (directory / "events.ndjson").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return directory
+
+
+def write_lines(base: Path, session_id: str, lines) -> None:
+    """Write the lines as events.ndjson, with no meta.json."""
+    directory = base / session_id
+    directory.mkdir(parents=True)
+    (directory / "events.ndjson").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 class _Base(unittest.TestCase):
@@ -184,6 +195,22 @@ class TestDryRunAndApply(_Base):
         store = TraceStore(self.root, redact=False, use_workspace_env=False)
         self.assertEqual([m.session_id for m in store.list_sessions()], ["sub1"])
         self.assertEqual(len(store.load_events("sub1")), 7)
+        self.assertTrue(verify_chain(store, "sub1").ok)
+
+    def test_apply_reads_a_raw_line_separator_inside_a_value(self):
+        events = subagent_events("sub1")
+        events[-1].data["text"] = "done\u2028ok"
+        events_path = write_metaless(self.root, "sub1", events) / "events.ndjson"
+        # The last line holds the raw character, so the hash chain stays valid.
+        events_path.write_bytes(
+            events_path.read_bytes().replace(b"\\u2028", "\u2028".encode("utf-8"))
+        )
+
+        report = backfill_trace_dir(self.root, apply=True)
+
+        self.assertEqual(self.item(report, "sub1").status, "written")
+        store = TraceStore(self.root, redact=False, use_workspace_env=False)
+        self.assertEqual(store.load_events("sub1")[-1].data["text"], "done\u2028ok")
         self.assertTrue(verify_chain(store, "sub1").ok)
 
     def test_apply_holds_store_write_lock(self):
@@ -556,6 +583,277 @@ class TestCli(_Base):
         session = data["sessions"][0]
         self.assertEqual(session["status"], "would_write")
         self.assertEqual(session["meta"]["command"], f"github-copilot ({BACKFILL_SOURCE})")
+
+    def test_timestamp_that_is_not_a_unix_time_skips_only_that_session(self):
+        write_metaless(self.root, "sub1", subagent_events("sub1"))
+        bad = {
+            "neg1": -5,
+            "huge1": 1e300,
+            "millis1": 1767225600000,
+            "bigint1": int("1" + "0" * 400),
+        }
+        for session_id, timestamp in bad.items():
+            directory = self.root / session_id
+            directory.mkdir()
+            second = json.dumps({"event_type": "tool_call", "timestamp": timestamp,
+                                 "session_id": session_id})
+            (directory / "events.ndjson").write_text(
+                subagent_events(session_id)[0].to_json() + "\n" + second + "\n",
+                encoding="utf-8",
+            )
+
+        code, out, _ = self._run(("apply", True), ("format", "json"))
+
+        self.assertEqual(code, 0)
+        sessions = {item["session_id"]: item for item in json.loads(out)["sessions"]}
+        self.assertEqual(sessions["sub1"]["status"], "written")
+        self.assertTrue((self.root / "sub1" / "meta.json").exists())
+        for session_id in bad:
+            with self.subTest(session_id=session_id):
+                item = sessions[session_id]
+                self.assertEqual(
+                    (item["status"], item["reason"], item["detail"]),
+                    ("skipped", "unparseable_events", "line 2: invalid timestamp"),
+                )
+                self.assertFalse(os.path.lexists(self.root / session_id / "meta.json"))
+
+    def _apply(self):
+        code, out, _ = self._run(("apply", True), ("format", "json"))
+        self.assertEqual(code, 0)
+        return {item["session_id"]: item for item in json.loads(out)["sessions"]}
+
+    def assert_unparseable(self, sessions, session_id, detail):
+        item = sessions[session_id]
+        self.assertEqual(
+            (item["status"], item.get("reason"), item.get("detail")),
+            ("skipped", "unparseable_events", detail),
+        )
+        self.assertFalse(os.path.lexists(self.root / session_id / "meta.json"))
+
+    def test_line_with_no_timestamp_skips_only_that_session(self):
+        write_metaless(self.root, "sub1", subagent_events("sub1"))
+
+        def good(session_id):
+            return subagent_events(session_id)[0].to_json()
+
+        def untimed(session_id):
+            # A timestamp inside data is not the event's timestamp.
+            return json.dumps({"event_type": "tool_call", "session_id": session_id,
+                               "data": {"timestamp": T0}})
+
+        null = json.dumps({"event_type": "tool_call", "timestamp": None, "session_id": "null1"})
+        cases = {
+            "first1": ([untimed("first1"), good("first1")], "line 1: no timestamp"),
+            "last1": ([good("last1"), untimed("last1")], "line 2: no timestamp"),
+            "all1": ([untimed("all1"), untimed("all1")], "line 1: no timestamp"),
+            "null1": ([good("null1"), null], "line 2: invalid timestamp"),
+        }
+        for session_id, (lines, _) in cases.items():
+            write_lines(self.root, session_id, lines)
+
+        sessions = self._apply()
+
+        self.assertEqual(sessions["sub1"]["status"], "written")
+        for session_id, (_, detail) in cases.items():
+            with self.subTest(session_id=session_id):
+                self.assert_unparseable(sessions, session_id, detail)
+
+    def test_line_that_is_not_utf8_skips_only_that_session(self):
+        write_metaless(self.root, "sub1", subagent_events("sub1"))
+        not_utf8 = b'{"event_type": "error", "data": {"m": "\xff"}}'
+        untimed = json.dumps({"event_type": "tool_call", "session_id": "first1"}).encode()
+        cases = {
+            "bad1": ([subagent_events("bad1")[0].to_json().encode(), not_utf8],
+                     "line 2: not valid UTF-8"),
+            # The first problem in the file is the one reported.
+            "first1": ([untimed, not_utf8], "line 1: no timestamp"),
+        }
+        for session_id, (lines, _) in cases.items():
+            (self.root / session_id).mkdir()
+            (self.root / session_id / "events.ndjson").write_bytes(
+                b"".join(line + b"\n" for line in lines)
+            )
+
+        sessions = self._apply()
+
+        self.assertEqual(sessions["sub1"]["status"], "written")
+        for session_id, (_, detail) in cases.items():
+            with self.subTest(session_id=session_id):
+                self.assert_unparseable(sessions, session_id, detail)
+
+    def test_line_nested_too_deep_skips_only_that_session(self):
+        write_metaless(self.root, "a1", subagent_events("a1"))
+        write_metaless(self.root, "c1", subagent_events("c1"))
+        deep = json.dumps({"event_type": "tool_call", "timestamp": T0, "session_id": "b1",
+                           "data": "DEEP"}).replace('"DEEP"', "[" * TOO_DEEP + "]" * TOO_DEEP)
+        write_lines(self.root, "b1", [subagent_events("b1")[0].to_json(), deep])
+
+        sessions = self._apply()
+
+        self.assert_unparseable(sessions, "b1", "line 2: ValueError")
+        for session_id in ("a1", "c1"):
+            self.assertEqual(sessions[session_id]["status"], "written")
+            self.assertTrue((self.root / session_id / "meta.json").exists())
+
+    def test_event_too_deep_to_count_skips_only_that_session(self):
+        # Counting errors turns some values into text, which can need more stack
+        # than parsing the line did. The depth where that happens depends on the
+        # Python version and the stack size, so the test raises the error itself.
+        for session_id in ("a1", "b1", "c1"):
+            write_metaless(self.root, session_id, subagent_events(session_id))
+
+        def count(events):
+            if events[0].session_id == "b1":
+                raise RecursionError("maximum recursion depth exceeded")
+            return count_session_errors(events)
+
+        with patch("agent_trace.backfill.count_session_errors", side_effect=count):
+            sessions = self._apply()
+
+        self.assert_unparseable(sessions, "b1", "an event is nested too deep to read")
+        for session_id in ("a1", "c1"):
+            self.assertEqual(sessions[session_id]["status"], "written")
+            self.assertTrue((self.root / session_id / "meta.json").exists())
+
+    def test_tenant_too_deep_to_check_skips_only_that_session(self):
+        # Compatibility validation can still fail after the line parsed, so
+        # the session must remain isolated from the rest of the run.
+        events = subagent_events("b1", tenant_id="acme")
+        events[1].tenant_id = "deep"
+        write_metaless(self.root, "a1", subagent_events("a1", tenant_id="acme"))
+        write_metaless(self.root, "b1", events)
+        write_metaless(self.root, "c1", subagent_events("c1", tenant_id="acme"))
+
+        def validate(tenant_id):
+            if tenant_id == "deep":
+                raise RecursionError("maximum recursion depth exceeded")
+            return validate_optional_tenant_id(tenant_id)
+
+        with patch(
+            "agent_trace.backfill.validate_optional_tenant_id",
+            side_effect=validate,
+        ):
+            sessions = self._apply()
+
+        item = sessions["b1"]
+        self.assertEqual(
+            (item["status"], item.get("reason"), item.get("detail")),
+            ("skipped", "invalid_tenant", "line 2"),
+        )
+        self.assertFalse(os.path.lexists(self.root / "b1" / "meta.json"))
+        for session_id in ("a1", "c1"):
+            self.assertEqual(sessions[session_id]["status"], "written")
+            self.assertTrue((self.root / session_id / "meta.json").exists())
+
+    def test_non_string_tenants_skip_only_their_sessions(self):
+        records = {}
+        for session_id in ("missing1", "empty1", "trimmed1"):
+            records[session_id] = json.loads(
+                subagent_events(session_id)[0].to_json()
+            )
+        records["empty1"]["tenant_id"] = ""
+        records["trimmed1"]["tenant_id"] = "  acme  "
+        invalid = {
+            "null1": None,
+            "false1": False,
+            "zero1": 0,
+            "list1": [],
+            "dict1": {},
+            "truthylist1": ["acme"],
+            "truthydict1": {"a": 1},
+        }
+        for session_id, value in invalid.items():
+            record = json.loads(subagent_events(session_id)[0].to_json())
+            record["tenant_id"] = value
+            records[session_id] = record
+        for session_id, record in records.items():
+            write_lines(self.root, session_id, [json.dumps(record)])
+
+        sessions = self._apply()
+
+        for session_id in ("missing1", "empty1", "trimmed1"):
+            self.assertEqual(sessions[session_id]["status"], "written")
+        self.assertNotIn("tenant_id", sessions["missing1"]["meta"])
+        self.assertNotIn("tenant_id", sessions["empty1"]["meta"])
+        self.assertEqual(sessions["trimmed1"]["meta"]["tenant_id"], "acme")
+        for session_id in invalid:
+            with self.subTest(session_id=session_id):
+                item = sessions[session_id]
+                self.assertEqual(
+                    (item["status"], item["reason"], item["detail"]),
+                    ("skipped", "invalid_tenant", "line 1"),
+                )
+                self.assertFalse(
+                    os.path.lexists(self.root / session_id / "meta.json")
+                )
+
+    def test_id_that_is_not_a_string_skips_only_that_session(self):
+        write_metaless(self.root, "sub1", subagent_events("sub1"))
+        cases = {
+            # Before the fix, these three stopped the whole run with a TypeError.
+            "evlist1": ("llm_request", "event_id", ["x"]),
+            "pardict1": ("error", "parent_id", {"a": 1}),
+            "parlist1": ("llm_response", "parent_id", [1]),
+            # These were written to meta.json.
+            "evint1": ("tool_call", "event_id", 5),
+            "evbool1": ("tool_call", "event_id", True),
+            "parnull1": ("tool_result", "parent_id", None),
+        }
+        for session_id, (event_type, name, value) in cases.items():
+            second = {"event_type": event_type, "timestamp": T0 + 1,
+                      "session_id": session_id, name: value}
+            write_lines(self.root, session_id,
+                        [subagent_events(session_id)[0].to_json(), json.dumps(second)])
+
+        sessions = self._apply()
+
+        self.assertEqual(sessions["sub1"]["status"], "written")
+        for session_id, (_, name, _) in cases.items():
+            with self.subTest(session_id=session_id):
+                self.assert_unparseable(sessions, session_id, f"line 2: {name} is not a string")
+
+    def test_missing_or_empty_event_id_skips_only_that_session(self):
+        # from_json gives a line with no event_id a new random ID each time it
+        # is read, so the event would have a different ID on every read.
+        cases = {
+            "evmissing1": ({}, "line 2: no event_id"),
+            "evempty1": ({"event_id": ""}, "line 2: empty event_id"),
+        }
+        for session_id, (fields, detail) in cases.items():
+            with self.subTest(session_id=session_id):
+                # The bad session sorts between two good ones.
+                self.root = Path(self._tmp.name) / session_id / ".agent-traces"
+                self.root.mkdir(parents=True)
+                write_metaless(self.root, "a1", subagent_events("a1"))
+                second = {"event_type": "tool_call", "timestamp": T0 + 1,
+                          "session_id": session_id}
+                second.update(fields)
+                write_lines(self.root, session_id,
+                            [subagent_events(session_id)[0].to_json(), json.dumps(second)])
+                write_metaless(self.root, "z1", subagent_events("z1"))
+
+                sessions = self._apply()
+
+                self.assert_unparseable(sessions, session_id, detail)
+                for good in ("a1", "z1"):
+                    self.assertEqual(sessions[good]["status"], "written")
+                    self.assertTrue((self.root / good / "meta.json").exists())
+
+    def test_missing_or_empty_parent_id_still_writes_meta(self):
+        cases = {"parmissing1": {}, "parempty1": {"parent_id": ""}}
+        for session_id, fields in cases.items():
+            second = {"event_type": "tool_result", "timestamp": T0 + 1,
+                      "session_id": session_id, "event_id": "e2"}
+            second.update(fields)
+            write_lines(self.root, session_id,
+                        [subagent_events(session_id)[0].to_json(), json.dumps(second)])
+
+        sessions = self._apply()
+
+        for session_id in cases:
+            with self.subTest(session_id=session_id):
+                self.assertEqual(sessions[session_id]["status"], "written")
+                self.assertTrue((self.root / session_id / "meta.json").exists())
 
     def test_invalid_agent_name_is_rejected(self):
         code, _, err = self._run(("agent_name", "bad\nname"))
