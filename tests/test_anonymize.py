@@ -18,6 +18,7 @@ from agent_trace.anonymize import (
     _load_custom_rules,
     _parse_custom_rules,
     anonymize_event,
+    anonymize_meta,
     anonymize_session,
     cmd_anonymize_export,
 )
@@ -172,6 +173,20 @@ class TestBuiltinRules(unittest.TestCase):
         out = _apply_rules_to_string(path, rules, result)
         self.assertNotIn(home, out)
         self.assertIn("~/", out)
+
+    def test_email_that_holds_username_or_hostname_replaced(self):
+        with patch("agent_trace.anonymize._get_username", return_value="alice"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="acme"):
+            rules = _build_builtin_rules()
+        for email in ("alice@corp.com", "alice.w@corp.com", "bob@acme.com"):
+            with self.subTest(email=email):
+                result = AnonymizationResult()
+                out = _apply_rules_to_string(f"mail {email} now", rules, result)
+                self.assertEqual(out, "mail <email> now")
+                self.assertEqual(result.rules_applied, {"email addresses": 1})
+        # The username and hostname are still replaced outside an address.
+        out = _apply_rules_to_string("alice on acme", rules, AnonymizationResult())
+        self.assertEqual(out, "<user> on <hostname>")
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +367,130 @@ class TestCmdAnonymizeExport(unittest.TestCase):
         rc = cmd_anonymize_export(args, out=out)
         self.assertEqual(rc, 0)
         self.assertFalse(Path(output).exists())
+
+    def _add_attributed_session(self, store: TraceStore) -> SessionMeta:
+        meta = SessionMeta(
+            command="run --config /home/alice/agent.toml",
+            attribution={
+                "os_user": "alice",
+                "hostname": "alice-laptop",
+                "agent_provider": "claude-code",
+                "git_branch": "main",
+                "working_dir": "/home/alice/project",
+            },
+        )
+        store.create_session(meta)
+        return meta
+
+    def test_anonymizes_session_metadata(self):
+        store, tmpdir = _make_store()
+        meta = self._add_attributed_session(store)
+        output = os.path.join(tmpdir, "anon.json")
+        args = self._make_args(store, meta.session_id, output=output)
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"), \
+                patch("agent_trace.anonymize._get_username", return_value="bob"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="bob-desktop"):
+            self.assertEqual(cmd_anonymize_export(args, out=io.StringIO()), 0)
+
+        text = Path(output).read_text()
+        self.assertNotIn("alice", text)
+        exported = json.loads(text)["meta"]
+        self.assertEqual(exported["session_id"], meta.session_id)
+        self.assertEqual(exported["command"], "run --config ~/agent.toml")
+        self.assertEqual(exported["attribution"], {
+            "os_user": "<user>",
+            "hostname": "<hostname>",
+            "agent_provider": "claude-code",
+            "git_branch": "main",
+            "working_dir": "~/project",
+        })
+        # The stored session keeps its metadata.
+        self.assertEqual(
+            store.load_meta(meta.session_id).attribution["os_user"], "alice"
+        )
+
+    def test_anonymizes_recorded_identity_fields_on_another_machine(self):
+        store, tmpdir = _make_store()
+        original = {
+            "actor_id": "octocat-actor",
+            "engineer_id": "eng-jdoe",
+            "user_id": "uid-jdoe",
+            "git_author": "Jane Doe",
+            "git_author_email": "jane.doe@corp.example",
+            "os_user": "jdoe-login",
+            "hostname": "jdoe-laptop",
+            "agent_provider": "codex",
+        }
+        meta = SessionMeta(attribution=original)
+        store.create_session(meta)
+        output = os.path.join(tmpdir, "anon.json")
+        args = self._make_args(store, meta.session_id, output=output)
+        with patch("agent_trace.anonymize._get_username", return_value="local-user"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="local-host"):
+            self.assertEqual(cmd_anonymize_export(args, out=io.StringIO()), 0)
+            args.dry_run = True
+            summary = io.StringIO()
+            self.assertEqual(cmd_anonymize_export(args, out=summary), 0)
+
+        text = Path(output).read_text()
+        for key, value in original.items():
+            if key != "agent_provider":
+                self.assertNotIn(value, text)
+        exported = json.loads(text)["meta"]["attribution"]
+        self.assertEqual(list(exported), list(original))
+        self.assertEqual(exported, {
+            "actor_id": "<user>",
+            "engineer_id": "<user>",
+            "user_id": "<user>",
+            "git_author": "<user>",
+            "git_author_email": "<email>",
+            "os_user": "<user>",
+            "hostname": "<hostname>",
+            "agent_provider": "codex",
+        })
+        self.assertIn("5 username", summary.getvalue())
+        self.assertIn("1 email addresses", summary.getvalue())
+        self.assertIn("1 hostname", summary.getvalue())
+        self.assertEqual(store.load_meta(meta.session_id).attribution, original)
+
+    def test_empty_recorded_identity_fields_are_preserved(self):
+        store, _ = _make_store()
+        original = {"actor_id": None, "engineer_id": "", "git_author_email": None}
+        meta = SessionMeta(attribution=original)
+        store.create_session(meta)
+        result = AnonymizationResult()
+        exported = anonymize_meta(store, meta.session_id, result)
+        self.assertEqual(exported["attribution"], original)
+        self.assertEqual(result.total_replacements, 0)
+
+    def test_dry_run_counts_session_metadata(self):
+        store, _ = _make_store()
+        meta = self._add_attributed_session(store)
+        args = self._make_args(store, meta.session_id, dry_run=True)
+        out = io.StringIO()
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"), \
+                patch("agent_trace.anonymize._get_username", return_value="bob"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="bob-desktop"):
+            self.assertEqual(cmd_anonymize_export(args, out=out), 0)
+        self.assertIn("  2 home directory paths", out.getvalue())
+        self.assertIn("  1 username", out.getvalue())
+        self.assertIn("  1 hostname", out.getvalue())
+
+    def test_metadata_markers_are_not_anonymized_again(self):
+        store, tmpdir = _make_store()
+        meta = self._add_attributed_session(store)
+        output = os.path.join(tmpdir, "anon.json")
+        args = self._make_args(store, meta.session_id, output=output)
+        out = io.StringIO()
+        with patch("agent_trace.anonymize._get_home_dir", return_value="/home/alice"), \
+                patch("agent_trace.anonymize._get_username", return_value="user"), \
+                patch("agent_trace.anonymize._get_hostname", return_value="hostname"):
+            self.assertEqual(cmd_anonymize_export(args, out=out), 0)
+        attribution = json.loads(Path(output).read_text())["meta"]["attribution"]
+        self.assertEqual(attribution["os_user"], "<user>")
+        self.assertEqual(attribution["hostname"], "<hostname>")
+        self.assertIn("  1 username", out.getvalue())
+        self.assertIn("  1 hostname", out.getvalue())
 
     def test_missing_session_returns_error(self):
         store, _ = _make_store()

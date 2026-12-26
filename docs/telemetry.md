@@ -20,13 +20,15 @@ throwaway installation identifiers; see
 
 The CLI shows its notice once per installation, in the first of these places
 that reaches a person. From then on, both CLI commands and hooks send events.
+The exception is `agent-strace import --grade-firewall`, which skips the notice
+and sends no telemetry, even when telemetry is enabled for other commands.
 
 | Where | When the notice appears |
 |---|---|
 | Interactive `agent-strace` command | On stderr, before the first interactive command. Piped or scripted runs never show it. |
 | Claude Code hooks (plugin or `setup --cli claude`) | As a hook message at the start of an interactive `claude` terminal session. Session events are sent from that session's end onward. Other entry points, such as `claude -p` and the Agent SDK, never show it. |
 | Gemini CLI hooks | As a hook message at session start: in the terminal UI, or on stderr for `gemini -p`. Session events are sent from that session's end onward. |
-| Codex hooks | As a `warning:` line at the start of an interactive session. `codex exec` never shows it. On Codex versions that run the `SessionEnd` hook, session events are sent from that session's end onward. Codex 0.143.0 ignores `SessionEnd`. Installs made before setup registered `SessionEnd` send none until you run `agent-strace setup --cli codex` again and trust the new hook in `/hooks`. The notice still enables later `agent-strace` commands. |
+| Codex hooks | As a `warning:` line at the start of an interactive session. `codex exec` never shows it. On Codex versions that run the `SessionEnd` hook, session events are sent from that session's end onward. Codex 0.143.0 ignores `SessionEnd`. Installs made before setup registered `SessionEnd` send none until you [install and trust the new hook](setup.md#upgrading-codex-hooks). The notice still enables later `agent-strace` commands. |
 | Cursor and GitHub Copilot CLI hooks | Never: their session-start hooks have no output the user sees. These installs send nothing until one of the places above shows the notice, `agent-strace telemetry enable` is run, or `AGENT_STRACE_TELEMETRY=1` is set. |
 
 The hook message reads:
@@ -351,10 +353,10 @@ keep test and sandbox noise out:
 2. **Command adoption:** event count grouped by `command`, filtered to successful
    events, excluding `share` events with `subcommand = dry_run` (`share --dry-run`
    previews).
-3. **Integration adoption:** successful `setup` events grouped by `integration`, excluding `subcommand = verify`.
+3. **Integration adoption:** successful `setup` events grouped by `integration`, excluding `subcommand = verify`, `disable-here` and `enable-here`.
 4. **Reliability:** failed command events divided by all command events, grouped
    by command and agent-strace version.
-5. **Activation funnel:** successful `setup` command (excluding `subcommand = verify`) →
+5. **Activation funnel:** successful `setup` command (excluding `subcommand = verify`, `disable-here` and `enable-here`) →
    `agent_strace_session_completed` → successful `replay`, `inspect`, `explain`,
    or `export` command.
 6. **Retention:** users whose first `agent_strace_session_completed` event is

@@ -23,6 +23,7 @@ import posixpath
 import re
 import shlex
 from collections import deque
+from typing import NamedTuple
 
 PUNCTUATION = ";&|()<>\n"
 
@@ -425,17 +426,202 @@ def _rewrite(command: str, fold: bool) -> str:
     return "".join(out)
 
 
+# shlex takes time quadratic in the length of one word. So a word longer than
+# this is read by :func:`_shorten` in one pass, and shlex sees a short stand-in
+# for it, and puts the word's value back in the tokens.
+_LONG_WORD = 4096
+# A stand-in is a number between two copies of a private-use character that
+# the text does not hold, from U+E001 to U+F8FF (U+E000 is _FD_MARK). Only
+# text that holds all 6,399 of them is not shortened.
+_MARKS = range(0xE001, 0xF900)
+_MARK_RUN = re.compile("[\ue001-\uf8ff]+")
+# Words as shlex reads them here: split at whitespace " \t\r" and
+# PUNCTUATION, with posix quotes and escapes. Each pattern repeats a single
+# character class, for which ``re`` keeps no state per character; a repeated
+# group would keep some for every character or part. So :func:`_word_end` and
+# :func:`_word_value` step over quotes and escapes themselves.
+_SEPARATOR = frozenset(" \t\r;&|()<>\n")
+_SEPARATORS = re.compile(r"[ \t\r;&|()<>\n]+")
+# A run outside quotes, up to a separator, a quote or an escape.
+_PLAIN = re.compile(r"""[^ \t\r;&|()<>\n'"\\]+""")
+# A run inside "...", up to its end or an escape.
+_QUOTED = re.compile(r'[^"\\]*')
+# A long word's value is joined from this many parts at a time, so a word of
+# many short parts holds few objects at once.
+_JOIN_EVERY = 1024
+
+
+class _Unclosed(Exception):
+    """A quote or an escape never ends, where shlex raises ValueError."""
+
+
+class _Lexed(NamedTuple):
+    command: str
+    tokens: tuple[str, ...]
+    parsed: bool
+
+
+# The last command :func:`_lex` read and its result. A shell call's writes
+# and its git steps read the same command one after the other.
+_last_lexed: _Lexed | None = None
+
+
+def _word_end(text: str, pos: int) -> int:
+    """Return where the word that starts at *pos* in *text* ends.
+
+    Raises :class:`_Unclosed` when a quote or an escape in it never ends.
+    """
+    size = len(text)
+    while pos < size:
+        char = text[pos]
+        if char == "'":
+            end = text.find("'", pos + 1)
+            if end < 0:
+                raise _Unclosed
+            pos = end + 1
+        elif char == '"':
+            pos = _QUOTED.match(text, pos + 1).end()
+            while pos < size and text[pos] == "\\":
+                if pos + 1 == size:
+                    raise _Unclosed
+                pos = _QUOTED.match(text, pos + 2).end()
+            if pos == size:
+                raise _Unclosed
+            pos += 1
+        elif char == "\\":
+            if pos + 1 == size:
+                raise _Unclosed
+            pos += 2
+        elif char in _SEPARATOR:
+            break
+        else:
+            pos = _PLAIN.match(text, pos).end()
+    return pos
+
+
+def _word_value(text: str, pos: int, end: int) -> str:
+    """Return the token shlex gives for the word ``text[pos:end]``, from :func:`_word_end`."""
+    chunks: list[str] = []
+    parts: list[str] = []
+    quoted = False
+    while pos < end:
+        char = text[pos]
+        if quoted:
+            stop = _QUOTED.match(text, pos).end()
+            parts.append(text[pos:stop])
+            if text[stop] == '"':
+                quoted = False
+                pos = stop + 1
+            else:
+                # In "...", shlex drops the backslash only before " and \.
+                escaped = text[stop + 1]
+                parts.append(escaped if escaped in '"\\' else text[stop:stop + 2])
+                pos = stop + 2
+        elif char == "'":
+            close = text.find("'", pos + 1)
+            parts.append(text[pos + 1:close])
+            pos = close + 1
+        elif char == '"':
+            quoted = True
+            pos += 1
+        elif char == "\\":
+            parts.append(text[pos + 1])
+            pos += 2
+        else:
+            stop = _PLAIN.match(text, pos).end()
+            parts.append(text[pos:stop])
+            pos = stop
+        if len(parts) >= _JOIN_EVERY:
+            chunks.append("".join(parts))
+            parts.clear()
+    chunks.append("".join(parts))
+    return "".join(chunks)
+
+
+def _free_mark(text: str) -> str | None:
+    """Return a character of :data:`_MARKS` that *text* does not hold, or
+    None when it holds every one. One pass over *text*, none for ASCII."""
+    used: set[str] = set()
+    if not text.isascii():
+        for run in _MARK_RUN.finditer(text):
+            used.update(run.group())
+            if len(used) == len(_MARKS):
+                return None
+    return next(mark for mark in map(chr, _MARKS) if mark not in used)
+
+
+def _shorten(text: str, mark: str) -> tuple[str, dict[str, str]] | None:
+    """Return *text* with each word over :data:`_LONG_WORD` replaced by a
+    stand-in made with *mark*, which *text* does not hold, and the token each
+    stand-in is for.
+
+    None when a quote or an escape in *text* never ends, so shlex would raise.
+    One pass, in time and memory linear in *text*.
+    """
+    pieces: list[str] = []
+    values: dict[str, str] = {}
+    last = pos = 0
+    size = len(text)
+    while pos < size:
+        if text[pos] in _SEPARATOR:
+            pos = _SEPARATORS.match(text, pos).end()
+            continue
+        try:
+            end = _word_end(text, pos)
+        except _Unclosed:
+            return None
+        if end - pos > _LONG_WORD:
+            stand_in = f"{mark}{len(values)}{mark}"
+            values[stand_in] = _word_value(text, pos, end)
+            pieces.extend((text[last:pos], stand_in))
+            last = end
+        pos = end
+    if not values:
+        return text, values
+    pieces.append(text[last:])
+    return "".join(pieces), values
+
+
+def _plain_split(text: str) -> list[str]:
+    return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text)
+
+
 def _lex(command: str) -> tuple[list[str], bool]:
     """Tokenize like :func:`split_tokens`, keeping :data:`_FD_MARK` on fd words."""
+    lexed = _lexed(command)
+    return list(lexed.tokens), lexed.parsed
+
+
+def _lexed(command: str) -> _Lexed:
+    global _last_lexed
+    last = _last_lexed
+    if last is None or last.command != command:
+        last = _last_lexed = _lex_text(command)
+    return last
+
+
+def _lex_text(command: str) -> _Lexed:
+    """Tokenize *command* for :func:`_lex`, which keeps the last result."""
     text = _rewrite(strip_heredocs(command.replace("\r\n", "\n")), fold=True)
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
+    values: dict[str, str] = {}
+    shortened = text
+    mark = _free_mark(text) if len(text) > _LONG_WORD else None
+    if mark is not None:
+        found = _shorten(text, mark)
+        if found is None:
+            return _Lexed(command, tuple(_plain_split(text)), False)
+        shortened, values = found
+    lexer = shlex.shlex(shortened, posix=True, punctuation_chars=PUNCTUATION)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
-        return list(lexer), True
+        tokens = list(lexer)
     except ValueError:
-        return re.findall(r"[^\s;&|()<>]+|[;&|()<>\n]+", text), False
+        return _Lexed(command, tuple(_plain_split(text)), False)
+    if values:
+        tokens = [values.get(token, token) for token in tokens]
+    return _Lexed(command, tuple(tokens), True)
 
 
 def split_tokens(command: str) -> tuple[list[str], bool]:
@@ -488,6 +674,50 @@ _ABSOLUTE = re.compile(r"^(?:/|[A-Za-z]:/)")
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
+_COMPOUND_WORDS = frozenset(
+    {"!", "{", "}", "if", "then", "elif", "else", "fi", "for", "select", "while", "until", "do", "done", "case", "esac"}
+)
+
+
+def is_literal_word(word: str) -> bool:
+    """Return True for a word the shell does not expand (no ``$``, glob or ``~``)."""
+    return bool(word) and not word.startswith(("~", "-")) and not any(char in word for char in "$`*?[]{}")
+
+
+def simple_commands(command: str) -> list[tuple[list[str], str]] | None:
+    """Return ``(words, separator after)`` for a list of plain commands.
+
+    Redirects and their fd numbers and targets are left out. Returns None for
+    text that does not tokenize, or that holds a group, a compound command or
+    a command substitution, where the order and directory are not certain.
+    """
+    tokens, parsed = _lex(command.strip())
+    if not parsed or "$(" in command or "`" in command:
+        return None
+    commands: list[tuple[list[str], str]] = []
+    words: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if is_break(token):
+            if any(char in token for char in "()"):
+                return None
+            if words:
+                commands.append((words, token.strip("\n") or "\n"))
+                words = []
+        elif is_operator(token):
+            if index < len(tokens) and not is_operator(tokens[index]):
+                index += 1
+        elif not token.startswith(_FD_MARK):
+            if not words and token in _COMPOUND_WORDS:
+                return None
+            words.append(token)
+    if words:
+        commands.append((words, ""))
+    return commands
+
+
 def _literal_path(word: str) -> str | None:
     if not word or word == "-" or _UNRESOLVED.search(word):
         return None
@@ -502,6 +732,27 @@ def _resolve(target: str, base: str | None) -> str | None:
     if base is None:
         return None
     return posixpath.normpath(posixpath.join(base, target))
+
+
+def segment_words(command: str) -> list[list[str]]:
+    """Return the words of each simple command, also inside a group or a compound command.
+
+    Redirects are left out as in :func:`simple_commands`. Which branch ran is
+    not known. Text that does not tokenize gives nothing.
+    """
+    tokens, parsed = _lex(command.strip())
+    if not parsed:
+        return []
+    segments: list[list[str]] = [[]]
+    after_redirect = False
+    for token in tokens:
+        if is_break(token):
+            segments.append([])
+        elif not is_operator(token) and not after_redirect and not token.startswith(_FD_MARK):
+            if segments[-1] or token not in _PREFIX_WORDS:
+                segments[-1].append(token)
+        after_redirect = is_operator(token) and not is_break(token)
+    return [words for words in segments if words]
 
 
 def _command_words(words: list[str]) -> list[str]:
@@ -550,6 +801,107 @@ def _tee_files(words: list[str]) -> list[str]:
     return files
 
 
+def _sed_files(words: list[str]) -> list[str]:
+    """Return the files ``sed -i`` edits, or [] without ``-i``."""
+    operands: list[str] = []
+    in_place = script = skip = False
+    options = True
+    for word in words[1:]:
+        if skip:
+            skip = False
+        elif options and word == "--":
+            options = False
+        elif options and word.startswith("--"):
+            name, joined, _ = word.partition("=")
+            in_place = in_place or name == "--in-place"
+            if name in ("--expression", "--file"):
+                script, skip = True, not joined
+        elif options and word.startswith("-") and word != "-":
+            # The rest of a cluster after i, e or f is its value.
+            for index, letter in enumerate(word):
+                if letter in "iI":
+                    in_place = True
+                elif letter in "ef":
+                    script, skip = True, index == len(word) - 1
+                else:
+                    continue
+                break
+        elif word:
+            # BSD sed takes the backup suffix as a word: ``sed -i '' ...``.
+            operands.append(word)
+    if not in_place:
+        return []
+    return operands if script else operands[1:]
+
+
+class ChangedPath(NamedTuple):
+    """A path that a command changes, for :func:`changed_paths`."""
+
+    path: str
+    # Removed or moved away, so a folder goes with everything in it.
+    removed: bool = False
+    # The file that ``cp`` or ``mv`` writes if *path* is a folder, else "".
+    inside: str = ""
+
+
+def _copied_files(words: list[str], moved: bool) -> list[ChangedPath]:
+    """Return the files ``cp`` writes, or ``mv`` writes and moves away."""
+    operands: list[str] = []
+    folder: str | None = None
+    options = True
+    args = iter(words[1:])
+    for word in args:
+        if options and word == "--":
+            options = False
+        elif options and word in ("-t", "--target-directory"):
+            folder = next(args, "")
+        elif options and word.startswith("--target-directory="):
+            folder = word.partition("=")[2]
+        elif options and word.startswith("-") and word != "-":
+            continue
+        else:
+            operands.append(word)
+    target = ""
+    if folder is None:
+        if len(operands) < 2:
+            return []
+        target = operands.pop()
+        if len(operands) > 1 or target.endswith("/") or target in (".", ".."):
+            folder = target
+    into = f"{(target if folder is None else folder).rstrip('/')}/"
+    copies = [into + posixpath.basename(source.rstrip("/")) for source in operands]
+    if folder is None:
+        written = [ChangedPath(target, inside=copies[0])]
+    else:
+        written = [ChangedPath(copy) for copy in copies]
+    if moved:
+        written.extend(ChangedPath(source, removed=True) for source in operands)
+    return written
+
+
+def _changed_in_place(name: str, words: list[str]) -> list[ChangedPath]:
+    if name == "sed":
+        return [ChangedPath(word) for word in _sed_files(words)]
+    if name in ("cp", "mv"):
+        return _copied_files(words, name == "mv")
+    if name == "rm":
+        return [ChangedPath(word, removed=True) for word in _tee_files(words)]
+    return []
+
+
+_HOME = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
+
+
+def _changed_path(word: str, base: str | None) -> str | None:
+    """Resolve like :func:`_resolve`, keeping a home path as ``~/...``."""
+    home = _HOME.match(word)
+    if home:
+        rest = word[home.end():]
+        return None if _UNRESOLVED.search(rest) else "~/" + posixpath.normpath(rest)
+    literal = _literal_path(word)
+    return _resolve(literal, base) if literal else None
+
+
 def _cd_base(words: list[str], base: str | None) -> str | None:
     args = [word for word in words[1:] if word not in ("-P", "-L", "-e", "--")]
     if len(args) != 1:
@@ -592,13 +944,69 @@ def _read_files(name: str, words: list[str]) -> list[str]:
     return files
 
 
-def _file_targets(command: str) -> tuple[list[str], list[str]]:
-    """Return ``(written, read)`` paths for :func:`write_targets` and :func:`read_targets`."""
+_SHELLS = frozenset({"sh", "bash", "zsh"})
+_PYTHON = re.compile(r"python[0-9.]*")
+# Options whose value is the next word.
+_SHELL_VALUES = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+_PYTHON_VALUES = frozenset({"-W", "-X"})
+_NODE_VALUES = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--env-file-if-exists",
+})
+# Options that run no script file: they only check it, or take the code from
+# the command line, a module name or stdin.
+_NODE_NO_SCRIPT = frozenset({
+    "-c", "--check", "-e", "--eval", "-p", "--print", "-pe", "-", "-v", "--version", "-h", "--help",
+})
+_NO_SCRIPT = frozenset({"-", "--version", "--help"})
+
+
+def _run_files(words: list[str]) -> list[str]:
+    """Return the script file one simple command runs, if it names one."""
+    if not words:
+        return []
+    name = words[0].rsplit("/", 1)[-1]
+    if name in ("source", "."):
+        return words[1:2]
+    if name in _SHELLS:
+        takes_value, no_script, letters = _SHELL_VALUES, _NO_SCRIPT, "cns"
+    elif _PYTHON.fullmatch(name):
+        takes_value, no_script, letters = _PYTHON_VALUES, _NO_SCRIPT, "cmhV"
+    elif name == "node":
+        takes_value, no_script, letters = _NODE_VALUES, _NODE_NO_SCRIPT, ""
+    else:
+        # Without a slash the shell looks the name up in PATH.
+        return words[:1] if "/" in words[0] else []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return words[index + 1:index + 2]
+        # ``-euo pipefail``: a cluster of shell options that ends in ``o``.
+        cluster = name in _SHELLS and re.fullmatch(r"[-+][A-Za-z]*[oO]", word)
+        if word in no_script:
+            return []
+        if not word.startswith(("-", "+")):
+            return [word]
+        joined_value = word[:2] in takes_value and not cluster
+        if word[0] == "-" and word[1] != "-" and not joined_value and set(letters) & set(word):
+            return []
+        index += 2 if cluster or word in takes_value else 1
+    return []
+
+
+def _file_targets(
+    command: str,
+) -> tuple[list[str], list[str], list[tuple[str, str]], list[ChangedPath]]:
+    """Return ``(written, read, steps, changed)`` for :func:`write_targets`,
+    :func:`read_targets`, :func:`file_steps` and :func:`changed_paths`."""
     tokens, parsed = _lex(command)
     if not parsed:
-        return [], []
+        return [], [], [], []
+    found_changes: dict[ChangedPath, None] = {}
     written: list[str] = []
     read: list[str] = []
+    steps: list[tuple[str, str]] = []
     base: str | None = ""
     # Open ``(``, ``{``, ``if``, loops and ``case``: [kind, base when opened,
     # whether the compound command was piped into, whether a finished branch
@@ -618,7 +1026,9 @@ def _file_targets(command: str) -> tuple[list[str], list[str]]:
         for word in targets:
             literal = _literal_path(word)
             path = _resolve(literal, at) if literal else None
-            if path and path not in seen[kind]:
+            if path and kind != "read":
+                steps.append(("write" if kind == "written" else "run", path))
+            if path and kind != "run" and path not in seen[kind]:
                 seen[kind].add(path)
                 found.append(path)
 
@@ -666,10 +1076,17 @@ def _file_targets(command: str) -> tuple[list[str], list[str]]:
             if name == "tee":
                 targets.extend(_tee_files(command_words))
             add("written", targets, at)
+            changes = [ChangedPath(word) for word in targets]
+            for word, removed, inside in changes + _changed_in_place(name, command_words):
+                path = _changed_path(word, at)
+                if path:
+                    inside = _changed_path(inside, at) or ""
+                    found_changes[ChangedPath(path, removed, inside)] = None
             sources = list(inputs)
             if name in _READ_COMMANDS:
                 sources.extend(_read_files(name, command_words))
             add("read", sources, at)
+            add("run", _run_files(command_words), at)
             if name == "cd" and not (in_pipe or detached):
                 base = _cd_base(command_words, base)
         if first in (";;", ";&", ";;&"):
@@ -716,7 +1133,7 @@ def _file_targets(command: str) -> tuple[list[str], list[str]]:
             words.append(token)
         index += 1
     finish("")
-    return written, read
+    return written, read, steps, list(found_changes)
 
 
 def write_targets(command: str) -> list[str]:
@@ -742,6 +1159,21 @@ def write_targets(command: str) -> list[str]:
     return _file_targets(command)[0]
 
 
+def changed_paths(command: str) -> list[ChangedPath]:
+    """Return the paths a command writes, edits in place, moves or removes.
+
+    Covers the :func:`write_targets` forms, ``sed -i``, ``cp``, ``mv`` (both
+    the new and the old path) and ``rm``. A path under the home directory
+    (``~/``, ``$HOME/`` or ``${HOME}/``) is kept as ``~/...``. Otherwise paths
+    follow the same ``cd`` and literal-word rules as :func:`write_targets`. A
+    copy or move into a folder is read when the folder ends in ``/``, is given
+    with ``-t`` or gets more than one file. Otherwise the command alone does not
+    say whether the target is a file or a folder, so ``inside`` holds the path
+    for a folder. A folder that is moved or removed as a whole is one path.
+    """
+    return _file_targets(command)[3]
+
+
 def read_targets(command: str) -> list[str]:
     """Return file paths a command reads with a plain file viewer.
 
@@ -753,3 +1185,18 @@ def read_targets(command: str) -> list[str]:
     ``grep``, ``sed``, ``awk`` and other tools are not read.
     """
     return _file_targets(command)[1]
+
+
+def file_steps(command: str) -> list[tuple[str, str]]:
+    """Return the files a command writes and runs, in order.
+
+    Each step is ``("write", path)`` for a :func:`write_targets` path or
+    ``("run", path)`` for a script file the command runs: ``sh``, ``bash``,
+    ``zsh``, ``python`` or ``node`` with a script operand, ``source FILE``,
+    ``. FILE``, and a command word with a slash such as ``./x``. A file can
+    appear more than once. Paths follow the same ``cd`` and literal-word rules
+    as :func:`write_targets`. ``bash -n`` and ``node --check`` only check a
+    script, so they are not runs. A script run through another command, such
+    as ``uv run x.py`` or ``xargs``, or read from stdin is not detected.
+    """
+    return _file_targets(command)[2]

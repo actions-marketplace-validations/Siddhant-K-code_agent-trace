@@ -3,8 +3,12 @@
 #
 #   pr-evidence.sh prepare  writes the evidence packet and cognitive debt files
 #   pr-evidence.sh check    writes review.json, review.md, a JUnit report and a
-#                           change record, posts one PR comment, and exits with
-#                           the check result
+#                           change record, posts one PR comment, optionally
+#                           publishes review.md to the PR's Artifacts tab and
+#                           writes the predicate for the change record
+#                           attestation, and exits with the check result
+#   pr-evidence.sh bundle   copies the attestation bundle next to the change
+#                           record
 #
 # Inputs come from environment variables only. Values are passed to
 # agent-strace as single arguments and are never evaluated by the shell.
@@ -46,8 +50,24 @@
 #   REVIEW_POST_COMMENT      true to post or update the PR comment (check)
 #   PR_COMMENT_FAILURE       warning to report a failed post as a warning and
 #                            keep the check result; error (default) fails (check)
+#   PUBLISH_PR_ARTIFACT      true to pass --pr-artifact to the Markdown review,
+#                            which publishes it and the session's evidence
+#                            packet to the pull request's Artifacts tab tied
+#                            to the head commit; false (default). An artifact
+#                            that is not published is a warning and never
+#                            changes the result (check)
+#   REVIEW_ATTEST            true to write change-record.predicate.json, the
+#                            predicate the Action's actions/attest step signs
+#                            with change-record.json as the subject; false
+#                            (default). Forks are skipped (check)
+#   ATTEST_BUNDLE            path of the Sigstore bundle actions/attest wrote
+#                            (bundle)
 #   PR_HEAD_REPOSITORY       head repository of the pull request
 #   PR_BASE_REPOSITORY       repository running the workflow
+#
+# Every python3 call runs with -I. The working directory is the repository
+# checkout, and without -I Python imports a json.py or re.py from it in place
+# of the standard library's.
 
 set -uo pipefail
 
@@ -61,6 +81,8 @@ note_mode="${REVIEW_NOTE:-true}"
 strict_mode="${REVIEW_STRICT_LINKS:-false}"
 ci_mode="${REVIEW_CI_CHECKS:-false}"
 approvals_mode="${REVIEW_APPROVALS:-false}"
+artifact_mode="${PUBLISH_PR_ARTIFACT:-false}"
+attest_mode="${REVIEW_ATTEST:-false}"
 fetch_mode="${REVIEW_FETCH_AGENT_REFS:-auto}"
 notes_ref="refs/notes/agent-strace"
 git_ai_ref="refs/notes/ai"
@@ -82,6 +104,8 @@ review_json="$dir/review.json"
 review_md="$dir/review.md"
 review_junit="$dir/review.junit.xml"
 change_record="$dir/change-record.json"
+attest_predicate="$dir/change-record.predicate.json"
+attest_bundle="$dir/change-record.sigstore.json"
 
 emit() {
   case "$2" in
@@ -121,7 +145,7 @@ check_cognitive_mode() {
 
 # Print the first linked session ID from review JSON on stdin, if it is safe.
 first_session() {
-  python3 -c '
+  python3 -I -c '
 import json, re, sys
 try:
     sid = json.load(sys.stdin)["sessions"][0]["session_id"]
@@ -147,7 +171,7 @@ linked_session() {
 
 # Print "status result" from the cognitive debt block of review JSON.
 cognitive_fields() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     block = json.load(open(sys.argv[1], encoding="utf-8"))["artifacts"]["cognitive_debt"]
@@ -164,7 +188,7 @@ print(status or "-", result)
 # inconclusive signal counts unless it only reports an unreadable or empty
 # commit range or a file that could not be read.
 external_shows_agent() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     shows = json.load(open(sys.argv[1], encoding="utf-8"))["external"]["shows_agent"]
@@ -177,7 +201,7 @@ sys.exit(0 if shows is True else 1)
 # Succeed when the disclosure check in review JSON fails. An agent
 # Signed-off-by fails it with no session and no external signal.
 disclosure_fails() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     fails = json.load(open(sys.argv[1], encoding="utf-8"))["disclosure"]["fails_check"]
@@ -189,7 +213,7 @@ sys.exit(0 if fails is True else 1)
 
 # Print the evidence field of review JSON: linked, weak, or none.
 review_evidence() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     value = json.load(open(sys.argv[1], encoding="utf-8"))["evidence"]
@@ -201,7 +225,7 @@ print(value if value in ("linked", "weak", "none") else "")
 
 # Succeed when review JSON was built from a review note.
 note_used() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     state = json.load(open(sys.argv[1], encoding="utf-8"))["note"]["state"]
@@ -213,7 +237,7 @@ sys.exit(0 if state == "used" else 1)
 
 # Succeed when review JSON was built from Entire checkpoints.
 entire_used() {
-  python3 -c '
+  python3 -I -c '
 import json, sys
 try:
     sessions = json.load(open(sys.argv[1], encoding="utf-8"))["sessions"]
@@ -264,6 +288,200 @@ check_approvals_mode() {
   esac
 }
 
+check_artifact_mode() {
+  case "$artifact_mode" in
+    true | false) ;;
+    *)
+      echo "::error::publish-pr-artifact must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+check_attest_mode() {
+  case "$attest_mode" in
+    true | false) ;;
+    *)
+      echo "::error::review-attest must be true or false."
+      exit 2
+      ;;
+  esac
+}
+
+# Succeed when this run can sign the change record. A pull request from a
+# fork gets a notice instead, on every event: a pull_request run cannot
+# request an OIDC token, and a pull_request_target run that checked out the
+# fork's code would run that code before the record is signed, under this
+# repository's identity. A pull request whose head repository is unknown, as
+# after its fork was deleted, is treated as a fork.
+attest_wanted() {
+  local head_repo="${PR_HEAD_REPOSITORY:-}"
+  [ "$attest_mode" = "true" ] || return 1
+  if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
+    echo "::notice::Skipping the change record attestation for a pull request from a fork."
+    return 1
+  fi
+  if [ -z "$head_repo" ]; then
+    case "${GITHUB_EVENT_NAME:-}" in
+      pull_request | pull_request_target | pull_request_review | pull_request_review_comment)
+        echo "::notice::Skipping the change record attestation because the pull request's head repository is unknown, as after its fork was deleted."
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+# Write the attestation predicate for change record $1 to $2: the record's
+# schema and digest, what it covers, and the gate's result, threshold,
+# failing finding names and whether the cognitive debt or disclosure check
+# failed it. Each value is checked against its known form, so a record that
+# holds anything else gets no predicate. The subject digest
+# binds the whole file, so the predicate repeats no session, operator, path
+# or finding text: on a public repository the attestation is public.
+write_attest_predicate() {
+  python3 -I -c '
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        record = json.load(handle)
+    if record["schema"] != "agent-strace-change-record/v1":
+        raise ValueError("schema")
+    digest = record["integrity"]["record_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("digest")
+    change = record.get("change") or {}
+    gate = record.get("gate") or {}
+    tool = record.get("generated_by") or {}
+    threshold = gate.get("threshold") or {}
+    if not all(isinstance(part, dict) for part in (change, gate, tool, threshold)):
+        raise ValueError("section")
+    name = re.compile(r"[a-z_]{1,32}")
+    forms = {
+        "forge": r"[a-z_-]{1,32}",
+        "ci": r"[a-z_-]{1,32}",
+        "repository": r"[A-Za-z0-9._-]{1,100}(?:/[A-Za-z0-9._-]{1,100}){1,5}",
+        "id": r"[0-9]{1,20}",
+        "url": r"https://[!-~]{1,500}",
+        "head_sha": r"[0-9a-f]{40}|[0-9a-f]{64}",
+        "event": r"[a-z_]{1,64}",
+        "pipeline_url": r"https://[!-~]{1,500}",
+    }
+    def form(value, pattern):
+        if value is not None and not (isinstance(value, str) and re.fullmatch(pattern, value)):
+            raise ValueError("form")
+        return value
+    covered = {key: form(change.get(key), pattern) for key, pattern in forms.items()}
+    made_by = {
+        "tool": form(tool.get("tool"), r"[a-z_-]{1,32}"),
+        "version": form(tool.get("version"), r"[0-9A-Za-z.+-]{1,64}"),
+    }
+    def names(value):
+        if not isinstance(value, list) or len(value) > 20 or not all(
+            isinstance(item, str) and name.fullmatch(item) for item in value
+        ):
+            raise ValueError("names")
+        return value
+    def word(value):
+        if value is not None and not (isinstance(value, str) and name.fullmatch(value)):
+            raise ValueError("word")
+        return value
+    def fails(section):
+        value = ((gate.get(section) or {}) if section == "disclosure"
+                 else ((gate.get("artifacts") or {}).get("cognitive_debt") or {})).get("fails_check")
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("fails_check")
+        return value
+    exit_code = gate.get("exit_code")
+    if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        raise ValueError("exit_code")
+    checked = {
+        "result": word(gate.get("result")),
+        "review_result": word(gate.get("review_result")),
+        "exit_code": exit_code,
+        "failing": names(gate.get("failing")),
+        "threshold": {
+            "fail_on": names(threshold.get("fail_on")),
+            "min_confidence": word(threshold.get("min_confidence")),
+            "findings": names(threshold.get("findings")),
+        },
+        "cognitive_debt_fails": fails("cognitive_debt"),
+        "disclosure_fails": fails("disclosure"),
+    }
+except Exception:
+    sys.exit(1)
+predicate = {
+    "record": {"schema": record["schema"], "record_sha256": digest},
+    "change": covered,
+    "gate": checked,
+    "generated_by": made_by,
+}
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump(predicate, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+' "$1" "$2"
+}
+
+# Succeed when this run can publish the review to the pull request's
+# Artifacts tab. A fork's pull_request token is read-only, and an event with
+# no pull request names no head commit to tie the report to; both get a
+# notice instead.
+artifact_wanted() {
+  local head_repo="${PR_HEAD_REPOSITORY:-}"
+  [ "$artifact_mode" = "true" ] || return 1
+  if [ -n "$head_repo" ] && [ "$head_repo" != "${PR_BASE_REPOSITORY:-}" ]; then
+    echo "::notice::Skipping the PR artifact for a fork because pull_request tokens are read-only."
+    return 1
+  fi
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request | pull_request_target | pull_request_review | pull_request_review_comment)
+      return 0
+      ;;
+  esac
+  echo "::notice::publish-pr-artifact is true, but a ${GITHUB_EVENT_NAME:-non-GitHub} run names no pull request head commit, so the review is not published to the Artifacts tab."
+  return 1
+}
+
+# Print the URL at the end of the first line in file $1 that starts with $2,
+# if it is an https URL.
+artifact_url() {
+  local line url
+  line="$(grep -m 1 "^$2" "$1" 2>/dev/null)"
+  url="${line##*: }"
+  case "$url" in
+    https://*) printf '%s' "$url" ;;
+  esac
+}
+
+# Report what review --pr-artifact did, from the stderr it wrote to $1, with
+# $2 the exit status of the review. Sets the pr-artifact-url and
+# pr-artifact-packet-url outputs for what it published. An artifact that was
+# not published is a warning or a notice and never changes the result.
+report_artifact() {
+  local url
+  url="$(artifact_url "$1" 'review: published the evidence packet to the Artifacts tab')"
+  if [ -n "$url" ]; then
+    emit pr-artifact-packet-url "$url"
+  fi
+  if grep -q '^review: could not publish the evidence packet to the Artifacts tab' "$1" 2>/dev/null; then
+    echo "::warning::The evidence packet was not published to the pull request's Artifacts tab."
+  fi
+  if grep -q '^review: published the review to the Artifacts tab' "$1" 2>/dev/null; then
+    url="$(artifact_url "$1" 'review: published the review to the Artifacts tab')"
+    if [ -n "$url" ]; then
+      emit pr-artifact-url "$url"
+    fi
+    return 0
+  fi
+  if grep -q '^review: did not publish the review to the Artifacts tab' "$1" 2>/dev/null; then
+    echo "::notice::The pull request's head moved on after this run started, so the review of the older commit was not published to the Artifacts tab. The run for the newer commit publishes its own."
+  elif [ "$2" -gt 1 ]; then
+    echo "::warning::The review ended in error, so it was not published to the pull request's Artifacts tab."
+  else
+    echo "::warning::The review was not published to the pull request's Artifacts tab. Pull request artifacts are in public preview: give the job pull-requests: write, or set publish-pr-artifact to false."
+  fi
+}
+
 # In a merge_group run with review-commits empty, set REVIEW_COMMITS to the
 # commits the merge group adds: base_sha..head_sha from the event payload,
 # when both commits are in the clone. $1 is "notice" to report a range that
@@ -272,7 +490,7 @@ merge_group_commits() {
   local range prefix=""
   [ -z "${REVIEW_COMMITS:-}" ] && [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] || return 0
   [ "${1:-}" = "notice" ] && prefix="::notice::"
-  range="$(python3 -c '
+  range="$(python3 -I -c '
 import json, re, sys
 try:
     group = json.load(open(sys.argv[1], encoding="utf-8"))["merge_group"]
@@ -649,6 +867,8 @@ check() {
   check_strict_mode
   check_ci_mode
   check_approvals_mode
+  check_artifact_mode
+  check_attest_mode
   check_fetch_mode
   merge_group_commits notice
   mkdir -p "$dir" || exit 2
@@ -720,7 +940,7 @@ check() {
 
   # The JSON run alone writes the gate files, so they hold the same review.
   # A run that exits 2 writes neither, so nothing is left from an earlier run.
-  rm -f "$review_junit" "$change_record"
+  rm -f "$review_junit" "$change_record" "$attest_predicate" "$attest_bundle"
   gate_args=(--junit "$review_junit" --change-record "$change_record")
   # --approvals needs --change-record, so only this run reads the approvals.
   if [ "$approvals_mode" = "true" ]; then
@@ -729,7 +949,34 @@ check() {
   status=0
   agent-strace --trace-dir "$trace_dir" review --format json "${args[@]}" \
     "${gate_args[@]}" > "$review_json" || status=$?
-  agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" > "$review_md" || true
+  if artifact_wanted; then
+    # The Markdown run publishes the same Markdown it writes to review.md.
+    artifact_log="$base_tmp/agent-trace-pr-artifact-$$.log"
+    rm -f "$artifact_log"
+    agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" \
+      --pr-artifact > "$review_md" 2> "$artifact_log" || true
+    if [ -s "$artifact_log" ]; then
+      cat "$artifact_log" >&2
+    fi
+    report_artifact "$artifact_log" "$status"
+    rm -f "$artifact_log"
+  else
+    agent-strace --trace-dir "$trace_dir" review --format markdown "${args[@]}" > "$review_md" || true
+  fi
+
+  # The Action's actions/attest step signs the record with this predicate.
+  # A predicate that cannot be written fails the step at the end, like a
+  # failed attestation, but changes neither review-result nor the comment.
+  attest_failed=false
+  if [ "$attest_mode" = "true" ] && [ ! -s "$change_record" ]; then
+    echo "::notice::review-attest is true, but the review wrote no change record, so nothing is attested."
+  elif [ -s "$change_record" ] && attest_wanted; then
+    if ! write_attest_predicate "$change_record" "$attest_predicate"; then
+      rm -f "$attest_predicate"
+      echo "::error::The change record could not be read or holds an unexpected value, so it is not attested."
+      attest_failed=true
+    fi
+  fi
 
   case "$status" in
     0) result=pass ;;
@@ -747,6 +994,9 @@ check() {
   fi
   if [ -s "$change_record" ]; then
     emit change-record-path "$change_record"
+    if [ -s "$attest_predicate" ]; then
+      emit attest-predicate-path "$attest_predicate"
+    fi
   fi
   if [ -s "$review_md" ]; then
     emit review-markdown-path "$review_md"
@@ -805,14 +1055,35 @@ check() {
   else
     emit passed false
   fi
+  if [ "$status" -eq 0 ] && [ "$attest_failed" = "true" ]; then
+    exit 2
+  fi
   exit "$status"
+}
+
+# Copy the Sigstore bundle actions/attest wrote next to the change record, so
+# the review artifact holds both and the record can be verified with
+# gh attestation verify --bundle after GitHub no longer serves the attestation.
+bundle() {
+  local source="${ATTEST_BUNDLE:-}"
+  if [ -z "$source" ] || [ ! -s "$source" ]; then
+    echo "::warning::actions/attest named no bundle file, so the review artifact has no change-record.sigstore.json."
+    return 0
+  fi
+  mkdir -p "$dir" || exit 2
+  if cp "$source" "$attest_bundle"; then
+    emit change-record-bundle-path "$attest_bundle"
+  else
+    echo "::warning::The attestation bundle could not be copied next to the change record."
+  fi
 }
 
 case "$mode" in
   prepare) prepare ;;
   check) check ;;
+  bundle) bundle ;;
   *)
-    echo "usage: pr-evidence.sh prepare|check" >&2
+    echo "usage: pr-evidence.sh prepare|check|bundle" >&2
     exit 2
     ;;
 esac

@@ -68,6 +68,12 @@ LOCAL_CHANGE = {
 }
 
 
+def _set_tickets(store: TraceStore, session_id: str, tickets: list) -> None:
+    meta = store.load_meta(session_id)
+    meta.tickets = tickets
+    store.update_meta(meta)
+
+
 def _suite(xml: str) -> tuple[ET.Element, ET.Element]:
     root = ET.fromstring(xml)
     return root, root.find("testsuite")
@@ -705,6 +711,36 @@ class TestChangeRecord(_Case):
         self.assertTrue(any("author-reported and unsigned" in line for line in limits))
         self.assertFalse(any("no source trace digest" in line for line in limits))
 
+    def test_tickets_of_the_sessions(self):
+        first, second = _good_session(self.store), _good_session(self.store, "second000001")
+        record = self.record(self.report(first, second))
+        self.assertEqual([s["tickets"] for s in record["agent_involvement"]["sessions"]], [[], []])
+        self.assertNotIn("tickets", record["evidence"]["request"]["facts"])
+        # meta.json can hold anything, so only the ID and the source are written.
+        _set_tickets(self.store, first, [
+            {"id": "PAY-1", "source": "env", "note": SECRET_PROMPT}, "PAY-9", {"id": 7},
+            {"id": "PAY-2", "source": ["prompt"]},
+        ])
+        _set_tickets(self.store, second, [
+            {"id": "pay-1", "source": "branch"}, {"id": "PAY-3", "source": "prompt"},
+        ])
+        record = self.record(self.report(first, second))
+        self.assertEqual([s["tickets"] for s in record["agent_involvement"]["sessions"]], [
+            [{"id": "PAY-1", "source": "env"}, {"id": "PAY-2", "source": None}],
+            [{"id": "pay-1", "source": "branch"}, {"id": "PAY-3", "source": "prompt"}],
+        ])
+        self.assertEqual(record["evidence"]["request"]["facts"]["tickets"], [
+            {"id": "PAY-1", "source": "env"}, {"id": "PAY-2", "source": None},
+            {"id": "PAY-3", "source": "prompt"},
+        ])
+        # Neither a review note nor a checkpoint holds the tickets of a session.
+        for link, note in (("entire_checkpoint", None), ("note", NoteEvidence(
+            "used", note={"sessions": [{"session_id": first}]}, match="head", commit=SHA,
+        ))):
+            with self.subTest(link=link):
+                [entry] = session_entries(self.report(first, link=link, note=note), self.store)
+                self.assertIsNone(entry["tickets"])
+
     def test_text_that_is_not_unicode_is_escaped(self):
         sid = _good_session(self.store)
         record = self.record(self.report(sid, branch="agent/\udcff"))
@@ -771,6 +807,65 @@ class TestReviewChangeRecordFlag(TestReviewJUnitFlag):
                 self.assertEqual(session["session_id"], sid)
                 self.assertIsNotNone(session["source_trace_sha256"])
                 self.assertTrue(os.path.exists(junit))
+
+    def commit(self, message, *argv):
+        # The user's own git settings, such as signing or hooks, must not matter.
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+             "commit", "-q", "--allow-empty", "-F", "-", *argv],
+            input=message, text=True, check=True, capture_output=True, env=env,
+        )
+
+    def test_tickets_in_the_commit_subjects(self):
+        subprocess.run(["git", "init", "-q", "--template="], check=True, capture_output=True)
+        for message in (
+            "PAY-1 before the range",
+            "PAY-2 first",
+            "Refund twice\n\nPAY-8 is only in the body",
+            "(REQ-4)\npay-3 PAY-14 goes on\n\nBody",
+            "PAY-3 last",
+        ):
+            self.commit(message)
+        sid = _good_session(self.store)
+        _set_tickets(self.store, sid, [{"id": "PAY-3", "source": "branch"}])
+        path = os.path.join(self.tmp.name, "change.json")
+
+        def tickets(*argv):
+            code, _, err = self.run_review("--change-record", path, *argv)
+            self.assertEqual((code, err), (0, ""))
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)["evidence"]["request"]["facts"].get("tickets")
+
+        branch = {"id": "PAY-3", "source": "branch"}
+        commits = ("--commits", "HEAD~4..HEAD")
+        self.assertEqual(tickets(*commits), [branch])
+        with open(".agent-strace.yaml", "w", encoding="utf-8") as handle:
+            handle.write("tickets:\n  patterns: ['^PAY-\\d+', 'REQ-\\d', '(?<=pay-3 )PAY-\\d+']\n")
+        self.assertEqual(tickets(), [branch])
+        self.assertEqual(tickets(*commits), [branch, *(
+            {"id": ticket, "source": "commit"} for ticket in ("PAY-2", "REQ-4", "PAY-14")
+        )])
+        # Without a linked session, the commits still name their tickets.
+        self.store = TraceStore(os.path.join(self.tmp.name, "empty"))
+        self.assertEqual([t["id"] for t in tickets(*commits)], ["PAY-2", "REQ-4", "PAY-14", "PAY-3"])
+
+    def test_the_subject_searched_for_tickets(self):
+        subprocess.run(["git", "init", "-q", "--template="], check=True, capture_output=True)
+        with open(".agent-strace.yaml", "w", encoding="utf-8") as handle:
+            handle.write("tickets:\n  patterns: ['PAY-\\d+']\n")
+        ids = [f"PAY-{number}" for number in range(10_000_000, 10_010_000)]
+        self.commit("Before the range")
+        # Like git: blank lines may come first, and a line of spaces ends it.
+        self.commit("\n \nPAY-1 refunds\n \t\nPAY-9 is only in the body", "--cleanup=verbatim")
+        # 1,000 characters hold 76 of the IDs and a part of the next one.
+        self.commit("Fix " + " ".join(ids))
+        path = os.path.join(self.tmp.name, "change.json")
+        code, _, err = self.run_review("--change-record", path, "--commits", "HEAD~2..HEAD")
+        self.assertEqual((code, err), (0, ""))
+        with open(path, encoding="utf-8") as handle:
+            tickets = json.load(handle)["evidence"]["request"]["facts"]["tickets"]
+        self.assertEqual([ticket["id"] for ticket in tickets], ["PAY-1", *ids[:76]])
 
     def test_a_failed_write_leaves_neither_file(self):
         _good_session(self.store)
@@ -1161,6 +1256,112 @@ class TestApprovals(_Case):
         self.assertEqual(approval["independent"], "no")
         self.assertEqual([(a["reviewer"], a["on_head"]) for a in approval["approvals"]],
                          [("author1", True), ("reviewer1", False)])
+
+    def bot_record(self, reviews, *session_ids, assignees=(), message="Change", bot="agent[bot]",
+                   committer=None):
+        bot = _user(bot, "Bot")
+        pull = {"user": bot, "head": {"sha": SHA}, "commits": 1, "assignees": assignees}
+        commit = {"author": bot, "committer": committer or bot, "commit": {"message": message}}
+        return self.record(_FakeGitHub(reviews, [commit], pull=pull), *session_ids)
+
+    def test_a_bot_pull_requests_assignees_are_not_independent(self):
+        reviews = [_review("alice")]
+        assignees = [_user("Bob"), _user("Alice")]
+        approval = self.bot_record(reviews, assignees=assignees)["approval"]
+        self.assertEqual(approval["independent"], "no")
+        self.assertEqual(approval["approvals"][0], {
+            "reviewer": "alice", "reviewer_type": "User", "commit_id": SHA, "on_head": True,
+            "is_author": False, "authored_commits": False, "matches_operator": False,
+            "is_assignee": True, "is_coauthor": False,
+        })
+        self.assertEqual(approval["author"], "agent[bot]")
+        outside = self.bot_record([*reviews, _review("carol")], assignees=assignees)
+        self.assertEqual(outside["approval"]["independent"], "yes")
+
+    def test_a_bot_pull_requests_coauthors_are_not_independent(self):
+        for identity, outside in (("Alice", "unknown"), ("Alice@example.org", "unknown"),
+                                  ("123+ALICE@users.noreply.github.com", "yes"),
+                                  ("alice@users.noreply.github.com", "yes")):
+            with self.subTest(identity):
+                message = ("Change\n\nCo-authored-by: Bob <bob@example.org>\n"
+                           f"co-Authored-By: Private Name <{identity}>")
+                record = self.bot_record([_review("alice")], message=message)
+                approval = record["approval"]
+                self.assertEqual(approval["independent"], "no")
+                self.assertTrue(approval["approvals"][0]["is_coauthor"])
+                self.assertFalse(approval["approvals"][0]["authored_commits"])
+                self.assertEqual(approval["commit_authors"], ["agent[bot]"])
+                self.assertNotIn("Private Name", json.dumps(record))
+                self.assertNotIn("@", json.dumps(record))
+                # Only a GitHub noreply address names an account, not a guess at one.
+                record = self.bot_record([_review("carol")], message=message)
+                self.assertEqual(record["approval"]["independent"], outside)
+
+    def test_an_agents_own_coauthor_trailer_does_not_name_who_asked(self):
+        helper = _user("helper[bot]", "Bot")
+        for message, bot in (
+            ("Co-Authored-By: Claude <noreply@anthropic.com>", "agent[bot]"),
+            ("Co-authored-by: Cursor Agent <cursoragent@cursor.com>", "agent[bot]"),
+            ("Co-authored-by: Copilot <198982749+Copilot@users.noreply.github.com>", "Copilot"),
+            ("Co-authored-by: agent <1+agent@users.noreply.github.com>", "agent[bot]"),
+            ("Co-authored-by: helper <2+helper@users.noreply.github.com>", "agent[bot]"),
+            ("Co-authored-by: agent[bot] <1+agent[bot]@users.noreply.github.com>", "agent[bot]"),
+        ):
+            with self.subTest(message):
+                record = self.bot_record([_review("alice")], message=f"Change\n\n{message}",
+                                         bot=bot, committer=helper)
+                self.assertEqual(record["approval"]["independent"], "unknown")
+        copilot = "Change\n\nCo-authored-by: Copilot <198982749+Copilot@users.noreply.github.com>"
+        for reviews, assignees in (([_review("alice")], [_user("Copilot", "Bot")]),
+                                   ([_review("alice"), _review("Copilot", kind="Bot")], ())):
+            with self.subTest(reviews=len(reviews)):
+                record = self.bot_record(reviews, assignees=assignees, message=copilot)
+                self.assertEqual(record["approval"]["independent"], "unknown")
+        record = self.bot_record(
+            [_review("carol")], committer=helper,
+            message="Change\n\nCo-authored-by: Claude <noreply@anthropic.com>\n"
+                    "Co-authored-by: Alice <3+alice@users.noreply.github.com>",
+        )
+        self.assertEqual(record["approval"]["independent"], "yes")
+
+    def test_a_bot_pull_requests_session_operator_names_who_asked(self):
+        for index, (driven_by, carol, bob) in enumerate((
+            ("bob", "yes", "no"), ("bob@example.org", "yes", "no"),
+            ("Bob Smith", "unknown", "unknown"),
+        )):
+            with self.subTest(driven_by):
+                sid = self.session(f"driven{index:04d}aa", driven_by)
+                record = self.bot_record([_review("carol")], sid)
+                self.assertEqual(record["approval"]["independent"], carol)
+                record = self.bot_record([_review("bob")], sid)
+                self.assertEqual(record["approval"]["independent"], bob)
+
+    def test_a_bot_pull_request_without_usable_authorship_is_unknown_only_for_yes(self):
+        for message in (None, "Change", "Change\n\nCo-authored-by: A <alice@example.org>\n\nBody",
+                        "Change\n\nCo-authored-by: Broken <bad address>",
+                        "Change\n\nCo-authored-by: Broken <alice@>"):
+            with self.subTest(message):
+                record = self.bot_record([_review("alice")], message=message,
+                                         assignees=[None, _user("bad login"), _user("ci", "Bot")])
+                self.assertEqual(record["approval"]["independent"], "unknown")
+                self.assertTrue(any("Co-authored-by" in line for line in record["limits"]))
+        for review, expected in ((_review("ci", kind="Bot"), "no"),
+                                 (_review("alice", commit=MERGE_SHA), "none")):
+            self.assertEqual(self.bot_record([review])["approval"]["independent"], expected)
+
+    def test_a_bot_pull_request_checks_both_sources_together(self):
+        record = self.bot_record([_review("alice"), _review("bob")],
+                                 assignees=[_user("alice")],
+                                 message="Change\n\nCo-authored-by: bob@example.org")
+        self.assertEqual(record["approval"]["independent"], "no")
+
+    def test_a_human_pull_request_ignores_assignees_and_coauthors(self):
+        pull = {"user": _user("bob"), "head": {"sha": SHA}, "assignees": [_user("alice")]}
+        commit = {**_commit(), "commit": {"message": "Change\n\nCo-authored-by: A <alice@ex.org>"}}
+        record = self.record(_FakeGitHub([_review("alice")], [commit], pull=pull))
+        self.assertEqual(record["approval"]["independent"], "yes")
+        self.assertNotIn("is_assignee", record["approval"]["approvals"][0])
+        self.assertNotIn("is_coauthor", record["approval"]["approvals"][0])
 
     def test_a_bot_approval_is_listed_but_not_independent(self):
         bot = _review("ci-app[bot]", kind="Bot")

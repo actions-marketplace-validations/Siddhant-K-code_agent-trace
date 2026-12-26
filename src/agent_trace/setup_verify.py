@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+from .codex_hook_trust import invalid_hook_field, saved_hook_status
 from .fileutil import split_lf_lines
 
 try:
@@ -25,9 +26,11 @@ _REDACTION_PREFIXES = {
     "AGENT_TRACE_NO_REDACT=1 ": "no-redact",
 }
 _MATCH_ALL = (None, "", "*", ".*")
-# Codex and Claude Code ignore matchers on these events.
-_IGNORED_MATCHER_EVENTS = ("Stop", "UserPromptSubmit")
+# PostModelRequest is Codex-only. Both providers ignore Stop and UserPromptSubmit matchers.
+_IGNORED_MATCHER_EVENTS = ("Stop", "UserPromptSubmit", "PostModelRequest")
 _AGENTTRACE_COMMAND = "agent-strace hook "
+# setup --global marks its hooks with this argument; verification compares them as unmarked.
+_USER_SCOPE_COMMAND = "agent-strace hook --scope user "
 _CLAUDE_TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 _CLAUDE_SETUP_HINT = "Run agent-strace setup --cli claude and add the printed hooks to that file."
 # Codex applies [features] keys in sorted order, so "hooks" wins over its
@@ -234,15 +237,15 @@ class _FeatureFlagReader:
         return ValueError(f"{message} (line {line})")
 
 
-def _read_hooks_feature_flags(text: str) -> dict[str, object]:
-    """Return hooks flags set in the top-level [features] table, as found."""
+def _read_hooks_config(text: str) -> tuple[dict, dict | None]:
+    """Read the feature flags and saved user hook state from the same snapshot."""
     if _tomllib is None:
-        flags = _FeatureFlagReader(text).read()
-        return {key: flags[key] for key in _HOOKS_FEATURE_KEYS if key in flags}
-    features = _tomllib.loads(text).get("features")
-    if not isinstance(features, dict):
-        return {}
-    return {key: features[key] for key in _HOOKS_FEATURE_KEYS if key in features}
+        return _FeatureFlagReader(text).read(), None
+    data = _tomllib.loads(text)
+    features = data.get("features")
+    hooks = data.get("hooks", {})
+    state = hooks.get("state", {}) if isinstance(hooks, dict) else None
+    return (features if isinstance(features, dict) else {}, state if isinstance(state, dict) else None)
 
 
 def _read_codex_plugin_config(text: str) -> tuple[bool, dict[str, bool | None]]:
@@ -281,20 +284,29 @@ def check_codex_hooks_feature(config_path: Path) -> tuple[list[str], str]:
     file or unset key passes. Only the top-level [features] table is read;
     profiles, -c overrides, and project, system, or managed layers are not.
     """
+    problems, summary, _ = _check_codex_config(config_path)
+    return problems, summary
+
+
+def _check_codex_config(config_path: Path) -> tuple[list[str], str, dict | None]:
     try:
         text = config_path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
-        return [], "not found; hooks enabled by default"
+        return [], "not found; hooks enabled by default", {}
     except (OSError, UnicodeError) as exc:
-        return [f"Cannot read Codex config {config_path}: {exc}"], ""
+        return [f"Cannot read Codex config {config_path}: {exc}"], "", None
     try:
-        flags = _read_hooks_feature_flags(text)
+        flags, state = _read_hooks_config(text)
     except ValueError as exc:  # Includes tomllib.TOMLDecodeError.
         return [
             f"Cannot parse Codex config {config_path} as TOML: {exc}. "
             "Codex rejects invalid config files; fix the syntax and run this check again."
-        ], ""
+        ], "", None
+    problems, summary = _check_hooks_flags(config_path, flags)
+    return problems, summary, state
 
+
+def _check_hooks_flags(config_path: Path, flags: dict) -> tuple[list[str], str]:
     invalid = [key for key in _HOOKS_FEATURE_KEYS if key in flags and not isinstance(flags[key], bool)]
     if invalid:
         return [
@@ -319,10 +331,12 @@ def check_codex_hooks_feature(config_path: Path) -> tuple[list[str], str]:
 
 def _command_and_mode(command: str) -> tuple[str, str]:
     """Normalize installed redaction flags without hiding the event action."""
-    for prefix, mode in _REDACTION_PREFIXES.items():
+    mode = "default"
+    for prefix, prefix_mode in _REDACTION_PREFIXES.items():
         if command.startswith(prefix):
-            return command[len(prefix):], mode
-    return command, "default"
+            command, mode = command[len(prefix):], prefix_mode
+            break
+    return command.replace(_USER_SCOPE_COMMAND, _AGENTTRACE_COMMAND, 1), mode
 
 
 def _matcher_matches(event: str, actual: object, expected: object) -> bool:
@@ -349,15 +363,15 @@ def _expected_commands(expected: dict) -> dict[str, dict[str, dict]]:
     return by_event
 
 
-def _agenttrace_handlers(groups: list) -> Iterator[tuple[object, dict, str]]:
-    """Yield (matcher, handler, command) for each agent-trace handler of one event."""
-    for group in groups:
+def _agenttrace_handlers(groups: list) -> Iterator[tuple[int, int, dict, dict]]:
+    """Preserve group and handler positions, which Codex uses for hook trust."""
+    for group_index, group in enumerate(groups):
         if not isinstance(group, dict):
             continue
         entries = group.get("hooks")
         if not isinstance(entries, list):
             continue
-        for entry in entries:
+        for handler_index, entry in enumerate(entries):
             if not isinstance(entry, dict):
                 continue
             command = entry.get("command")
@@ -365,7 +379,7 @@ def _agenttrace_handlers(groups: list) -> Iterator[tuple[object, dict, str]]:
                 continue
             # Other commands are unrelated user hooks: allowed without modification.
             if _AGENTTRACE_COMMAND in _command_and_mode(command)[0]:
-                yield group.get("matcher"), entry, command
+                yield group_index, handler_index, group, entry
 
 
 def _describe_matcher(matcher: object) -> str:
@@ -379,10 +393,10 @@ def _check_agenttrace_hooks(
     expected: dict,
     provider: str,
     handler_problem: Callable[[str, dict], str | None] | None = None,
-) -> tuple[list[str], set[str]]:
+) -> tuple[list[str], set[str], set[str]]:
     """Check that each expected agent-trace hook is installed once with the right fields.
 
-    Returns (problems, redaction modes of the valid hooks). handler_problem
+    Returns (problems, redaction modes of the valid hooks, events missing a command). handler_problem
     reports provider-specific handler fields that stop a hook from running.
     """
     expected_by_event = _expected_commands(expected)
@@ -397,7 +411,8 @@ def _check_agenttrace_hooks(
             if event in expected_by_event:
                 problems.append(f"{event}: hooks must be a list.")
             continue
-        for matcher, entry, command in _agenttrace_handlers(groups):
+        for _, _, group, entry in _agenttrace_handlers(groups):
+            matcher, command = group.get("matcher"), entry["command"]
             canonical, mode = _command_and_mode(command)
             key = (event, canonical)
             if key in seen:
@@ -436,9 +451,11 @@ def _check_agenttrace_hooks(
             if valid:
                 modes.add(mode)
 
+    missing: set[str] = set()
     for event, commands in expected_by_event.items():
         for command in commands:
             if (event, command) not in seen:
+                missing.add(event)
                 problems.append(
                     f"{event}: missing {json.dumps({'type': commands[command]['type'], 'command': command})}."
                 )
@@ -449,7 +466,7 @@ def _check_agenttrace_hooks(
             + ", ".join(sorted(modes))
             + ". Install one mode consistently."
         )
-    return problems, modes
+    return problems, modes, missing
 
 
 def _check_executable(version: str, provider: str) -> tuple[list[str], str | None]:
@@ -632,6 +649,58 @@ def _has_agenttrace_hooks(hooks: object) -> bool:
     )
 
 
+def _has_agenttrace_cursor_hooks(data: object) -> bool:
+    """True when a Cursor-format hooks.json (flat entries per event) runs agent-strace."""
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and isinstance(entry.get("command"), str)
+        and _AGENTTRACE_COMMAND in _command_and_mode(entry["command"])[0]
+        for entries in hooks.values()
+        if isinstance(entries, list)
+        for entry in entries
+    )
+
+
+def _files_matching(paths: list[Path], matches: Callable[[object], bool]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for path in paths:
+        try:
+            key = path.resolve()
+        except (OSError, RuntimeError):
+            key = path
+        # The project and user paths are one file when run from the home directory.
+        if key in seen:
+            continue
+        seen.add(key)
+        if matches(_load_json(path)):
+            found.append(path)
+    return found
+
+
+def grok_build_claude_hook_files(project: Path, home: Path) -> list[Path]:
+    """Claude Code settings files with agent-trace hooks that Grok Build also runs."""
+    return _files_matching(
+        [
+            project / ".claude" / "settings.local.json",
+            project / ".claude" / "settings.json",
+            home / ".claude" / "settings.json",
+        ],
+        lambda data: isinstance(data, dict) and _has_agenttrace_hooks(data.get("hooks")),
+    )
+
+
+def grok_build_cursor_hook_files(project: Path, home: Path) -> list[Path]:
+    """Cursor hooks files with agent-trace hooks that Grok Build runs."""
+    return _files_matching(
+        [project / ".cursor" / "hooks.json", home / ".cursor" / "hooks.json"],
+        _has_agenttrace_cursor_hooks,
+    )
+
+
 def _only_agenttrace_hooks(data: object) -> bool:
     """True when a hooks file holds agent-trace hooks and nothing else."""
     if not isinstance(data, dict) or set(data) != {"hooks"}:
@@ -749,17 +818,17 @@ def verify_codex_setup(
 ) -> tuple[bool, list[str]]:
     """Verify the correct event, command, and type exactly once, without writes.
 
-    Only installed agent-trace entries are inspected; arbitrary user hooks and
-    documented Codex fields on handlers remain valid. When config_path is
+    Check the file structure before comparing agent-trace commands. A malformed
+    sibling hook can prevent Codex from loading the file. When config_path is
     given, its [features] table must not disable Codex hooks. When plugins
     holds enabled agent-trace Codex plugins (see find_codex_plugins), the hooks
     of the first one are checked instead of hooks_path, and warnings gets a
     note for each other copy of the agent-trace hooks that Codex also runs.
     """
     problems: list[str] = []
-    feature_summary = None
+    feature_summary = state = None
     if config_path is not None:
-        problems, feature_summary = check_codex_hooks_feature(config_path)
+        problems, feature_summary, state = _check_codex_config(config_path)
     if plugins:
         hooks = plugins[0].hooks
         if warnings is not None:
@@ -778,18 +847,33 @@ def verify_codex_setup(
             problems.append(f"Cannot read valid Codex hooks JSON at {hooks_path}: {exc}")
             return False, problems
 
-        hooks = installed.get("hooks") if isinstance(installed, dict) else None
-        if not isinstance(hooks, dict):
-            problems.append(f"Invalid Codex hooks structure in {hooks_path}: missing hooks object.")
+        hooks = _codex_hooks_map(installed)
+        if hooks is None or "hooks" not in installed:
+            problems.append(
+                f"Invalid Codex hooks structure in {hooks_path}. Expected a hooks object "
+                "and only an optional description string."
+            )
             return False, problems
 
-    hook_problems, modes = _check_agenttrace_hooks(hooks, expected, "Codex")
+    invalid = invalid_hook_field(hooks)
+    if invalid:
+        problems.append(
+            f"Invalid Codex hook field at hooks.{invalid}. Codex can skip the whole file. "
+            "Correct the field and run verification again."
+        )
+        return False, problems
+
+    hook_problems, modes, missing = _check_agenttrace_hooks(hooks, expected, "Codex")
     executable_problems, executable = _check_executable(version, "Codex")
     problems += hook_problems + executable_problems
 
-    if not problems and details is not None:
+    if details is not None:
+        details["missing_events"] = missing
+    # Codex setup generates one handler per event. For an older installation
+    # with only missing events, report the valid subset without passing setup.
+    if details is not None and len(problems) == len(missing):
         details.update(
-            event_count=len(expected["hooks"]),
+            event_count=len(expected["hooks"]) - len(missing),
             event_total=len(expected["hooks"]),
             redaction=next(iter(modes), "default"),
             executable=executable,
@@ -797,6 +881,18 @@ def verify_codex_setup(
         )
         if feature_summary is not None:
             details["hooks_feature"] = feature_summary
+        if not plugins and state is not None:
+            # Codex canonicalizes an explicit CODEX_HOME, but keeps the
+            # default ~/.codex path and the hooks.json filename as written.
+            path = hooks_path
+            if os.environ.get("CODEX_HOME"):
+                path = Path(os.path.realpath(path.parent)) / path.name
+            details["hook_trust"] = {
+                event: saved_hook_status(state, path, event, i, j, group, entry)
+                for event in expected["hooks"]
+                if event not in missing
+                for i, j, group, entry in _agenttrace_handlers(hooks[event])
+            }
     return not problems, problems
 
 
@@ -894,7 +990,7 @@ def _agenttrace_handlers_by_event(hooks: dict) -> dict[str, list[dict]]:
     found: dict[str, list[dict]] = {}
     for event, groups in hooks.items():
         if isinstance(groups, list):
-            handlers = [entry for _, entry, _ in _agenttrace_handlers(groups)]
+            handlers = [entry for _, _, _, entry in _agenttrace_handlers(groups)]
             if handlers:
                 found[event] = handlers
     return found
@@ -902,21 +998,32 @@ def _agenttrace_handlers_by_event(hooks: dict) -> dict[str, list[dict]]:
 
 def _claude_extra_hooks(
     path: Path, scope: str, settings: dict, user_handlers: dict[str, list[dict]]
-) -> tuple[int, str | None]:
-    """Return (agent-trace handler count, problem) for a file other than user settings.
+) -> tuple[int, str | None, bool]:
+    """Return (agent-trace handler count, problem, global steps aside) for a file other than user settings.
 
     Claude Code runs a handler defined in several settings files once, so
-    only exact copies of the user settings handlers are safe.
+    only exact copies of the user settings handlers are safe. The exception is
+    user hooks from setup --global: they step aside in a repository whose
+    project or local settings have agent-trace hooks.
     """
     handlers = _agenttrace_handlers_by_event(settings.get("hooks", {}))
+    global_events = set()
+    if scope != "managed":
+        global_events = {
+            event
+            for event, entries in user_handlers.items()
+            if all(_USER_SCOPE_COMMAND in entry["command"] for entry in entries)
+        }
     differing = sorted(
         event
         for event, entries in handlers.items()
-        if any(entry not in user_handlers.get(event, []) for entry in entries)
+        if event not in global_events
+        and any(entry not in user_handlers.get(event, []) for entry in entries)
     )
     count = sum(len(entries) for entries in handlers.values())
+    steps_aside = any(event in global_events for event in handlers)
     if not differing:
-        return count, None
+        return count, None, steps_aside
     fix = (
         "Ask your administrator to remove them, or make your user settings hooks identical."
         if scope == "managed"
@@ -927,7 +1034,7 @@ def _claude_extra_hooks(
         f"{', '.join(differing)} that are not exact copies of the user settings hooks. "
         "Claude Code merges hooks from all settings files and runs only identical "
         f"handlers once, so these can record events twice or with another redaction mode. {fix}"
-    )
+    ), steps_aside
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -969,7 +1076,7 @@ def verify_claude_setup(
                 f"No agent-trace hooks in Claude Code user settings {settings_path}. {_CLAUDE_SETUP_HINT}"
             )
         else:
-            hook_problems, modes = _check_agenttrace_hooks(
+            hook_problems, modes, _ = _check_agenttrace_hooks(
                 user["hooks"], expected, "Claude Code", _claude_handler_problem
             )
             problems += hook_problems
@@ -994,9 +1101,13 @@ def verify_claude_setup(
                 continue
             files.append((scope, path, settings))
             notes.append("found")
-            count, problem = _claude_extra_hooks(path, scope, settings, user_handlers)
+            count, problem, steps_aside = _claude_extra_hooks(path, scope, settings, user_handlers)
             if problem:
                 problems.append(problem)
+            elif steps_aside:
+                notes.append(
+                    f"{count} agent-trace hooks; the global user hooks step aside in this repository"
+                )
             elif count:
                 notes.append(f"{count} agent-trace hooks identical to user settings")
 
@@ -1016,7 +1127,7 @@ def verify_claude_setup(
             managed_notes.append("no managed settings files")
         copies = 0
         for path, settings in read:
-            count, problem = _claude_extra_hooks(path, "managed", settings, user_handlers)
+            count, problem, _ = _claude_extra_hooks(path, "managed", settings, user_handlers)
             copies += count
             if problem:
                 problems.append(problem)

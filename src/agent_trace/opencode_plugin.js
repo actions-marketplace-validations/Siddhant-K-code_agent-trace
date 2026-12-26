@@ -4,6 +4,7 @@
 //
 // - Sends each session's prompts, tool calls, tool results and final reply to `agent-strace hook --provider opencode`,
 //   which writes them to <session directory>/.agent-traces/.
+// - Sends each model step's model, token counts and cost, so reviews and evidence packets can price the session.
 // - Ends the recorded session when an OpenCode run ends (succeeded, failed, interrupted, deleted or archived). The
 //   next prompt or tool call in that session resumes it.
 // - Records a subagent's child session on its own and links it to the parent session's trace.
@@ -23,6 +24,8 @@ const PROVIDER = "opencode"
 // Filled in by `agent-strace setup`: the agent-strace it found, and the redaction setting it was given.
 const SETUP_BIN = /* agent-strace:bin */ ""
 const SETUP_ENV = /* agent-strace:env */ {}
+// ["--scope", "user"] when written by `agent-strace setup --global`.
+const SETUP_HOOK_ARGS = /* agent-strace:hook-args */ []
 const HOOK_TIMEOUT_MS = 15_000
 const REVIEW_TIMEOUT_MS = 120_000
 const OUTPUT_LIMIT = 200_000
@@ -45,6 +48,12 @@ const RUN_ENDS = {
   "session.deleted": () => ({ reason: "deleted", stop_reason: "deleted", reply: false }),
   "session.archived": () => ({ reason: "archived", stop_reason: "archived", reply: false }),
 }
+
+// OpenCode events for one model step: its start names the model, its end or failure has the tokens and cost.
+const STEP_STARTED = "session.step.started"
+const STEP_ENDS = ["session.step.ended", "session.step.failed"]
+// Steps whose start was seen and whose end was not, at most this many.
+const STEP_LIMIT = 1_000
 
 function removeQuietly(path) {
   try {
@@ -162,6 +171,13 @@ function errorText(error) {
   return error.message ?? String(error)
 }
 
+// A failed step's error without the provider's response body, which can hold anything the endpoint returned.
+function stepError(error) {
+  if (!error || typeof error !== "object") return undefined
+  const { type, message, status } = error
+  return { type, message, status }
+}
+
 export default {
   id: "agent-trace",
   async setup(ctx) {
@@ -201,7 +217,7 @@ export default {
     }
 
     const hook = async (event, payload) => {
-      const { code, stderr } = await run(["hook", "--provider", PROVIDER, event], {
+      const { code, stderr } = await run(["hook", ...SETUP_HOOK_ARGS, "--provider", PROVIDER, event], {
         cwd: payload.cwd,
         input: JSON.stringify(payload),
       })
@@ -307,9 +323,39 @@ export default {
       })
     }
 
+    // assistantMessageID -> the model of a step that has started and not ended.
+    const stepModels = new Map()
+
+    // One model step, sent when it ends: only into an open run of this location's session, in the session's
+    // queue order, so it never reopens a run or lands after the run's session-end.
+    const onStep = (event, sessionID) => {
+      const data = event.data
+      const id = data.assistantMessageID
+      if (event.type === STEP_STARTED) {
+        if (!id) return
+        if (stepModels.size >= STEP_LIMIT) stepModels.delete(stepModels.keys().next().value)
+        stepModels.set(id, snapshot(data.model))
+        return
+      }
+      const model = stepModels.get(id)
+      stepModels.delete(id)
+      recordIfOpen(sessionID, "post-model-request", {
+        message_id: id ?? "",
+        model: model ?? {},
+        finish: data.finish ?? "",
+        tokens: snapshot(data.tokens),
+        cost: data.cost,
+        error: event.type === "session.step.failed" ? stepError(data.error) : undefined,
+      })
+    }
+
     const onEvent = (event) => {
       const sessionID = event?.data?.sessionID
       if (!sessionID) return
+      if (event.type === STEP_STARTED || STEP_ENDS.includes(event.type)) {
+        onStep(event, sessionID)
+        return
+      }
       if (event.type === "session.execution.started") {
         // Opens runs with no prompt, such as one that delivers a background subagent's result. Only this
         // location's sessions: another location's plugin instance records its own.
@@ -328,7 +374,7 @@ export default {
       while (!controller.signal.aborted) {
         try {
           for await (const event of ctx.event.subscribe({
-            types: ["session.execution.started", ...Object.keys(RUN_ENDS)],
+            types: ["session.execution.started", ...Object.keys(RUN_ENDS), STEP_STARTED, ...STEP_ENDS],
             signal: controller.signal,
           })) {
             onEvent(event)

@@ -42,6 +42,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -51,8 +52,22 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from .capture_settings import (
+    TOOL_ERROR_CHARS,
+    TOOL_OUTPUT_CHARS,
+    ToolOutputLimits,
+    load_tool_output_limits,
+)
+from .event_data import app_generated_prompt
 from .failures import is_failed_response
 from .fileutil import split_lf_lines
+from .global_scope import (
+    DEDUPE_FILE,
+    USER_SCOPE,
+    claim_duplicate,
+    note_project_event,
+    user_scope_skip_reason,
+)
 from .models import (
     EventType,
     SessionMeta,
@@ -63,9 +78,11 @@ from .models import (
 )
 from .pairing import hook_call_timestamp, link_response, match_hook_tool_call
 from .read_context import (
+    OUTPUT_CHARS_KEY,
+    OUTPUT_SHA256_KEY,
     extract_read_metadata,
-    pop_tool_result_read_sha256,
-    restore_tool_result_read_sha256,
+    pop_content_digests,
+    restore_content_digests,
 )
 from .redact import redact_data, redact_data_with_status, redaction_enabled
 from .store import (
@@ -117,6 +134,7 @@ _METADATA_KEYS = frozenset({
     "model",
     "permission_mode",
     "redaction",
+    "hook_config",
     CAPTURE_MODE_KEY,
     "tool_name",
     "tool_use_id",
@@ -257,6 +275,212 @@ def _payload_store_dir(input_data: dict) -> str | None:
     return str(Path(cwd) / ".agent-traces")
 
 
+# Cursor app hooks, checked against Cursor 3.15.6. Every payload carries
+# cursor_version and the open folders in workspace_roots. The top-level cwd of
+# a shell or tool hook is the command's directory, not the workspace.
+_CURSOR_HOOK_STEPS = frozenset({
+    "beforeShellExecution", "beforeMCPExecution", "afterShellExecution",
+    "afterMCPExecution", "beforeReadFile", "afterFileEdit",
+    "beforeTabFileRead", "afterTabFileEdit", "stop", "beforeSubmitPrompt",
+    "afterAgentResponse", "afterAgentThought", "sessionStart", "sessionEnd",
+    "preCompact", "subagentStart", "subagentStop", "preToolUse",
+    "postToolUse", "postToolUseFailure", "workspaceOpen",
+})
+# Python and JavaScript regexes differ, so only matchers made of these
+# characters are compared; anything else leaves the hooks file unknown.
+_CURSOR_PLAIN_MATCHER = re.compile(r"[A-Za-z0-9_|.*^$:/ -]*")
+_AGENT_STRACE_HOOK = "agent-strace hook "
+
+
+def _is_cursor_app_payload(data: Mapping[str, Any]) -> bool:
+    return (
+        "cursor_version" in data
+        and isinstance(data.get("hook_event_name"), str)
+        and isinstance(data.get("workspace_roots"), list)
+    )
+
+
+def _cursor_root_path(value: str) -> str:
+    """Turn a workspace_roots entry, a URI path such as /c:/repo, into a path."""
+    if re.match(r"/[A-Za-z]:(?:/|$)", value):
+        return value[1:]
+    return value
+
+
+def _resolved(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _resolved_cwd() -> Path | None:
+    try:
+        return Path.cwd().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _cursor_workspace_root(data: Mapping[str, Any]) -> Path | None:
+    """Return the open folder a Cursor hook belongs to.
+
+    That is the folder holding the hook process, since Cursor runs project
+    hooks from the project root, else the first folder, as CURSOR_PROJECT_DIR.
+    """
+    roots = []
+    for value in data.get("workspace_roots") or ():
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            root = Path(_cursor_root_path(value))
+            if root.is_absolute() and root.is_dir():
+                roots.append(root)
+        except (OSError, ValueError):
+            continue
+    if not roots:
+        return None
+    here = _resolved_cwd()
+    if here is not None:
+        for root in roots:
+            resolved = _resolved(root)
+            if resolved is not None and (here == resolved or resolved in here.parents):
+                return root
+    return roots[0]
+
+
+def _cursor_hook_script_valid(script: Any) -> bool:
+    if not isinstance(script, dict):
+        return False
+    kind = script.get("type", "command")
+    if kind == "command":
+        if not isinstance(script.get("command"), str):
+            return False
+    elif kind == "prompt":
+        prompt = script.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return False
+        model = script.get("model", "unset")
+        if not isinstance(model, str) or not model.strip():
+            return False
+    else:
+        return False
+    if "matcher" in script:
+        matcher = script["matcher"]
+        if not isinstance(matcher, str) or not _CURSOR_PLAIN_MATCHER.fullmatch(matcher):
+            return False
+        if matcher not in ("", "*"):
+            try:
+                re.compile(matcher)
+            except re.error:
+                return False
+    if "timeout" in script:
+        timeout = script["timeout"]
+        if not isinstance(timeout, float) or not timeout > 0:
+            return False
+    if "loop_limit" in script:
+        limit = script["loop_limit"]
+        if limit is not None and not (isinstance(limit, float) and limit.is_integer() and limit > 0):
+            return False
+    return "failClosed" not in script or isinstance(script["failClosed"], bool)
+
+
+def _cursor_hooks_valid(config: Any) -> bool:
+    """Mirror Cursor's hooks.json checks; one error makes it skip the file."""
+    if not isinstance(config, dict):
+        return False
+    version = config.get("version")
+    if not (isinstance(version, float) and version.is_integer() and version >= 1):
+        return False
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    return all(
+        step in _CURSOR_HOOK_STEPS
+        and isinstance(scripts, list)
+        and all(_cursor_hook_script_valid(script) for script in scripts)
+        for step, scripts in hooks.items()
+    )
+
+
+def _reject_json_constant(name: str) -> None:
+    raise ValueError(f"not JSON: {name}")
+
+
+def _cursor_hook_entries(path: Path) -> dict[str, list[dict]] | None:
+    """Return the agent-strace command entries in a Cursor hooks file, by step.
+
+    {} when the file does not exist. None when Cursor might read it
+    differently: unreadable, not plain JSON (Cursor allows comments), or
+    failing a check that makes Cursor skip the whole file.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    try:
+        # JavaScript numbers are floats: parse them the same way.
+        config = json.loads(text, parse_int=float, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not _cursor_hooks_valid(config):
+        return None
+    entries: dict[str, list[dict]] = {}
+    for step, scripts in config["hooks"].items():
+        ours = [
+            script for script in scripts
+            if script.get("type", "command") == "command"
+            and _AGENT_STRACE_HOOK in script["command"]
+        ]
+        if ours:
+            entries[step] = ours
+    return entries
+
+
+def _cursor_hook_copy(data: Mapping[str, Any], provider: str) -> str | None:
+    """Tell which copy of a doubly installed Cursor hook this process is.
+
+    Cursor runs ~/.cursor/hooks.json from ~/.cursor, and a trusted project's
+    .cursor/hooks.json from the project root, side by side, and does not
+    merge identical entries. Returns "skip" for the project copy when the user
+    file has every agent-strace entry the project file has, "legacy" for the
+    user copy when the project copy will also record, and None otherwise.
+    """
+    if provider != "cursor" or not _is_cursor_app_payload(data):
+        return None
+    root = _cursor_workspace_root(data)
+    here = _resolved_cwd()
+    if root is None or here is None:
+        return None
+    try:
+        user_dir = (Path.home() / ".cursor").resolve()
+    except (OSError, RuntimeError):
+        return None
+    if here == user_dir:
+        copy = "user"
+    elif here == _resolved(root):
+        copy = "project"
+    else:
+        return None
+    project = _cursor_hook_entries(root / ".cursor" / "hooks.json")
+    if project == {}:
+        return None
+    user = _cursor_hook_entries(user_dir / "hooks.json")
+    covered = (
+        user is not None
+        and project is not None
+        and all(
+            entry in user.get(step, ())
+            for step, entries in project.items()
+            for entry in entries
+        )
+    )
+    if copy == "project":
+        return "skip" if covered else None
+    return None if covered else "legacy"
+
+
 def _get_store() -> TraceStore:
     return TraceStore(_get_store_dir(), redact=True if _HOOK_METADATA_ONLY.get() else None)
 
@@ -281,10 +505,10 @@ def _write_event(store: TraceStore, session_id: str, event: TraceEvent) -> None:
     endpoint = _get_remote_endpoint()
     if endpoint:
         if redaction_enabled() or metadata_only:
-            clean_data, saved_sha256 = pop_tool_result_read_sha256(event.event_type, event.data)
+            clean_data, saved_digests = pop_content_digests(event.event_type, event.data)
             redacted_data, changed = redact_data_with_status(clean_data)
             if changed:
-                event.data = restore_tool_result_read_sha256(redacted_data, saved_sha256)
+                event.data = restore_content_digests(redacted_data, saved_digests)
                 if not event.redacted:
                     sys.stderr.write("agent-strace: redacted secrets from trace event\n")
                 event.redacted = True
@@ -312,6 +536,18 @@ def _redaction_mode(store: TraceStore) -> str:
     else:
         enabled = store.redact
     return REDACTION_ON if enabled else REDACTION_OFF
+
+
+def _add_hook_config(event_data: dict, input_data: dict, provider: str) -> None:
+    """Add the hook settings the session starts with to its ``session_start`` data."""
+    # Imported here: only a session start needs it.
+    from .hook_config import HOOK_CONFIG_KEY, hook_config
+
+    try:
+        event_data[HOOK_CONFIG_KEY] = hook_config(provider, _payload_cwd(input_data))
+    except Exception as exc:
+        # The session start matters more than this field.
+        sys.stderr.write(f"agent-strace: hook config not recorded: {exc}\n")
 
 
 def _write_session_meta(meta: SessionMeta) -> None:
@@ -374,16 +610,17 @@ def _ensure_session_meta(
         if store._meta_exists(session_id):
             return
         from .attribution import collect_attribution
+        from .tickets import start_tickets
 
         agent_name = _PROVIDER_AGENT.get(provider, "agent-cli")
+        attr = collect_attribution(cwd=_payload_cwd(input_data), hook_provider=provider)
         meta = SessionMeta(
             session_id=session_id,
             agent_name=agent_name,
             command=f"{agent_name} ({IMPLICIT_SESSION_SOURCE})",
-            attribution=collect_attribution(
-                cwd=_payload_cwd(input_data), hook_provider=provider
-            ).to_dict(),
+            attribution=attr.to_dict(),
             conversation_id=_native_conversation_id(input_data, session_id),
+            tickets=start_tickets(attr.working_dir, attr.git_branch),
         )
         if store.create_session(meta, if_missing=True) is not None:
             _write_session_meta(meta)
@@ -448,11 +685,19 @@ def _pending_calls_path(provider: str = "claude", state_dir: Path | None = None)
     return (_get_state_dir() if state_dir is None else state_dir) / name
 
 
-def _read_active_session(provider: str = "claude") -> str | None:
-    path = _active_session_path(provider)
-    if path.exists():
+def _read_marker(path: Path) -> str | None:
+    """Return the session ID in a marker, or None when there is no marker.
+
+    Another hook process can remove the file at any moment.
+    """
+    try:
         return path.read_text().strip()
-    return None
+    except FileNotFoundError:
+        return None
+
+
+def _read_active_session(provider: str = "claude") -> str | None:
+    return _read_marker(_active_session_path(provider)) or None
 
 
 def _run_start_path(session_id: str) -> Path:
@@ -532,10 +777,10 @@ def _write_active_session(session_id: str, provider: str = "claude") -> None:
 
 def _clear_active_session(provider: str = "claude") -> None:
     path = _active_session_path(provider)
-    session_id = ""
-    if path.exists():
-        session_id = path.read_text().strip()
-        path.unlink()
+    session_id = _read_marker(path)
+    # A marker that was missing can be there by now, from a new session.
+    if session_id is not None:
+        path.unlink(missing_ok=True)
 
     canonical = _canonical_active_session_path()
     if path == canonical:
@@ -544,15 +789,15 @@ def _clear_active_session(provider: str = "claude") -> None:
         # fallback so stale state cannot survive the completed session.
         if session_id:
             for scoped in canonical.parent.glob(".active-session.*"):
-                if scoped.read_text().strip() == session_id:
-                    scoped.unlink()
+                if _read_marker(scoped) == session_id:
+                    scoped.unlink(missing_ok=True)
         return
 
     if not session_id:
         raw = os.environ.get(_provider_env(provider), "")
         session_id = raw[:16]
-    if canonical.exists() and canonical.read_text().strip() == session_id:
-        canonical.unlink()
+    if canonical.exists() and _read_marker(canonical) == session_id:
+        canonical.unlink(missing_ok=True)
 
 
 def _read_pending_calls(provider: str = "claude", path: Path | None = None) -> dict:
@@ -672,6 +917,8 @@ def _failure_text(error: object) -> object:
 def _normalise_payload(input_data: dict, provider: str, event: str) -> dict:
     """Map provider-specific hook payloads to the Claude-shaped fields."""
     data = dict(input_data)
+    if provider == "opencode" and event == "post-model-request":
+        return _opencode_model_request(data)
     if provider not in ("codex", "gemini", "cursor", "copilot"):
         # Claude Code's PostToolUseFailure sends its text in error, with no
         # tool_response. The OpenCode plugin sends the same shape.
@@ -684,6 +931,11 @@ def _normalise_payload(input_data: dict, provider: str, event: str) -> dict:
         ):
             data["tool_output"] = _failure_text(data["error"])
         return data
+
+    if provider == "cursor" and _is_cursor_app_payload(data):
+        root = _cursor_workspace_root(data)
+        if root is not None:
+            data["cwd"] = str(root)
 
     data.setdefault(
         "session_id",
@@ -766,6 +1018,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     # Imported here: every hook process loads this module, few start sessions.
     from .attribution import collect_attribution
     from .evidence_health import is_continuation_source
+    from .tickets import merge_tickets, start_tickets
 
     store = _get_store()
     redact = _should_redact()
@@ -777,6 +1030,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         agent_name=agent_name,
         command=f"{agent_name} ({input_data.get('source', 'startup')})",
         attribution=attr.to_dict(),
+        tickets=start_tickets(attr.working_dir, attr.git_branch),
     )
     # Use Claude Code's session ID as part of our session ID for correlation
     if session_id:
@@ -788,10 +1042,16 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
     # resume and compact continue the session already recorded under this ID:
     # keep its metadata (started_at, counters) instead of overwriting it.
     if is_continuation_source(source) and session_id:
+        # The store redacts what it writes, so a redacted ID it already has
+        # only matches the new one after the same redaction.
+        started_tickets = redact_data(meta.tickets) if store.redact else meta.tickets
+
         def _resume(existing_meta: SessionMeta) -> None:
             existing_meta.ended_at = None
             if conversation_id and not existing_meta.conversation_id:
                 existing_meta.conversation_id = conversation_id
+            if started_tickets:
+                existing_meta.tickets = merge_tickets(existing_meta.tickets, started_tickets)
 
         try:
             meta = store.mutate_meta(
@@ -830,6 +1090,7 @@ def handle_session_start(input_data: dict, provider: str = "claude") -> None:
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     event_data[REDACTION_MODE_KEY] = _redaction_mode(store)
+    _add_hook_config(event_data, input_data, provider)
     if redact:
         event_data = redact_data(event_data)
 
@@ -904,6 +1165,12 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
             if input_data.get(key) not in (None, ""):
                 event_data[key] = input_data.get(key)
 
+        if provider == "codex" and not _HOOK_METADATA_ONLY.get() and not _get_remote_endpoint():
+            from .codex_patch_lines import codex_patch_lines
+
+            if locations := codex_patch_lines(store, session_id, input_data):
+                event_data["codex_patch_lines"] = locations
+
         _write_event(
             store,
             session_id,
@@ -928,8 +1195,16 @@ def handle_session_end(input_data: dict, provider: str = "claude") -> None:
     _clear_run_start(session_id)
 
 
+def _codex_review_only(provider: str, input_data: dict) -> bool:
+    """A Codex action preview has no execution or PostToolUse result."""
+    return provider == "codex" and input_data.get("review_only") is True
+
+
 def handle_pre_tool(input_data: dict, provider: str = "claude") -> None:
     """Handle PreToolUse hook event. Logs tool_call and tracks pending calls."""
+    if _codex_review_only(provider, input_data):
+        return
+
     store = _get_store()
     session_id = _resolve_session_id(input_data, provider=provider)
     if not session_id:
@@ -997,14 +1272,59 @@ def handle_user_prompt(input_data: dict, provider: str = "claude") -> None:
         event_data = redact_data(event_data)
 
     _ensure_session_meta(store, session_id, provider, input_data)
-    _write_event(store, 
-        session_id,
-        TraceEvent(
-            event_type=EventType.USER_PROMPT,
-            session_id=session_id,
-            data=event_data,
-        ),
+    event = TraceEvent(
+        event_type=EventType.USER_PROMPT,
+        session_id=session_id,
+        data=event_data,
     )
+    _write_event(store, session_id, event)
+    _add_prompt_tickets(store, session_id, event, _payload_cwd(input_data) or ".")
+
+
+def _add_prompt_tickets(
+    store: TraceStore, session_id: str, event: TraceEvent, root: str
+) -> None:
+    """Add the tickets that the first prompt of a session names to its metadata.
+
+    *event* is the prompt as it was stored, so an ID is never part of a secret
+    that was redacted. Metadata-only capture keeps nothing of a prompt, and
+    with a remote collector the events that show which prompt is the first are
+    not here.
+    """
+    from .tickets import find_tickets, load_patterns, merge_tickets
+
+    prompt = event.data.get("prompt")
+    if _HOOK_METADATA_ONLY.get() or _get_remote_endpoint() or not isinstance(prompt, str):
+        return
+    patterns = load_patterns(root)
+    if not patterns or not _is_first_prompt(store, session_id, event):
+        return
+    tickets = find_tickets(patterns, prompt, "prompt")
+    if store.redact:
+        tickets = redact_data(tickets)
+    if not tickets:
+        return
+
+    def _add(meta: SessionMeta) -> None:
+        meta.tickets = merge_tickets(meta.tickets, tickets)
+
+    _mutate_meta_or_none(store, session_id, _add)
+
+
+def _is_first_prompt(store: TraceStore, session_id: str, event: TraceEvent) -> bool:
+    """Whether the stored prompt *event* is the first that a person sent."""
+    path = store._session_file(session_id, "events.ndjson", "event stream")
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if f'"{EventType.USER_PROMPT.value}"' not in line:
+                continue
+            try:
+                stored = TraceEvent.from_json(line)
+            except ValueError:
+                return False
+            if stored.event_type == EventType.USER_PROMPT and not app_generated_prompt(stored):
+                return stored.event_id == event.event_id
+    return False
 
 
 def handle_stop(input_data: dict, provider: str = "claude") -> None:
@@ -1026,6 +1346,11 @@ def handle_stop(input_data: dict, provider: str = "claude") -> None:
         "hook_event": "stop",
         "provider": provider,
     }
+    # Claude Code can identify the response model only after SessionStart.
+    # Its context_window_size is capacity, not recorded token usage.
+    model = input_data.get("model")
+    if provider == "claude" and isinstance(model, str) and model.strip():
+        event_data["model"] = model.strip()
     for key in (
         "turn_id",
         "permission_mode",
@@ -1062,15 +1387,96 @@ def _token_count(value: object) -> int | None:
     return value
 
 
-def handle_post_model_request(input_data: dict, provider: str = "claude") -> None:
-    """Handle Codex PostModelRequest: one ``llm_response`` per model request.
+def _opencode_count(value: object) -> int | None:
+    """Return an OpenCode token count, a JSON number, as an int, or None."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return _token_count(value)
 
-    The payload names no request event to pair with, so the response has no
-    ``parent_id``. ``token_usage`` is kept as the provider sent it; Codex counts
-    cached input inside ``input_tokens`` and reasoning inside
-    ``output_tokens``, and ``total_tokens`` is their sum. It is null when the
-    request failed or was cancelled. A failed request adds one to the
-    session's ``errors``; a cancelled one does not.
+
+def _opencode_token_usage(tokens: object) -> dict | None:
+    """Return the ``token_usage`` of one OpenCode model step, or None.
+
+    OpenCode (``session.step.ended``) counts ``input`` without cache reads and
+    writes, which it reports beside it as ``cache.read`` and ``cache.write``,
+    and ``output`` without ``reasoning``, which it bills at the output rate.
+    ``token_usage`` counts cached input inside ``input_tokens`` and reasoning
+    inside ``output_tokens``, as Codex does, so the cost report prices it.
+    """
+    if not isinstance(tokens, dict):
+        return None
+    uncached = _opencode_count(tokens.get("input"))
+    visible = _opencode_count(tokens.get("output"))
+    if uncached is None and visible is None:
+        return None
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    read = _opencode_count(cache.get("read")) or 0
+    write = _opencode_count(cache.get("write")) or 0
+    reasoning = _opencode_count(tokens.get("reasoning")) or 0
+    input_tokens = (uncached or 0) + read + write
+    output_tokens = (visible or 0) + reasoning
+    return {
+        "input_tokens": input_tokens,
+        "cached_input_tokens": read,
+        "cache_write_input_tokens": write,
+        "output_tokens": output_tokens,
+        "reasoning_output_tokens": reasoning,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _opencode_model_request(data: dict) -> dict:
+    """Map one OpenCode model step, as the plugin sends it, to the Codex shape.
+
+    The plugin sends the step's ``model`` (``id`` and ``providerID``),
+    ``tokens``, ``cost`` and ``finish`` from ``session.step.started`` and
+    ``session.step.ended``, or ``error`` from ``session.step.failed``. OpenCode
+    reports a step the user interrupted as an ``aborted`` error, which is a
+    cancelled request, not a failed one. Of an error only its type, message
+    and HTTP status are kept, never the provider's response body.
+    """
+    model = data.get("model")
+    if isinstance(model, dict):
+        data["model"] = model.get("id") if isinstance(model.get("id"), str) else ""
+        if isinstance(model.get("providerID"), str):
+            data["model_provider"] = model["providerID"]
+    usage = _opencode_token_usage(data.get("tokens"))
+    if usage is not None:
+        data["token_usage"] = usage
+    cost = data.get("cost")
+    if (
+        isinstance(cost, (int, float)) and not isinstance(cost, bool)
+        and math.isfinite(cost) and cost >= 0
+    ):
+        data["cost_usd"] = cost
+    error = data.get("error")
+    if isinstance(error, dict):
+        kept = {key: error[key] for key in ("type", "message", "status") if key in error}
+        if kept.get("type") == "aborted":
+            data["status"] = "cancelled"
+            data.pop("error")
+        else:
+            data["status"] = "failed"
+            data["error"] = kept
+    elif error not in (None, ""):
+        data["status"] = "failed"
+    elif data.get("finish") == "error":
+        data["status"] = "failed"
+    return data
+
+
+def handle_post_model_request(input_data: dict, provider: str = "claude") -> None:
+    """Handle one model request: an ``llm_response`` per request.
+
+    Codex sends PostModelRequest, and the OpenCode plugin sends each model
+    step (see :func:`_opencode_model_request`). The payload names no request
+    event to pair with, so the response has no ``parent_id``. ``token_usage``
+    is kept as the provider sent it; Codex counts cached input inside
+    ``input_tokens`` and reasoning inside ``output_tokens``, and
+    ``total_tokens`` is their sum. It is null when the request failed or was
+    cancelled. A failed request adds one to the session's ``errors``; a
+    cancelled one does not. ``cost_usd``, when the provider recorded one, is
+    what it says the request cost; the cost report still prices the tokens.
     """
     store = _get_store()
     session_id = _resolve_session_id(input_data, provider=provider)
@@ -1079,7 +1485,7 @@ def handle_post_model_request(input_data: dict, provider: str = "claude") -> Non
 
     redact = _should_redact()
     event_data: dict = {"hook_event": "post_model_request", "provider": provider}
-    for key in ("model", "status", "turn_id"):
+    for key in ("model", "model_provider", "status", "turn_id", "message_id", "finish", "cost_usd"):
         if input_data.get(key) not in (None, ""):
             event_data[key] = input_data.get(key)
     if input_data.get("error") not in (None, ""):
@@ -1453,19 +1859,63 @@ def _tool_output_text(tool_output: object) -> str:
         return str(tool_output)
 
 
-def _cut_tool_output(tool_output: object, failed: bool) -> str:
+def _cut_tool_output(tool_output: object, failed: bool, limit: int | None = None) -> str:
     """Return tool output as a result event stores it.
 
-    The output is text from :func:`_tool_output_text`. A failure keeps the
-    first 500 characters. A result longer than 1000 characters keeps the
-    first 1000 and a truncation suffix.
+    The output is text from :func:`_tool_output_text`, cut by
+    :func:`_cut_text`. Without a *limit*, a failure keeps at most 500
+    characters of it, a result at most 1000.
     """
-    if failed:
-        return _tool_output_text(tool_output)[:500] if tool_output else "tool call failed"
-    output_str = _tool_output_text(tool_output)
-    if len(output_str) > 1000:
-        output_str = output_str[:1000] + "... (truncated)"
+    if failed and not tool_output:
+        return "tool call failed"
+    if limit is None:
+        limit = TOOL_ERROR_CHARS if failed else TOOL_OUTPUT_CHARS
+    return _cut_text(_tool_output_text(tool_output), limit)
+
+
+def _cut_text(output_str: str, limit: int) -> str:
+    """Return *output_str* cut to at most *limit* characters.
+
+    Text within the limit is returned unchanged. Longer text keeps its head
+    and its tail (60/40 split), joined by a cut-count marker and closed with
+    the usual ``... (truncated)`` suffix, so the final summary line a test
+    runner prints survives the cut while readers that distrust truncated
+    output still recognise it as truncated.
+    """
+    if len(output_str) > limit:
+        suffix = "... (truncated)"
+        budget = limit - len(suffix)
+        cut = len(output_str) - budget
+        for _ in range(3):
+            marker = f"... ({cut} characters cut) ..."
+            keep = max(0, budget - len(marker))
+            new_cut = len(output_str) - keep
+            if new_cut == cut:
+                break
+            cut = new_cut
+        marker = f"... ({cut} characters cut) ..."
+        keep = max(0, budget - len(marker))
+        head_len = keep * 3 // 5
+        tail_len = keep - head_len
+        tail = output_str[-tail_len:] if tail_len else ""
+        output_str = f"{output_str[:head_len]}{marker}{tail}{suffix}"
     return output_str
+
+
+def _tool_output_limits(input_data: dict) -> ToolOutputLimits:
+    """Return the cut limits that the agent's working directory sets.
+
+    The config is read from the payload ``cwd``, where the store is, or
+    from the hook's own directory. A problem with it is printed, and the
+    default limit is used.
+    """
+    try:
+        limits = load_tool_output_limits(_payload_cwd(input_data) or ".")
+    except Exception:
+        return ToolOutputLimits()
+    for problem in limits.problems:
+        sys.stderr.write(f"agent-strace: {problem}\n")
+    return limits
 
 
 def _redact_tool_output_with_status(tool_output: object) -> tuple[object, bool]:
@@ -1496,7 +1946,12 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
                 or (isinstance(exit_code, int) and exit_code != 0)
             )
 
-    output_text = _cut_tool_output(tool_output, failed)
+    limits = _tool_output_limits(input_data)
+    limit = limits.error if failed else limits.result
+    # The whole output as text: the cut keeps part of it, and a cut event
+    # records its length and digest. None for a failure with no output.
+    full_text = None if failed and not tool_output else _tool_output_text(tool_output)
+    output_text = "tool call failed" if full_text is None else _cut_text(full_text, limit)
     # Redact the whole output before the cut: a key cut in half loses its END
     # line, and once an object is text its key names no longer mark the values
     # to redact. Metadata-only mode drops the content anyway.
@@ -1506,10 +1961,39 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     output_was_redacted: bool | None = None
     if store_redacts and not metadata_only:
         redacted_obj, output_was_redacted = _redact_tool_output_with_status(tool_output)
-        redacted_text = _cut_tool_output(redacted_obj, failed)
-        if redacted_text != output_text:
-            output_text = redacted_text
-            redacted_before_cut = True
+        if full_text is not None:
+            full_text = _tool_output_text(redacted_obj)
+            redacted_text = _cut_text(full_text, limit)
+            if redacted_text != output_text:
+                output_text = redacted_text
+                redacted_before_cut = True
+
+    # Claude's plain pytest banner can consume the entire error preview.
+    # Use only an intact diagnostic after checking the full output for secrets.
+    if (failed and provider == "claude" and tool_name == "Bash" and store_redacts
+            and not metadata_only and not _get_remote_endpoint() and output_was_redacted is False
+            and input_data.get("is_interrupt") is False and isinstance(tool_output, str)
+            and limit < len(tool_output) <= 64 * 1024 and "[REDACTED" not in tool_output):
+        args = input_data.get("tool_input")
+        command = args.get("command") if isinstance(args, dict) else None
+        if isinstance(command, str) and re.fullmatch(r"(?:python3? -m )?pytest(?: [\w./:-]+)*", command):
+            from .runner_summary import pytest_failure_preview
+
+            preview = pytest_failure_preview(tool_output)
+            if preview and len(preview) <= limit:
+                output_text = preview
+
+    # A cut keeps the length and SHA-256 of the whole output, so a reader can
+    # tell how much is missing and match a copy kept elsewhere. The digest is
+    # of the text this event redacted, so it is left out when content is
+    # dropped (metadata-only) or only the cut text is redacted later.
+    cut_fields: dict[str, Any] = {}
+    if full_text is not None and len(full_text) > limit:
+        cut_fields[OUTPUT_CHARS_KEY] = len(full_text)
+        if not metadata_only and (store_redacts or not redact):
+            cut_fields[OUTPUT_SHA256_KEY] = hashlib.sha256(
+                full_text.encode("utf-8", "surrogatepass"),
+            ).hexdigest()
 
     check_redaction = store_redacts or metadata_only
     # Pass output_was_redacted so secrets anywhere in large outputs (even past
@@ -1531,12 +2015,14 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
         event_data = {
             "tool_name": tool_name,
             "error": output_text,
+            **cut_fields,
         }
     else:
         event_type = EventType.TOOL_RESULT
         event_data = {
             "tool_name": tool_name,
             "result": output_text,
+            **cut_fields,
         }
         if read_meta is not None:
             event_data["read"] = read_meta
@@ -1547,8 +2033,8 @@ def handle_post_tool(input_data: dict, failed: bool = False, provider: str = "cl
     event_data.update(attribution)
 
     if redact:
-        clean_data, saved_sha256 = pop_tool_result_read_sha256(event_type, event_data)
-        event_data = restore_tool_result_read_sha256(redact_data(clean_data), saved_sha256)
+        clean_data, saved_digests = pop_content_digests(event_type, event_data)
+        event_data = restore_content_digests(redact_data(clean_data), saved_digests)
 
     event = TraceEvent(
         event_type=event_type,
@@ -1661,11 +2147,33 @@ def _show_telemetry_notice(provider: str, data: dict) -> None:
         pass
 
 
+def _hook_event_is_duplicate(provider: str, event: str, input_data: dict, user_scope: bool) -> bool:
+    """Run the backstop for agents that run a global and a project copy.
+
+    A project hook notes each event once a global hook has used this store.
+    A global hook drops an event a project hook noted moments ago.
+    """
+    try:
+        if not user_scope:
+            # Only a stat until a global hook has used this store.
+            base_dir = TraceStore(_get_store_dir(), read_only=True).base_dir
+            if not (base_dir / DEDUPE_FILE).is_file():
+                return False
+        store = _get_store()
+    except Exception:
+        return False
+    if user_scope:
+        return claim_duplicate(store.base_dir, store.write_lock, provider, event, input_data)
+    note_project_event(store.base_dir, store.write_lock, provider, event, input_data)
+    return False
+
+
 def hook_main(args: list[str]) -> None:
     """Entry point for `agent-strace hook <event>` CLI command."""
     provider = "claude"
     metadata_only = False
     provider_given = False
+    scope = ""
     rest = list(args)
     while rest:
         if rest[0] == "--provider" and len(rest) >= 2:
@@ -1674,6 +2182,12 @@ def hook_main(args: list[str]) -> None:
             rest = rest[2:]
         elif rest[0] == METADATA_ONLY_FLAG:
             metadata_only = True
+            rest = rest[1:]
+        elif rest[0] == "--scope" and len(rest) >= 2:
+            scope = rest[1]
+            rest = rest[2:]
+        elif rest[0].startswith("--scope="):
+            scope = rest[0].partition("=")[2]
             rest = rest[1:]
         else:
             break
@@ -1690,8 +2204,12 @@ def hook_main(args: list[str]) -> None:
         sys.stderr.write(f"Unknown hook provider: {provider}\n")
         sys.exit(1)
 
+    if scope and scope != USER_SCOPE:
+        sys.stderr.write(f"Unknown hook scope: {scope}\n")
+        sys.exit(1)
+
     if not rest:
-        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] <event>\n")
+        sys.stderr.write("Usage: agent-strace hook [--provider claude|codex|gemini|cursor|copilot|opencode] [--metadata-only] [--scope user] <event>\n")
         sys.exit(1)
 
     aliases = {
@@ -1732,6 +2250,10 @@ def hook_main(args: list[str]) -> None:
     }
     event = aliases.get(rest[0], rest[0])
     input_data = _normalise_payload(_read_stdin(), provider, event)
+    # Discard a preview before the duplicate backstop can claim the real
+    # call's tool_use_id or create state for a user-scope hook.
+    if event == "pre-tool" and _codex_review_only(provider, input_data):
+        return
 
     handlers = {
         "session-start": lambda d: handle_session_start(d, provider=provider),
@@ -1753,9 +2275,29 @@ def hook_main(args: list[str]) -> None:
         sys.stderr.write(f"Valid events: {', '.join(handlers.keys())}\n")
         sys.exit(1)
 
-    store_dir_token = _HOOK_STORE_DIR.set(_payload_store_dir(input_data))
+    user_scope = scope == USER_SCOPE
+    store_dir = _payload_store_dir(input_data)
+    if user_scope:
+        # Installed by `setup --global`: stay quiet outside git, where the
+        # user opted out, and where the project has its own copy.
+        try:
+            if user_scope_skip_reason(provider, _payload_cwd(input_data)) is not None:
+                return
+        except Exception:
+            return
+    else:
+        cursor_copy = _cursor_hook_copy(input_data, provider)
+        if cursor_copy == "skip":
+            return
+        if cursor_copy == "legacy":
+            # Keep the user copy in ~/.cursor/.agent-traces, as before, so the
+            # two copies never write one session into the same store.
+            store_dir = None
+    store_dir_token = _HOOK_STORE_DIR.set(store_dir)
     metadata_token = _HOOK_METADATA_ONLY.set(metadata_only)
     try:
+        if _hook_event_is_duplicate(provider, event, input_data, user_scope):
+            return
         handler(input_data)
     except Exception as e:
         # Hooks must not crash Claude Code. Log and exit cleanly.

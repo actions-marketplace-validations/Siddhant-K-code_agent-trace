@@ -34,18 +34,25 @@ from .setup_verify import (
     codex_plugin_remove_commands,
     find_codex_plugins,
     find_copilot_plugins,
+    grok_build_claude_hook_files,
+    grok_build_cursor_hook_files,
     verify_claude_managed,
     verify_claude_setup,
     verify_codex_setup,
     verify_copilot_managed,
 )
 from .live_verify import (
+    CODEX_CAPTURE_GUIDANCE,
+    CODEX_TRUST_GUIDANCE,
     LiveCaptureError,
     format_live_capture_text,
     inspect_live_capture,
     live_capture_failure_diagnostic,
 )
-from .entry import HOOK_PROVIDERS
+from .entry import HOOK_PROVIDERS, HOOK_SCOPES
+from .hook_config import claude_config_dir as _claude_config_dir
+from .hook_config import codex_config_dir as _codex_config_dir
+from .hook_config import gemini_config_dir as _gemini_config_dir
 from .hooks import METADATA_ONLY_FLAG, hook_main
 from .http_proxy import HTTPProxyServer
 from .a2a import cmd_a2a_tree
@@ -120,6 +127,7 @@ from .budget_report import cmd_budget_report
 from .team_report import cmd_team_report
 from .org_report import cmd_org_report
 from .tenancy import cmd_tenant
+from .tickets import start_tickets
 from .compare import cmd_compare
 from .compaction import cmd_compaction
 from .freeze import cmd_freeze, cmd_regression
@@ -133,7 +141,7 @@ from .health import cmd_health
 from .external_evidence import add_external_arguments
 from .review_note import NOTES_REF, add_note_arguments, cmd_verify_note
 from .sample import cmd_sample
-from .server import allowed_host_name, cmd_server
+from .server import DEFAULT_MAX_BODY_BYTES, allowed_host_name, cmd_server, max_body_bytes
 from .validation import cmd_validate
 from .watch import cmd_watch
 from .why import cmd_why
@@ -261,6 +269,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         parent_session_id=parent_session_id,
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
+        tickets=start_tickets(),
     )
 
     def start() -> None:
@@ -321,6 +330,7 @@ def cmd_record_http(args: argparse.Namespace) -> int:
         parent_session_id=parent_session_id,
         parent_event_id=_parent_event_id(),
         depth=_parent_depth(store, parent_session_id),
+        tickets=start_tickets(),
     )
 
     on_event = _print_live_event if args.verbose else None
@@ -441,7 +451,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         except ValueError as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 1
-    list_sessions(store, tenant_id=tenant_id)
+    list_sessions(store, tenant_id=tenant_id, ticket=getattr(args, "ticket", None))
     return 0
 
 
@@ -500,6 +510,20 @@ def _export_endpoint_not_used(args: argparse.Namespace) -> str | None:
             f"--endpoint is not used with --format {fmt}; "
             "use --format otlp, otlp-genai or temporal"
         )
+    return None
+
+
+def _export_anonymize_not_used(args: argparse.Namespace) -> str | None:
+    """Return why export would ignore --anonymize, or None.
+
+    --scores, --metrics and --backend send the session as recorded, so the
+    flag is refused there instead of dropped.
+    """
+    if not getattr(args, "anonymize", False):
+        return None
+    for flag in ("scores", "metrics", "backend"):
+        if getattr(args, flag, None):
+            return f"--anonymize is not used with --{flag}; it writes anonymized JSON only"
     return None
 
 
@@ -834,8 +858,192 @@ def _export_otlp_tree(
     return 0 if ok else 1
 
 
+def _export_aw_session(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+) -> int:
+    """Write the session as a gh-aw aw_session.jsonl file, to --output or stdout."""
+    from .aw_session_export import session_to_aw_session, summary_lines
+
+    # Tool pairing reads each event's data, so a session with a non-object one
+    # is refused in one line, as the OTLP exports refuse it.
+    require_object_event_data(events, session_id=session_id)
+    raw, summary = session_to_aw_session(events, store.load_meta(session_id))
+    output_path = getattr(args, "output", "") or ""
+    if output_path:
+        try:
+            # Bytes, so no newline translation changes what the checkpoint covers.
+            with open(output_path, "wb") as f:
+                f.write(raw)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"aw_session export written to {output_path}\n")
+    else:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(raw)
+            buffer.flush()
+        else:
+            sys.stdout.write(raw.decode("utf-8"))
+    sys.stderr.write(summary_lines(summary))
+    return 0
+
+
+def _export_autofa(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+) -> int:
+    """Write the session as one AutoFA trajectory JSONL row, to --output or stdout."""
+    from .autofa_export import (
+        checks_path_for,
+        integrity_facts,
+        read_checks,
+        review_checks,
+        session_to_autofa,
+        summary_lines,
+        write_checks,
+    )
+
+    # Tool pairing reads each event's data, so a session with a non-object one
+    # is refused in one line, as aw-session refuses it.
+    require_object_event_data(events, session_id=session_id)
+    meta = store.load_meta(session_id)
+    label = getattr(args, "label", None)
+    label_from = getattr(args, "label_from", None)
+    checks: dict | None = None
+    label_reason = ""
+    if label_from == "review":
+        from .reviewability import review_session_findings
+
+        findings = review_session_findings(store, session_id)
+        label, checks = review_checks(findings, integrity_facts(events, meta))
+        label_reason = checks.get("reason", "")
+    raw, summary = session_to_autofa(
+        events, meta, session_id=session_id, label=label,
+    )
+    summary.label_from = label_from
+    summary.label_reason = label_reason
+    output_path = getattr(args, "output", "") or ""
+    checks_path = ""
+    if checks is not None:
+        # The side file is read, checked and written before the row: a side
+        # file that is invalid or cannot be written must leave nothing in
+        # --output or on stdout, or a rerun after fixing it appends the row
+        # twice to a dataset built with >>. A row write that fails after it
+        # leaves an entry the next run overwrites.
+        checks_path = checks_path_for(output_path)
+        try:
+            existing = read_checks(checks_path)
+            write_checks(checks_path, session_id, checks, existing=existing)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: checks file {checks_path}: {exc}\n")
+            return 1
+        summary.checks_file = checks_path
+    if output_path:
+        try:
+            with open(output_path, "wb") as f:
+                f.write(raw)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"AutoFA row written to {output_path} (experimental)\n")
+    else:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(raw)
+            buffer.flush()
+        else:
+            sys.stdout.write(raw.decode("utf-8"))
+        sys.stderr.write("AutoFA row written to stdout (experimental)\n")
+    sys.stderr.write(summary_lines(summary))
+    return 0
+
+
+def _export_ocsf(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+    *, anonymize: bool,
+) -> int:
+    """Write the session as OCSF JSON lines, to --output or stdout."""
+    from .ocsf_export import ocsf_lines, session_to_ocsf
+
+    require_object_event_data(events, session_id=session_id)
+    require_usable_timestamps(events)
+    meta = store.load_meta(session_id)
+    if anonymize:
+        from .anonymize import anonymize_meta, anonymize_session
+
+        config = getattr(args, "anonymize_config", None)
+        events, result = anonymize_session(store, session_id, config)
+        meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
+    records, summary = session_to_ocsf(
+        events, meta, session_id=session_id, user_name="<user>" if anonymize else "",
+    )
+    text = ocsf_lines(records)
+    output_path = getattr(args, "output", "") or ""
+    if output_path:
+        try:
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"OCSF export written to {output_path}\n")
+    else:
+        sys.stdout.write(text)
+    sys.stderr.write(summary.line() + "\n")
+    return 0
+
+
+def _export_atif(
+    args: argparse.Namespace, store: TraceStore, session_id: str, events: list[TraceEvent],
+    *, anonymize: bool,
+) -> int:
+    """Write the session as an ATIF v2.0 trajectories document, to --output or stdout."""
+    from .atif_export import SCHEMA_VERSION, RecordTooLarge, session_to_atif, summary_lines
+
+    # Step folding reads each event's data, and tool pairing and step times
+    # read each event's timestamp, so a session with non-object data or an
+    # unusable timestamp is refused in one line, as ocsf refuses it.
+    require_object_event_data(events, session_id=session_id)
+    require_usable_timestamps(events)
+    meta = store.load_meta(session_id)
+    if anonymize:
+        from .anonymize import anonymize_meta, anonymize_session
+
+        config = getattr(args, "anonymize_config", None)
+        events, result = anonymize_session(store, session_id, config)
+        meta = SessionMeta.from_json(json.dumps(anonymize_meta(store, session_id, result, config)))
+    try:
+        raw, summary = session_to_atif(events, meta, session_id=session_id, anonymized=anonymize)
+    except RecordTooLarge as exc:
+        # The document is built before anything is written, so nothing is.
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+    output_path = getattr(args, "output", "") or ""
+    if output_path:
+        try:
+            with open(output_path, "wb") as f:
+                f.write(raw)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot write {output_path}: {exc.strerror or exc}\n")
+            return 1
+        sys.stderr.write(f"ATIF ({SCHEMA_VERSION}) trajectories written to {output_path}\n")
+    else:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(raw)
+            buffer.flush()
+        else:
+            sys.stdout.write(raw.decode("utf-8"))
+        sys.stderr.write(f"ATIF ({SCHEMA_VERSION}) trajectories written to stdout\n")
+    sys.stderr.write(summary_lines(summary))
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
-    """Export a session to JSON, CSV, or OTLP."""
+    """Export a session to JSON, CSV, OTLP, OCSF, ATIF, a gh-aw aw_session file or an AutoFA row."""
     # Check --endpoint, --header, --protocol, --agent-id and the window
     # flags before routing and before anything is read or written, so a bad
     # value costs one line and exit status 1.
@@ -844,6 +1052,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         sys.stderr.write(f"{problem}\n")
         return 1
     problem = _export_include_subagents_not_used(args)
+    if problem:
+        sys.stderr.write(f"{problem}\n")
+        return 1
+    problem = _export_anonymize_not_used(args)
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1
@@ -859,13 +1071,34 @@ def cmd_export(args: argparse.Namespace) -> int:
     if problem:
         sys.stderr.write(f"{problem}\n")
         return 1
+    if getattr(args, "label", None) is not None and getattr(args, "format", "") != "autofa":
+        sys.stderr.write("--label is used only with --format autofa\n")
+        return 1
+    if getattr(args, "label_from", None) is not None and getattr(args, "format", "") != "autofa":
+        sys.stderr.write("--label-from is used only with --format autofa\n")
+        return 1
+    if getattr(args, "label", None) is not None and getattr(args, "label_from", None) is not None:
+        sys.stderr.write("--label and --label-from cannot be used together\n")
+        return 1
 
     # Route to Langfuse/OTLP export when --scores, --metrics, or --backend is set
     if getattr(args, "scores", False) or getattr(args, "metrics", False) or getattr(args, "backend", None):
         return cmd_export_scores(args)
 
     # Route to anonymized export when --anonymize is set
-    if getattr(args, "anonymize", False):
+    anonymize = getattr(args, "anonymize", False)
+    # These formats anonymize the events and write their own format.
+    anonymize_here = (
+        anonymize and getattr(args, "format", "") in ("ocsf", "atif")
+        and not getattr(args, "dry_run", False)
+    )
+    if anonymize and not anonymize_here:
+        if getattr(args, "format", "") in ("aw-session", "autofa"):
+            sys.stderr.write(
+                f"--anonymize is not used with --format {args.format}; "
+                "it writes anonymized JSON only\n"
+            )
+            return 1
         return cmd_anonymize_export(args)
 
     if getattr(args, "format", "") == "eu-ai-act":
@@ -890,6 +1123,15 @@ def cmd_export(args: argparse.Namespace) -> int:
         return _export_otlp_tree(args, store, session_id, headers, protocol, agent_id)
 
     events = store.load_events(session_id)
+
+    if args.format == "aw-session":
+        return _export_aw_session(args, store, session_id, events)
+    if args.format == "autofa":
+        return _export_autofa(args, store, session_id, events)
+    if args.format == "ocsf":
+        return _export_ocsf(args, store, session_id, events, anonymize=anonymize_here)
+    if args.format == "atif":
+        return _export_atif(args, store, session_id, events, anonymize=anonymize_here)
 
     if args.format in ("json", "csv", "ndjson"):
         output_path = getattr(args, "output", "") or ""
@@ -1184,8 +1426,10 @@ def _hook_command_prefix(args: argparse.Namespace, provider: str = "claude") -> 
         redact_env = "AGENT_TRACE_NO_REDACT=1 "
     elif args.redact:
         redact_env = "AGENT_TRACE_REDACT=1 "
+    # Marks hooks written by setup --global, so the hook applies global_scope's rules.
+    scope_arg = "--scope user " if getattr(args, "global_config", False) else ""
     provider_arg = "" if provider == "claude" else f"--provider {provider} "
-    return f"{redact_env}agent-strace hook {provider_arg}".rstrip()
+    return f"{redact_env}agent-strace hook {scope_arg}{provider_arg}".rstrip()
 
 
 def _claude_hooks_config(args: argparse.Namespace) -> dict:
@@ -1221,19 +1465,6 @@ def _claude_hooks_config(args: argparse.Namespace) -> dict:
     return config
 
 
-def _claude_config_dir() -> Path:
-    """Return the directory Claude Code reads user settings from.
-
-    Like Claude Code's path.resolve(CLAUDE_CONFIG_DIR ?? ~/.claude), a set value
-    is used as is, even when empty: no "~" expansion, and a relative value
-    starts from the current directory.
-    """
-    value = os.environ.get("CLAUDE_CONFIG_DIR")
-    if value is None:
-        return Path("~/.claude").expanduser()
-    return Path(os.path.abspath(value))
-
-
 def _claude_settings_target() -> str:
     """Name the user settings file for setup output: the file --verify reads."""
     if os.environ.get("CLAUDE_CONFIG_DIR") is None:
@@ -1263,6 +1494,7 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
     if not ok:
         for message in messages:
             sys.stderr.write(f"Setup verification failed: {message}\n")
+        _note_grok_build_double_hooks("claude")
         return 1
     lines = [
         "Claude Code static hook setup verified.",
@@ -1280,6 +1512,7 @@ def _verify_claude_setup(args: argparse.Namespace) -> int:
         "event; run a local session and inspect its trace to check actual capture.",
     ]
     sys.stdout.write("\n".join(lines) + "\n")
+    _note_grok_build_double_hooks("claude")
     if getattr(args, "live", False):
         return _verify_live_capture(args, "claude")
     return 0
@@ -1559,19 +1792,6 @@ def _gemini_extension_manifest() -> dict:
     }
 
 
-def _gemini_config_dir() -> Path:
-    """Return the .gemini directory that Gemini CLI loads user extensions from.
-
-    Like homedir() in gemini-cli, a non-empty GEMINI_CLI_HOME is used as is:
-    no "~" expansion, and a relative value starts from the current directory.
-    Otherwise the OS home directory is used. Gemini CLI never reads
-    GEMINI_CONFIG_DIR.
-    """
-    cli_home = os.environ.get("GEMINI_CLI_HOME")
-    home = Path(os.path.abspath(cli_home)) if cli_home else Path.home()
-    return home / ".gemini"
-
-
 def _note_ignored_gemini_config_dir(config_dir: Path) -> None:
     """Note a GEMINI_CONFIG_DIR that older agent-strace versions installed under."""
     legacy = os.environ.get("GEMINI_CONFIG_DIR")
@@ -1586,16 +1806,6 @@ def _note_ignored_gemini_config_dir(config_dir: Path) -> None:
             "versions may have installed the extension under "
             f"{legacy_dir / 'extensions' / 'agent-strace'}, which Gemini CLI does not load.\n"
         )
-
-
-def _codex_config_dir() -> Path:
-    """Return the directory Codex reads, as find_codex_home() in openai/codex does.
-
-    Codex uses a non-empty CODEX_HOME verbatim (no "~" expansion), else
-    ~/.codex. It never reads CODEX_CONFIG_DIR.
-    """
-    codex_home = os.environ.get("CODEX_HOME")
-    return Path(codex_home) if codex_home else Path.home() / ".codex"
 
 
 def _codex_dir_problem(config_dir: Path) -> str | None:
@@ -1706,7 +1916,10 @@ def _cursor_config_dir() -> Path:
 
 
 def _copilot_config_dir() -> Path:
-    return Path(os.environ.get("COPILOT_HOME", "~/.copilot")).expanduser()
+    from .transcript_import import default_copilot_dir
+
+    # Match session discovery. Path("") would install user hooks in the workspace.
+    return Path(default_copilot_dir()).expanduser()
 
 
 def _write_cursor_hooks_config(args: argparse.Namespace) -> Path:
@@ -1717,6 +1930,30 @@ def _write_cursor_hooks_config(args: argparse.Namespace) -> Path:
     return hooks_path
 
 
+def _note_grok_build_double_hooks(cli: str) -> None:
+    """Warn when Grok Build would run both the Cursor and the Claude Code hooks."""
+    if cli == "all":
+        found = "This sets up both"
+    else:
+        project, home = Path.cwd(), Path.home()
+        if cli == "cursor":
+            kind, paths = "Claude Code", grok_build_claude_hook_files(project, home)
+        else:
+            kind, paths = "Cursor", grok_build_cursor_hook_files(project, home)
+        if not paths:
+            return
+        found = f"agent-strace {kind} hooks are already in {', '.join(str(p) for p in paths)}"
+    sys.stderr.write(
+        "\nThe Grok Build (formerly Cursor) app runs .cursor/hooks.json and, by default, Claude "
+        f"Code hooks from .claude/settings.json and ~/.claude/settings.json. {found}, so the app "
+        "would record each session twice, as cursor-agent and as claude-code. To keep one "
+        "copy, turn off Settings > Agents > Third-Party Imports > Include Third-Party Plugins, "
+        "Skills, and Other Configs (this also drops its other Claude imports, such as skills "
+        "and plugins). The grok terminal UI records once, through the Claude Code hooks, "
+        "unless cursor_hook_entries is on in ~/.grok/config.toml.\n"
+    )
+
+
 def _write_copilot_hooks_config(args: argparse.Namespace) -> Path:
     hooks_dir = _copilot_config_dir() / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
@@ -1725,16 +1962,16 @@ def _write_copilot_hooks_config(args: argparse.Namespace) -> Path:
     return hooks_path
 
 
-def _setup_opencode(args: argparse.Namespace) -> int:
-    """Install the OpenCode plugin that sends OpenCode events to agent-strace."""
+def _install_opencode(args: argparse.Namespace, hook_args: tuple[str, ...] = ()):
+    """Write the OpenCode plugin and report it. Returns (install, executable), or None on failure."""
     from . import opencode_setup
 
     executable = opencode_setup.find_executable()
     try:
-        result = opencode_setup.install_plugin(_redact_setting(args), executable)
+        result = opencode_setup.install_plugin(_redact_setting(args), executable, hook_args=hook_args)
     except OSError as exc:
         sys.stderr.write(f"Setup failed: could not write the OpenCode plugin: {exc}\n")
-        return 1
+        return None
     if result.backup_created:
         sys.stderr.write(f"Backed up the existing OpenCode plugin: {result.backup}\n")
     elif result.backup is not None:
@@ -1750,6 +1987,17 @@ def _setup_opencode(args: argparse.Namespace) -> int:
             "agent-strace is not on PATH. The plugin runs AGENT_STRACE_BIN, else "
             "~/.local/bin/agent-strace, else agent-strace from OpenCode's PATH.\n"
         )
+    return result, executable
+
+
+def _setup_opencode(args: argparse.Namespace) -> int:
+    """Install the OpenCode plugin that sends OpenCode events to agent-strace."""
+    from . import opencode_setup
+
+    installed = _install_opencode(args)
+    if installed is None:
+        return 1
+    result, executable = installed
     config_path = result.path.parent.parent / "opencode.json"
     sys.stderr.write(
         "\nOpenCode loads the plugin from its plugins folder on the next start. It records "
@@ -1776,7 +2024,8 @@ def _skipped_redact_flag(args: argparse.Namespace, cli: str, product: str) -> tu
             f"Did not apply {flag} to {product}. The plugin hooks use the default, "
             "which redacts secrets.\n"
         )
-    return note, f"agent-strace setup --cli {cli} {flag}".rstrip()
+    scope = " --global" if getattr(args, "global_config", False) else ""
+    return note, f"agent-strace setup{scope} --cli {cli} {flag}".rstrip()
 
 
 def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) -> None:
@@ -1799,6 +2048,61 @@ def _report_copilot_plugin(plugin_dirs: list[Path], args: argparse.Namespace) ->
             f"{user_hooks} already exists and duplicates the plugin hooks. Remove it with: "
             f"rm {shlex.quote(str(user_hooks))}\n"
         )
+
+
+def _report_codex_trust(details: dict, out: TextIO, *, plugin: bool, live: bool) -> None:
+    """Report saved approvals separately from static setup and observed events."""
+    out.write(f"Configured: {details['event_count']}/{details['event_total']} events")
+    if not details["event_count"]:
+        out.write("\n")
+        return
+    out.write(f", redaction: {details['redaction']}\n")
+    statuses = details.get("hook_trust")
+    if plugin:
+        out.write("Trusted: unknown (plugin trust also depends on plugin contents).\n")
+        if not details["missing_events"]:
+            out.write("Trust the plugin hooks after every plugin install or update.\n")
+    elif not statuses or all(status == "unknown" for status in statuses.values()):
+        out.write("Trusted: unknown (unable to compare saved user approvals).\n")
+    else:
+        approval_count = sum(1 for status in statuses.values() if status == "trusted")
+        installed_count = details["event_count"]
+        out.write(
+            f"Trusted: {approval_count}/{installed_count} confirmed and enabled in user config.\n"
+        )
+        if approval_count == installed_count:
+            return
+        for status, label in (
+            ("untrusted", "Needs review"),
+            ("modified", "Changed since approval"),
+            ("disabled", "Disabled"),
+            ("unknown", "Unknown trust"),
+        ):
+            events = [event for event, value in statuses.items() if value == status]
+            if events:
+                out.write(f"{label}: {', '.join(events)}\n")
+    # Live verification and missing-hook diagnostics include their own guidance.
+    if not live and not details["missing_events"]:
+        out.write(f"{CODEX_TRUST_GUIDANCE}\n")
+
+
+def _report_codex_hooks(changed: list[str] | None) -> None:
+    """Show the same trust and capture steps for regular and global setup."""
+    sys.stderr.write("\nCodex hook checklist\n")
+    if changed:
+        sys.stderr.write(f"New or changed hooks to review: {', '.join(changed)}.\n")
+    elif changed is not None:
+        sys.stderr.write(
+            "The agent-trace hooks are unchanged since the previous hooks.json. "
+            "Hooks you already trusted stay trusted.\n"
+        )
+    sys.stderr.write(f"{CODEX_CAPTURE_GUIDANCE}\n")
+
+
+_CODEX_PLUGIN_GUIDANCE = (
+    "Review the plugin hooks after every install or update.\n"
+    f"{CODEX_CAPTURE_GUIDANCE}\n"
+)
 
 
 def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -> None:
@@ -1828,7 +2132,10 @@ def _report_codex_plugin(plugins: list[CodexPlugin], args: argparse.Namespace) -
             f"{hooks_path} already has agent-trace hooks, which duplicate the plugin hooks. "
             f"To keep only the plugin, {codex_hooks_cleanup(hooks_path)}\n"
         )
-    sys.stderr.write("Check the plugin hooks with: agent-strace setup --cli codex --verify\n")
+    sys.stderr.write(
+        "Check the plugin hooks with: agent-strace setup --cli codex --verify\n"
+        f"{_CODEX_PLUGIN_GUIDANCE}"
+    )
 
 
 def _copilot_cloud_redact_env(args: argparse.Namespace) -> dict[str, str]:
@@ -2046,11 +2353,212 @@ def _setup_managed(args: argparse.Namespace, cli: str, verify: bool, live: bool)
     return 0
 
 
+GLOBAL_AGENTS = ("claude", "codex", "gemini", "cursor", "copilot", "opencode")
+
+
+def _setup_cli(args: argparse.Namespace) -> str:
+    """Return the agent(s) setup targets: --cli, else all with --global, else claude."""
+    cli = getattr(args, "cli", None)
+    if cli:
+        return cli
+    return "all" if getattr(args, "global_config", False) else "claude"
+
+
+def _user_cursor_hooks_path() -> Path:
+    # Cursor reads user hooks only from ~/.cursor; CURSOR_CONFIG_DIR is agent-strace's own setting.
+    return Path.home() / ".cursor" / "hooks.json"
+
+
+def _setup_here(enable: bool) -> int:
+    from .global_setup import disable_here, enable_here
+
+    return (enable_here if enable else disable_here)(Path.cwd(), sys.stderr)
+
+
+def _write_planned(name: str, plan) -> None:
+    from .global_setup import write_hook_file
+
+    backup, created = write_hook_file(plan)
+    if plan.unchanged:
+        sys.stderr.write(f"{name} hooks are up to date: {plan.path}\n")
+        return
+    if created:
+        sys.stderr.write(f"Backed up the existing {name} hooks file: {backup}\n")
+    elif backup is not None:
+        sys.stderr.write(f"Preserved existing {name} backup (not overwritten): {backup}\n")
+    sys.stderr.write(f"Wrote {name} hooks: {plan.path}\n")
+    if plan.replaced:
+        sys.stderr.write(
+            f"Replaced {plan.replaced} agent-strace hook{'s' if plan.replaced != 1 else ''} "
+            f"already in {plan.path}\n"
+        )
+
+
+def _setup_global(args: argparse.Namespace, cli: str) -> int:
+    """Write user-level hooks that record only in git repositories (setup --global)."""
+    from .global_scope import claude_plugin_keys
+    from .global_setup import SetupError, plan_hook_merge
+
+    agents = GLOBAL_AGENTS if cli == "all" else (cli,)
+    claude_settings = _claude_config_dir() / "settings.json"
+    claude_plugins: list[str] = []
+    plans = {}
+    # Check everything that can refuse before writing anything.
+    try:
+        if "codex" in agents:
+            problem = _codex_dir_problem(_codex_config_dir())
+            if problem:
+                raise SetupError(problem)
+        if "claude" in agents:
+            claude_plugins = claude_plugin_keys(_read_json_or_none(claude_settings))
+            if not claude_plugins:
+                plans["claude"] = plan_hook_merge(claude_settings, _claude_hooks_config(args), grouped=True)
+        if "cursor" in agents:
+            plans["cursor"] = plan_hook_merge(
+                _user_cursor_hooks_path(), _cursor_hooks_config(args), grouped=False
+            )
+    except SetupError as exc:
+        sys.stderr.write(f"Setup failed: {exc}\nNothing was written.\n")
+        return 1
+
+    written: set[str] = set()
+    codex_needing_trust: list[str] | None = None
+    try:
+        if "claude" in agents:
+            if claude_plugins:
+                plugin = claude_plugins[0]
+                sys.stderr.write(
+                    f"Found the agent-trace Claude Code plugin {plugin} in {claude_settings}; "
+                    "it already registers the agent-strace hooks.\n"
+                    "Did not write Claude Code hooks: Claude Code would run both and record every "
+                    "event twice.\n"
+                    f"To use global hooks instead, turn the plugin off in /plugin (or set "
+                    f"\"{plugin}\": false under enabledPlugins), then run "
+                    "`agent-strace setup --global --cli claude` again.\n"
+                )
+            else:
+                _write_planned("Claude Code", plans["claude"])
+                written.add("claude")
+        if "codex" in agents:
+            codex_plugins = find_codex_plugins(_codex_config_dir())
+            if codex_plugins:
+                _report_codex_plugin(codex_plugins, args)
+            else:
+                previous_path = _codex_config_dir() / "hooks.json"
+                if previous_path.exists():
+                    codex_needing_trust = _codex_hooks_needing_trust(
+                        _read_json_or_none(previous_path), _codex_hooks_config(args)
+                    )
+                hooks_path, backup_path, backup_created = _write_codex_hooks_config(args)
+                if backup_created:
+                    sys.stderr.write(f"Backed up existing OpenAI Codex hooks config: {backup_path}\n")
+                elif backup_path is not None:
+                    sys.stderr.write(
+                        f"Preserved existing OpenAI Codex hooks backup (not overwritten): {backup_path}\n"
+                    )
+                sys.stderr.write(f"Wrote OpenAI Codex hooks: {hooks_path}\n")
+                written.add("codex")
+        if "gemini" in agents:
+            _note_ignored_gemini_config_dir(_gemini_config_dir())
+            manifest_path, hooks_path = _write_gemini_extension(args)
+            sys.stderr.write(f"Wrote Gemini CLI extension: {manifest_path.parent}\n")
+            written.add("gemini")
+        if "cursor" in agents:
+            _write_planned("Cursor (Grok Build)", plans["cursor"])
+            written.add("cursor")
+        if "copilot" in agents:
+            copilot_plugins = find_copilot_plugins(_copilot_config_dir())
+            if copilot_plugins:
+                _report_copilot_plugin(copilot_plugins, args)
+            else:
+                hooks_path = _write_copilot_hooks_config(args)
+                sys.stderr.write(f"Wrote GitHub Copilot CLI hooks: {hooks_path}\n")
+                written.add("copilot")
+    except OSError as exc:
+        sys.stderr.write(f"Setup failed: {exc}\n")
+        return 1
+    if "opencode" in agents:
+        if _install_opencode(args, ("--scope", "user")) is None:
+            return 1
+        written.add("opencode")
+    if not written:
+        return 0
+
+    sys.stderr.write(
+        "\nGlobal hooks record only inside git repositories, into each repository's "
+        ".agent-traces/ (which ignores itself in git). Where a repository has its own "
+        "agent-strace hooks for an agent, the global copy for that agent steps aside.\n"
+        "Turn them off for one repository with: agent-strace setup --disable-here\n"
+        "See what records where with:           agent-strace setup --verify --global\n"
+    )
+    if "codex" in written:
+        _report_codex_hooks(codex_needing_trust)
+    if "cursor" in written:
+        sys.stderr.write(
+            "Grok Build's terminal UI (grok) skips Cursor hooks unless cursor_hook_entries = true "
+            "is under [features] in ~/.grok/config.toml.\n"
+        )
+    if cli in ("cursor", "claude", "all"):
+        _note_grok_build_double_hooks(cli)
+    sys.stderr.write("Replay with: agent-strace replay\n")
+    return 0
+
+
+def _verify_global_scope(cli: str) -> int:
+    """Report which agent-strace hooks record in the current directory (setup --verify --global)."""
+    from . import opencode_setup
+    from .global_scope import claude_plugin_keys
+    from .global_setup import AgentSources, scope_report
+
+    def json_files(directory: Path) -> tuple[Path, ...]:
+        try:
+            return tuple(sorted(directory.glob("*.json")))
+        except OSError:
+            return ()
+
+    claude_settings = _claude_config_dir() / "settings.json"
+    claude_managed = _claude_managed_settings_dir()
+    sources = {
+        "claude": AgentSources(
+            "claude", "Claude Code", (claude_settings,),
+            tuple(claude_plugin_keys(_read_json_or_none(claude_settings))),
+            (claude_managed / "managed-settings.json", *json_files(claude_managed / "managed-settings.d")),
+        ),
+        "codex": AgentSources(
+            "codex", "OpenAI Codex", (_codex_config_dir() / "hooks.json",),
+            tuple(plugin.key for plugin in find_codex_plugins(_codex_config_dir())),
+        ),
+        "gemini": AgentSources(
+            "gemini", "Gemini CLI",
+            (_gemini_config_dir() / "extensions" / "agent-strace" / "hooks" / "hooks.json",
+             _gemini_config_dir() / "settings.json"),
+        ),
+        "cursor": AgentSources("cursor", "Cursor", (_user_cursor_hooks_path(),)),
+        "copilot": AgentSources(
+            "copilot", "GitHub Copilot CLI", json_files(_copilot_config_dir() / "hooks"),
+            tuple(str(path) for path in find_copilot_plugins(_copilot_config_dir())),
+            json_files(_copilot_policy_dir()),
+        ),
+        "opencode": AgentSources("opencode", "OpenCode", (opencode_setup.plugin_path(),)),
+    }
+    agents = [sources[name] for name in (GLOBAL_AGENTS if cli == "all" else (cli,))]
+    status = scope_report(Path.cwd(), agents, sys.stdout, sys.stderr)
+    project, home = Path.cwd(), Path.home()
+    if (
+        {"claude", "cursor"} & {agent.provider for agent in agents}
+        and grok_build_claude_hook_files(project, home)
+        and grok_build_cursor_hook_files(project, home)
+    ):
+        _note_grok_build_double_hooks("claude")
+    return status
+
+
 def cmd_setup(args: argparse.Namespace) -> int | None:
     """Generate hooks configuration, or verify Codex or Claude Code setup read-only."""
-    cli = getattr(args, "cli", "claude") or "claude"
+    cli = _setup_cli(args)
     verify = getattr(args, "verify", False)
     live = getattr(args, "live", False)
+    global_config = getattr(args, "global_config", False)
     requested_session = getattr(args, "session", None)
     if live and not verify:
         sys.stderr.write("setup --live requires --verify.\n")
@@ -2061,6 +2569,43 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
     if getattr(args, "executable", None) and not getattr(args, "managed", False):
         sys.stderr.write("setup --executable requires --managed.\n")
         return 2
+    here = getattr(args, "disable_here", False) or getattr(args, "enable_here", False)
+    if here:
+        flag = "--disable-here" if getattr(args, "disable_here", False) else "--enable-here"
+        others = [
+            name for name, given in (
+                ("--global", global_config),
+                ("--cli", getattr(args, "cli", None)),
+                ("--verify", verify),
+                ("--managed", getattr(args, "managed", False)),
+            ) if given
+        ]
+        if others:
+            sys.stderr.write(f"setup {flag} cannot be combined with {', '.join(others)}.\n")
+            return 2
+        return _setup_here(getattr(args, "enable_here", False))
+    if global_config:
+        if getattr(args, "managed", False):
+            sys.stderr.write(
+                "setup --global writes your user-level hooks; --managed writes machine policy. "
+                "Use one.\n"
+            )
+            return 2
+        if cli == "copilot-cloud":
+            sys.stderr.write(
+                "setup --global writes user-level hooks; --cli copilot-cloud writes files into "
+                "this repository. Run them separately.\n"
+            )
+            return 2
+        if verify:
+            if live:
+                sys.stderr.write(
+                    "setup --verify --global reports where hooks record and cannot be combined "
+                    "with --live.\n"
+                )
+                return 2
+            return _verify_global_scope(cli)
+        return _setup_global(args, cli)
     if getattr(args, "managed", False):
         return _setup_managed(args, cli, verify, live)
     if verify:
@@ -2095,30 +2640,24 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         plugin_files = ", ".join(str(path) for path in plugins[0].hooks_files) if plugins else ""
         if ok:
             if plugins:
-                checked = f"plugin:     {plugins[0].key} ({plugins[0].root})\nhooks:      {plugin_files} "
-                trust = "Trust the plugin hooks after every plugin install or update."
+                checked = f"plugin:     {plugins[0].key} ({plugins[0].root})\nhooks:      {plugin_files}"
             else:
-                checked = f"hooks:      {hooks_path} "
-                trust = (
-                    "Hooks that setup added or changed since your last review, "
-                    "such as PostModelRequest, need trusting."
-                )
+                checked = f"hooks:      {hooks_path}"
             sys.stdout.write(
                 "Codex static hook setup verified.\n"
-                f"{checked}"
-                f"({details['event_count']}/{details['event_total']} events, "
-                f"redaction: {details['redaction']})\n"
+                f"{checked}\n"
                 f"config:     {config_path} ({details['hooks_feature']})\n"
                 f"executable: {details['executable']} ({details['version']})\n"
                 "Not checked: Codex profiles, -c overrides, and project, system, "
                 "or managed config layers.\n"
-                "Not checked: hook trust. Codex runs a hook only after it is trusted in /hooks, "
-                f"and codex exec skips untrusted hooks without a warning. {trust}\n"
-                "This does not prove Codex enabled/trusted hooks or captured an event; "
-                "run a local session and inspect its trace to check actual capture.\n"
             )
+            _report_codex_trust(details, sys.stdout, plugin=bool(plugins), live=live)
             if live:
                 return _verify_live_capture(args, "codex")
+            sys.stdout.write(
+                "Live capture: not checked. Static setup does not prove that Codex recorded a session.\n"
+                "Finish a new session here, then run agent-strace setup --cli codex --verify --live\n"
+            )
             return 0
         if plugins:
             sys.stderr.write(
@@ -2126,22 +2665,27 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
             )
         for message in messages:
             sys.stderr.write(f"Setup verification failed: {message}\n")
-        if any(": missing " in message for message in messages):
+        if "event_count" in details:
+            _report_codex_trust(details, sys.stderr, plugin=bool(plugins), live=live)
+        if details.get("missing_events"):
             if plugins:
                 key = plugins[0].key
                 sys.stderr.write(
                     "Update the plugin to add the missing hooks. For a git marketplace, run "
                     f"`codex plugin marketplace upgrade {key.rpartition('@')[2]}`. For a local "
                     f"marketplace, update its checkout, then run `codex plugin add {key}`. "
-                    "For an install made with npx codex-marketplace, run its add command again. "
-                    "Then trust the new hooks in /hooks, or codex exec skips them without a warning.\n"
+                    "For an install made with npx codex-marketplace, run its add command again.\n"
+                    f"{_CODEX_PLUGIN_GUIDANCE}"
                 )
             else:
                 sys.stderr.write(
-                    "Run agent-strace setup --cli codex to add the missing hooks. Codex treats "
-                    "a hook added to hooks.json as new: trust it in /hooks, or codex exec skips "
-                    "it without a warning.\n"
+                    "Save any custom hooks first. Setup replaces hooks.json.\n"
+                    "Run agent-strace setup --cli codex to add the missing hooks. "
+                    "Keep your original options, including --global if used.\n"
+                    f"{CODEX_CAPTURE_GUIDANCE}\n"
                 )
+        elif any(message.startswith("Missing Codex hooks config:") for message in messages):
+            sys.stderr.write(f"{CODEX_CAPTURE_GUIDANCE}\n")
         return 1
 
     if cli == "copilot-cloud":
@@ -2192,7 +2736,7 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         )
     if cli in ("cursor", "all"):
         hooks_path = _write_cursor_hooks_config(args)
-        sys.stderr.write(f"Wrote Cursor hooks config: {hooks_path}\n")
+        sys.stderr.write(f"Wrote Cursor (Grok Build) hooks config: {hooks_path}\n")
     copilot_plugins: list[Path] = []
     if cli in ("copilot", "all"):
         copilot_plugins = find_copilot_plugins(_copilot_config_dir())
@@ -2213,31 +2757,17 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
 
     if cli in ("codex", "all") and not codex_plugins:
         codex_hooks_path = _codex_config_dir() / "hooks.json"
-        backup_path = codex_hooks_path.with_name(
-            f"{codex_hooks_path.name}.agent-strace.bak"
-        )
-        restore_command = (
-            f"cp {shlex.quote(str(backup_path))} "
-            f"{shlex.quote(str(codex_hooks_path))}"
-        )
+        _report_codex_hooks(codex_needing_trust)
         sys.stderr.write(
-            "\nCodex hook checklist:\n"
-            f"- Put the JSON at {codex_hooks_path} or <repo>/.codex/hooks.json, not {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
-            f"- Restore the pre-agent-trace config, when backed up, with: {restore_command}\n"
-            f"- In {codex_hooks_path.with_name('config.toml')}, remove [features].hooks = false if present.\n"
-            "- Reload Codex, then review and trust command hooks in the Hooks UI or /hooks. "
-            "Hooks added by a newer agent-strace need trusting again; codex exec skips untrusted hooks.\n"
+            "\nCodex configuration and recovery\n"
+            f"- Codex reads {codex_hooks_path} or <repo>/.codex/hooks.json. "
+            f"It ignores {codex_hooks_path.parent / 'hooks' / 'hooks.json'}.\n"
+            f"- In {codex_hooks_path.with_name('config.toml')}, [features].hooks = false disables hooks.\n"
         )
-        if codex_needing_trust:
+        if backup_path is not None and backup_path.is_file():
             sys.stderr.write(
-                "- New or changed since the previous hooks.json, so untrusted until reviewed in "
-                f"/hooks: {', '.join(codex_needing_trust)}. Until then codex exec skips them "
-                "without a warning.\n"
-            )
-        elif codex_needing_trust is not None:
-            sys.stderr.write(
-                "- agent-trace hooks are unchanged since the previous hooks.json; "
-                "hooks you already trusted stay trusted.\n"
+                f"- To restore a previous backup, run cp {shlex.quote(str(backup_path))} "
+                f"{shlex.quote(str(codex_hooks_path))}\n"
             )
 
     if cli == "gemini":
@@ -2255,7 +2785,17 @@ def cmd_setup(args: argparse.Namespace) -> int | None:
         sys.stderr.write(
             "For Cursor, MCP proxy tracing still captures MCP calls; native hooks "
             "capture only the prompt, shell, file-edit, and response events Cursor emits.\n"
+            "Grok Build's terminal UI (grok) skips these hooks unless cursor_hook_entries = true "
+            "is under [features] in ~/.grok/config.toml, and even then it skips "
+            "afterShellExecution and afterFileEdit.\n"
         )
+        if cli == "cursor":
+            sys.stderr.write(
+                "For grok sessions, add the hooks agent-strace setup --cli claude prints to "
+                "~/.claude/settings.json. grok runs them by default, in trusted folders.\n"
+            )
+    if cli in ("cursor", "claude", "all"):
+        _note_grok_build_double_hooks(cli)
     sys.stderr.write("Replay with: agent-strace replay\n")
 
 
@@ -2548,6 +3088,7 @@ def build_parser() -> argparse.ArgumentParser:
     # list
     p_list = sub.add_parser("list", help="list all recorded sessions")
     p_list.add_argument("--tenant", metavar="ID", help="show only sessions for this tenant")
+    p_list.add_argument("--ticket", metavar="ID", help="show only sessions that name this ticket")
 
     # inspect
     p_inspect = sub.add_parser("inspect", help="inspect a session as raw JSON")
@@ -2556,9 +3097,26 @@ def build_parser() -> argparse.ArgumentParser:
     # export
     p_export = sub.add_parser("export", help="export a session")
     p_export.add_argument("session_id", nargs="?", help="session ID or prefix")
-    p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act"],
+    p_export.add_argument("--format", choices=["json", "csv", "ndjson", "otlp", "otlp-genai", "temporal", "eu-ai-act",
+                                               "ocsf", "aw-session", "autofa", "atif"],
                           default="json",
-                          help="output format (temporal preserves an upstream activity parent span)")
+                          help="output format (temporal preserves an upstream activity parent span; ocsf "
+                               "writes commands, file changes and tool calls as OCSF 1.10.0 JSON lines "
+                               "for a SIEM; aw-session "
+                               "writes a gh-aw Unified Agent Session file for gh aw graders run; autofa, "
+                               "experimental, writes one row of NVIDIA AutoFA's trajectory JSONL; atif "
+                               "writes an ATIF v2.0 trajectories document, .atif.jsonl)")
+    p_export.add_argument("--label", choices=["pass", "fail"], default=None,
+                          help="with --format autofa: the session's outcome, written as is_correct and "
+                               "reward (pass is true and 1.0, fail is false and 0.0); without it AutoFA "
+                               "treats the outcome as unknown")
+    p_export.add_argument("--label-from", dest="label_from", choices=["review"], default=None,
+                          help="with --format autofa: derive the outcome from the deterministic review "
+                               "findings (Validation present at medium or high confidence is pass, missing "
+                               "or partial is fail, inconclusive leaves the outcome unknown with the reason "
+                               "recorded); a pass means the session's evidence held up, not that the code "
+                               "is right; checks go to a side file keyed by problem_id because AutoFA "
+                               "drops unknown row fields; cannot be combined with --label")
     p_export.add_argument("--endpoint",
                           help="OTLP/HTTP collector base URL for --format otlp, otlp-genai or temporal; "
                                "spans are POSTed to its /v1/traces path (e.g. http://localhost:4318)")
@@ -2612,7 +3170,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--anonymize-config", dest="anonymize_config", metavar="FILE",
                           help="path to custom anonymization rules YAML file")
     p_export.add_argument("--output", "-o", default="", metavar="FILE",
-                          help="write the export to FILE (json, csv, ndjson and eu-ai-act default to stdout; "
+                          help="write the export to FILE (json, csv, ndjson, eu-ai-act, ocsf, aw-session, autofa and atif "
+                               "default to stdout; "
                                "otlp, otlp-genai and temporal without --endpoint, and --anonymize, "
                                "default to a file named from the session ID)")
     p_export.add_argument("--dry-run", action="store_true",
@@ -2638,6 +3197,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="record event types, timing, IDs and tool names only; omit prompts, responses, "
              "tool input and output, errors, paths and diffs; always redact secrets",
     )
+    # Written by `setup --global`; the hook then applies the global-scope rules.
+    p_hook.add_argument("--scope", choices=list(HOOK_SCOPES), help=argparse.SUPPRESS)
     p_hook.add_argument("event", nargs="?", help="hook event: session-start, session-end, pre-tool, post-tool, post-tool-failure")
 
     # setup (generate agent CLI hooks config)
@@ -2657,19 +3218,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--global",
         dest="global_config",
         action="store_true",
-        help="compatibility flag; Claude setup already targets ~/.claude/settings.json, "
-             "or $CLAUDE_CONFIG_DIR/settings.json when that is set",
+        help="write user-level hooks for every agent (or the one --cli names) that record only "
+             "inside git repositories, and step aside where a repository has its own hooks",
+    )
+    setup_here = p_setup.add_mutually_exclusive_group()
+    setup_here.add_argument(
+        "--disable-here",
+        action="store_true",
+        help="stop global hooks recording in this repository (sets git config "
+             "agent-trace.enabled false in this clone)",
+    )
+    setup_here.add_argument(
+        "--enable-here",
+        action="store_true",
+        help="undo --disable-here for this repository",
     )
     p_setup.add_argument("--cli", choices=["claude", "codex", "gemini", "cursor", "copilot", "copilot-cloud",
                                            "opencode", "all"],
-                         default="claude",
-                         help="agent CLI to configure (default: claude); copilot-cloud writes "
-                              "repository hooks for Copilot cloud agent, and opencode installs "
-                              "an OpenCode plugin; neither is part of all")
+                         default=None,
+                         help="agent CLI to configure (default: claude, or all with --global); "
+                              "copilot-cloud writes repository hooks for Copilot cloud agent, and "
+                              "opencode installs an OpenCode plugin; neither is part of all "
+                              "without --global")
     p_setup.add_argument("--verify", action="store_true",
-                         help="verify installed hooks without changing files: Codex user-level "
-                              "hooks and the config.toml hooks feature flag, or Claude Code "
-                              "settings files (requires --cli codex or --cli claude)")
+                         help="verify installed hooks without changing files: Codex user or plugin "
+                              "hooks, the hooks feature flag and saved user approvals, or Claude Code "
+                              "settings files (requires --cli codex or --cli claude); with "
+                              "--global, report which hooks record in this folder for each agent")
     p_setup.add_argument(
         "--live",
         action="store_true",
@@ -2709,11 +3284,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = sub.add_parser(
         "import",
         help="import a Claude Code transcript, gh-aw aw_session.jsonl, GitHub Copilot "
-             "events.jsonl, Codex rollout or Entire checkpoints")
+             "events.jsonl, Codex rollout, Claude Code Action run or Entire checkpoints")
     p_import.add_argument(
         "path", nargs="?",
         help="path to a Claude Code .jsonl session file, a gh-aw aw_session.jsonl, a GitHub "
-             "Copilot events.jsonl or a Codex rollout-*.jsonl")
+             "Copilot events.jsonl, a Codex rollout-*.jsonl or a Claude Code Action "
+             "execution file")
+    p_import.add_argument(
+        "--grade-firewall", action="store_true",
+        help="grade an original gh-aw session locally (or - for stdin), print only "
+             "aggregate token coverage and network denials, and skip import")
+    p_import.add_argument(
+        "--format", choices=["text", "json"], default=None,
+        help="output format of the --grade-firewall report (default: text)")
     p_import.add_argument(
         "--discover", action="store_true",
         help="list available Claude Code, GitHub Copilot and Codex sessions")
@@ -2739,6 +3322,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--commits", default=None, metavar="RANGE",
         help="with --entire, also import the checkpoints that Entire-Checkpoint trailers "
              "in this git revision range name, such as origin/main..HEAD")
+    p_import.add_argument(
+        "--claude-action", default=None, metavar="FILE",
+        help="import a Claude Code GitHub Action run from its execution file "
+             "(the execution_file output, claude-execution-output.json)")
 
     # explain
     p_explain = sub.add_parser("explain", help="explain a session in plain English")
@@ -2978,6 +3565,12 @@ def build_parser() -> argparse.ArgumentParser:
              "Entire-Checkpoint trailers name",
     )
     add_review_gate_arguments(p_review)
+    p_review.add_argument(
+        "--pr-artifact", dest="pr_artifact", action="store_true",
+        help="also publish the review Markdown to the GitHub pull request's Artifacts tab, "
+             "tied to the reviewed head commit (needs GITHUB_TOKEN or GH_TOKEN); a report "
+             "that cannot be published is one line on stderr and never changes the exit code",
+    )
 
     # postmortem
     p_postmortem = sub.add_parser("postmortem", help="generate a structured postmortem for a failed session")
@@ -3030,15 +3623,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_eval_dataset = eval_sub.add_parser("dataset", help="manage eval datasets")
     dataset_sub = p_eval_dataset.add_subparsers(dest="dataset_command")
+    dataset_default = ".agent-traces/datasets/default.jsonl"
+    dataset_help = "dataset file (default: %(default)s)"
     p_ds_add = dataset_sub.add_parser("add", help="add a session to the dataset")
     p_ds_add.add_argument("--session", required=True, help="session ID to add")
     p_ds_add.add_argument("--label", default="", help="human-readable label")
-    p_ds_add.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl")
-    dataset_sub.add_parser("list", help="list dataset entries").add_argument(
-        "--dataset", default=".agent-traces/datasets/default.jsonl"
-    )
+    p_ds_add.add_argument("--dataset", default=dataset_default, help=dataset_help)
+    p_ds_list = dataset_sub.add_parser("list", help="list dataset entries")
+    p_ds_list.add_argument("--dataset", default=dataset_default, help=dataset_help)
     p_ds_export = dataset_sub.add_parser("export", help="export dataset to JSONL")
-    p_ds_export.add_argument("--dataset", default=".agent-traces/datasets/default.jsonl")
+    p_ds_export.add_argument("--dataset", default=dataset_default, help=dataset_help)
     p_ds_auto = dataset_sub.add_parser("auto", help="auto-populate dataset from sessions by signal filter")
     p_ds_auto.add_argument("--name", default="default",
                            help="dataset name, written to datasets/NAME.jsonl in the trace "
@@ -3754,6 +4348,23 @@ def build_parser() -> argparse.ArgumentParser:
         default="stdio",
         help="transport protocol (default: stdio)",
     )
+    p_mcp.add_argument(
+        "--feedback",
+        action="store_true",
+        help="add a send_feedback tool and log each call's intent and feedback to "
+             "<trace-dir>/mcp-feedback.jsonl (local only)",
+    )
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_command")
+    p_mcp_feedback = mcp_sub.add_parser(
+        "feedback", help="list what agents logged through mcp --feedback, newest first",
+    )
+    p_mcp_feedback.add_argument(
+        "--format", choices=["text", "json"], default="text", help="output format (default: text)",
+    )
+    p_mcp_feedback.add_argument(
+        "--issue-url", dest="issue_url", type=int, metavar="N",
+        help="print a prefilled GitHub issue URL for entry N. It is not opened or sent",
+    )
 
     # auto (auto-instrumentation)
     p_auto = sub.add_parser(
@@ -3809,6 +4420,18 @@ def build_parser() -> argparse.ArgumentParser:
             "(repeatable). Use it for a tunnel or proxy that passes its own "
             "name. Exact match, no wildcards. No effect with --auth-key or "
             "when the server listens on a non-loopback address"
+        ),
+    )
+    p_server.add_argument(
+        "--max-body-bytes",
+        metavar="N",
+        dest="max_body_bytes",
+        type=max_body_bytes,
+        default=None,
+        help=(
+            "answer 413, without reading it, to a POST body over N bytes "
+            "(default: $AGENT_STRACE_MAX_BODY_BYTES, "
+            f"else {DEFAULT_MAX_BODY_BYTES}, which is 16 MiB)"
         ),
     )
     # The server has no SSO. These flags from #163 stay accepted but hidden, so
@@ -4102,6 +4725,7 @@ _TELEMETRY_SUBCOMMAND_ATTRS = (
     "config_watch_command",
     "retention_command",
     "tenant_command",
+    "mcp_command",
 )
 
 
@@ -4117,9 +4741,17 @@ def _telemetry_command_properties(args: argparse.Namespace) -> dict:
         properties["subcommand"] = ".".join(subcommands)
 
     if args.command == "setup":
-        properties["integration"] = getattr(args, "cli", "claude") or "claude"
-        if getattr(args, "verify", False):
-            properties["subcommand"] = "verify"
+        if getattr(args, "disable_here", False):
+            properties["subcommand"] = "disable-here"
+        elif getattr(args, "enable_here", False):
+            properties["subcommand"] = "enable-here"
+        else:
+            # The here flags configure no agent, so only real setups name one.
+            properties["integration"] = _setup_cli(args)
+            if getattr(args, "verify", False):
+                properties["subcommand"] = "verify"
+            elif getattr(args, "global_config", False):
+                properties["subcommand"] = "global"
     elif args.command == "auto":
         framework = getattr(args, "framework", "") or (
             "detect" if getattr(args, "detect", False) else ""
@@ -4294,11 +4926,32 @@ def _normalise_skills_argv(argv: list[str]) -> list[str]:
     return normalised
 
 
+def _parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    # argparse accepts abbreviated options. Even the command position can be
+    # ambiguous when a global option is abbreviated or missing its argument.
+    if "import" not in argv or not any(
+        arg.startswith("--g") and "--grade-firewall".startswith(arg.partition("=")[0]) for arg in argv
+    ):
+        return parser.parse_args(argv)
+
+    # argparse normally echoes unrecognized arguments, including private paths.
+    from contextlib import redirect_stderr
+    from io import StringIO
+
+    try:
+        with redirect_stderr(StringIO()):
+            return parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code:
+            sys.stderr.write("Invalid firewall grading arguments. See agent-strace import --help.\n")
+        raise
+
+
 def main() -> None:
     parser = build_parser()
     raw_argv = sys.argv[1:]
     argv = _normalise_skills_argv(_normalise_policy_argv(raw_argv))
-    args = parser.parse_args(_normalise_eval_argv(argv))
+    args = _parse_cli_args(parser, _normalise_eval_argv(argv))
 
     if not args.command:
         parser.print_help()
@@ -4307,6 +4960,8 @@ def main() -> None:
     # hook subcommand is handled separately (reads stdin)
     if args.command == "hook":
         hook_args = ["--provider", getattr(args, "provider", "claude")]
+        if getattr(args, "scope", None):
+            hook_args += ["--scope", args.scope]
         if getattr(args, "metadata_only", False):
             hook_args.append(METADATA_ONLY_FLAG)
         if args.event:
@@ -4316,6 +4971,10 @@ def main() -> None:
 
     if args.command == "telemetry":
         sys.exit(_product_telemetry.cmd_telemetry(args))
+
+    # Even failed grade-only requests must bypass notice, telemetry and invitations.
+    if args.command == "import" and (args.grade_firewall or args.format is not None):
+        sys.exit(cmd_import(args))
 
     _product_telemetry.maybe_show_telemetry_notice()
 

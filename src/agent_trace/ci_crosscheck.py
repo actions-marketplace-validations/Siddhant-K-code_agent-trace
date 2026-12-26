@@ -19,9 +19,11 @@ import re
 import sys
 import urllib.parse
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from .check_selection import uncovered_failures
 from .fileutil import write_atomic
 from .inert import inert
 from .pr_comment import (
@@ -36,6 +38,7 @@ from .pr_comment import (
     _validate_api_url,
     merge_group_range,
     pull_request_head_sha,
+    pull_request_merged_at,
 )
 
 OUTCOMES = (
@@ -52,6 +55,7 @@ _MAX_SENTENCE = 500
 _MAX_NAME = 100
 _MAX_NAMES = 10
 _MAX_REASON = 200
+_MAX_CACHE_NOTE = 10 * (_MAX_NAME + _MAX_REASON) + 32
 _MAX_CHECK_PAGES = 10
 _PER_PAGE = 100
 _NAMED_IN_DETAIL = 3
@@ -182,6 +186,11 @@ class CIResult:
     pending: tuple[str, ...] = field(default_factory=tuple)
     truncated: bool = False
     reason: str = ""
+    status_notes: tuple[str, ...] = ()
+    status_history_incomplete: bool = False
+    status_notes_omitted: int = 0
+    post_merge: tuple[str, ...] = field(default_factory=tuple)
+    post_merge_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -198,6 +207,11 @@ class CIResult:
             "pending": list(self.pending[:_MAX_NAMES]),
             "truncated": self.truncated,
             "reason": self.reason,
+            **({"status_notes": list(self.status_notes)} if self.status_notes else {}),
+            **({"status_history_incomplete": True} if self.status_history_incomplete else {}),
+            **({"status_notes_omitted": self.status_notes_omitted} if self.status_notes_omitted else {}),
+            **({"post_merge": list(self.post_merge[:_MAX_NAMES])} if self.post_merge else {}),
+            **({"post_merge_count": self.post_merge_count} if self.post_merge_count else {}),
         }
 
     @property
@@ -209,19 +223,28 @@ class CIResult:
         more = len(which) - len(shown)
         return ", ".join(shown) + (f", +{more} more" if more > 0 else "")
 
+    def post_merge_sentence(self) -> str:
+        """One sentence naming checks or statuses that completed after PR merge, or ""."""
+        if not self.post_merge:
+            return ""
+        return f"Completed after merge: {self.names(self.post_merge)}."
+
     def sentence(self) -> str:
         """One sentence on the CI state, for the validation detail."""
         on = f"CI on {self.sha[:7]}"
         if self.state == "failed":
-            return f"{on} failed: {self.names(self.failed)}."
-        if self.state == "pending":
+            base = f"{on} failed: {self.names(self.failed)}."
+        elif self.state == "pending":
             running = f": {self.names(self.pending)}" if self.pending else ""
-            return f"{on} is still running{running}."
-        if self.state == "passed":
-            return f"{on} passed."
-        if self.state == "none":
-            return f"No CI check runs or statuses found on {self.sha[:7]}."
-        return f"CI could not be read: {self.reason}."
+            base = f"{on} is still running{running}."
+        elif self.state == "passed":
+            base = f"{on} passed."
+        elif self.state == "none":
+            base = f"No CI check runs or statuses found on {self.sha[:7]}."
+        else:
+            return f"CI could not be read: {self.reason}."
+        after = self.post_merge_sentence()
+        return f"{base} {after}" if after else base
 
 
 _OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -235,6 +258,24 @@ def _name(value: object) -> str:
     return (_str(value) or "unnamed")[:_MAX_NAME]
 
 
+def _parse_timestamp(value: object) -> datetime | None:
+    """Parse an RFC3339 / ISO-8601 timestamp with timezone into UTC, or None."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
 def classify_ci(
     sha: str,
     repo: str,
@@ -243,6 +284,7 @@ def classify_ci(
     *,
     run_id: str = "",
     truncated: bool = False,
+    merged_at: str = "",
 ) -> CIResult:
     """Classify check runs and commit statuses into one CI state.
 
@@ -254,12 +296,18 @@ def classify_ci(
     completed check run passes on success, neutral or skipped, and fails on
     any other conclusion. A commit status passes on success, is pending on
     pending, and fails otherwise.
+
+    When *merged_at* is a valid ISO-8601 timestamp, completed check runs and
+    non-pending commit statuses that finished after *merged_at* are recorded
+    in ``post_merge`` while remaining part of the aggregate counts and state.
     """
     own = f"/actions/runs/{run_id}/" if run_id else ""
+    merge_ts = _parse_timestamp(merged_at)
     ok = 0
     failed: list[str] = []
     pending: list[str] = []
     own_running: list[str] = []
+    post_merge: list[str] = []
     for run in check_runs:
         if not isinstance(run, dict):
             continue
@@ -271,10 +319,15 @@ def classify_ci(
                 own_running.append(name)
             else:
                 pending.append(name)
-        elif _str(run.get("conclusion")) in _OK_CONCLUSIONS:
-            ok += 1
         else:
-            failed.append(name)
+            if _str(run.get("conclusion")) in _OK_CONCLUSIONS:
+                ok += 1
+            else:
+                failed.append(name)
+            if merge_ts is not None:
+                done_ts = _parse_timestamp(run.get("completed_at"))
+                if done_ts is not None and done_ts > merge_ts:
+                    post_merge.append(name)
     ignored = 0
     if len(own_running) == 1:
         ignored = 1
@@ -291,6 +344,12 @@ def classify_ci(
             pending.append(name)
         else:
             failed.append(name)
+        if merge_ts is not None and state != "pending":
+            done_ts = _parse_timestamp(status.get("updated_at")) or _parse_timestamp(
+                status.get("created_at")
+            )
+            if done_ts is not None and done_ts > merge_ts:
+                post_merge.append(name)
     if failed:
         state = "failed"
     elif pending:
@@ -299,9 +358,13 @@ def classify_ci(
         state = "passed"
     else:
         state = "none"
+    # Count distinct names: the CI line's "+N more" is the names beyond those shown.
+    after_merge = tuple(sorted(set(post_merge)))
     return CIResult(
         state, sha, repo, ok, len(failed), len(pending), ignored,
         tuple(sorted(set(failed))), tuple(sorted(set(pending))), truncated,
+        post_merge=after_merge,
+        post_merge_count=len(after_merge),
     )
 
 
@@ -386,6 +449,67 @@ def _fetch(
     return runs, statuses, truncated
 
 
+def _fetch_status_history(
+    api_url: str, repo: str, sha: str, token: str, opener: Callable[..., Any] | None,
+) -> tuple[list[object], bool]:
+    """Read bounded newest-first history without making it required for CI."""
+    history: list[object] = []
+    for page in range(1, _MAX_CHECK_PAGES + 1):
+        try:
+            batch = _request_json(
+                "GET", f"{api_url}/repos/{repo}/commits/{sha}/statuses?per_page={_PER_PAGE}&page={page}",
+                token, platform="github", opener=opener,
+            )
+        except (PRCommentError, RecursionError):
+            return history, True
+        if not isinstance(batch, list):
+            return history, True
+        history.extend(batch)
+        if len(batch) < _PER_PAGE:
+            return history, False
+    return history, True
+
+
+def _status_notes(latest: Sequence[object], history: Sequence[object]) -> tuple[tuple[str, ...], int]:
+    current = {
+        _str(status.get("context")): status
+        for status in latest
+        if isinstance(status, dict) and _str(status.get("context"))
+    }
+    successful = {name for name, status in current.items() if status.get("state") == "success"}
+    found_latest: set[str] = set()
+    reversals: dict[str, str] = {}
+    for status in history:
+        if not isinstance(status, dict):
+            continue
+        name = _str(status.get("context"))
+        if name not in successful or name in reversals:
+            continue
+        state = _str(status.get("state"))
+        if name not in found_latest:
+            snapshot_id = current[name].get("id")
+            # Anchor to the combined response: a newer update can arrive while
+            # the history is being read, but must not change that snapshot.
+            if state == "success" and (snapshot_id is None or snapshot_id == status.get("id")):
+                found_latest.add(name)
+        elif state in {"failure", "error"}:
+            reversals[name] = state
+
+    notes: list[str] = []
+    omitted = 0
+    for name in sorted(current, key=lambda name: (name not in reversals, name)):
+        description = inert(_str(current[name].get("description"))[:_MAX_REASON])
+        if name in reversals:
+            transition = f"{reversals[name]} -> success"
+            description = f"{transition}; {description}" if description else transition
+        if description:
+            if len(notes) < _MAX_NAMES:
+                notes.append(f"{inert(_name(name))}: {description}")
+            else:
+                omitted += 1
+    return tuple(notes), omitted
+
+
 def _names(value: object) -> tuple[str, ...] | None:
     if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
         return None
@@ -411,15 +535,27 @@ def _load_cache(path: str, repo: str, sha: str) -> CIResult | None:
     counts = [data.get(key) for key in ("ok", "failed_count", "pending_count", "ignored")]
     failed, pending = _names(data.get("failed")), _names(data.get("pending"))
     truncated, reason = data.get("truncated"), data.get("reason")
+    notes = data.get("status_notes", [])
+    history_incomplete = data.get("status_history_incomplete", False)
+    notes_omitted = data.get("status_notes_omitted", 0)
+    post_merge = _names(data.get("post_merge", []))
+    post_merge_count = data.get("post_merge_count", 0)
     if (
         not all(type(count) is int and count >= 0 for count in counts)
-        or failed is None or pending is None
+        or failed is None or pending is None or post_merge is None
         or not isinstance(truncated, bool) or not isinstance(reason, str)
+        or not isinstance(notes, list)
+        or not all(isinstance(note, str) for note in notes)
+        or not isinstance(history_incomplete, bool)
+        or type(notes_omitted) is not int or notes_omitted < 0
+        or type(post_merge_count) is not int or post_merge_count < 0
     ):
         return None
     return CIResult(
         data["state"], sha, repo, *counts, failed, pending, truncated,
         inert(reason)[:_MAX_REASON],
+        tuple(inert(note[:_MAX_CACHE_NOTE]) for note in notes[:_MAX_NAMES]),
+        history_incomplete, notes_omitted, post_merge, post_merge_count,
     )
 
 
@@ -463,7 +599,20 @@ def read_ci(
             runs, statuses, truncated = _fetch(api_url, repo, sha, token, opener)
             result = classify_ci(
                 sha, repo, runs, statuses,
-                run_id=os.environ.get("GITHUB_RUN_ID", "").strip(), truncated=truncated,
+                run_id=os.environ.get("GITHUB_RUN_ID", "").strip(),
+                truncated=truncated,
+                merged_at=pull_request_merged_at(),
+            )
+            history: list[object] = []
+            history_incomplete = False
+            if any(isinstance(status, dict) and status.get("state") == "success" for status in statuses):
+                history, history_incomplete = _fetch_status_history(api_url, repo, sha, token, opener)
+            notes, omitted = _status_notes(statuses, history)
+            result = replace(
+                result,
+                status_notes=notes,
+                status_notes_omitted=omitted,
+                status_history_incomplete=history_incomplete,
             )
         except (TypeError, ValueError, KeyError, RecursionError) as exc:
             raise _CIReadError("GitHub API returned an unexpected response") from exc
@@ -493,6 +642,7 @@ def _session_outcome(
     final: list[dict[str, Any]],
     claim: Claim | None,
     tool_calls: int,
+    described_test: bool = False,
 ) -> tuple[str, str, str] | None:
     if claim is not None:
         for label in sorted({run["label"] for run in tests}):
@@ -507,6 +657,14 @@ def _session_outcome(
                 "claimed_after_failure", _exact(last),
                 f'The agent said "{claim.phrase}" after {label} failed{_code(last)}, '
                 f"and no later {label} run passed.",
+            )
+        if not tests and tool_calls and described_test:
+            # The agent's description only makes the finding less sure. The
+            # command or the description is never repeated here.
+            return (
+                "claimed_not_run", "low",
+                f'The agent said "{claim.phrase}". It described a command as a test run, '
+                "but agent-trace does not recognize it as one, so whether tests ran is unknown.",
             )
         if not tests and tool_calls:
             return (
@@ -528,15 +686,20 @@ def apply_crosscheck(
     tool_calls: int,
     ci: CIResult | None = None,
     reported_passed: bool = False,
+    described_test: bool = False,
 ) -> Any:
     """Return the validation *finding* with the claim and CI cross-check.
 
     *runs* are the session's runs in finish order, as assess_validation
     builds them. *reported_passed* says the finding reports that every last
     run passed without holding the runs, as a review note's ``present``
-    validation does. Only a ``ci_contradicts`` outcome changes the status:
-    ``present`` becomes ``partial``. With no claim, no session outcome and
-    no CI read, the finding comes back unchanged.
+    validation does. *described_test* says the agent described a shell
+    command as a test run; when no recognized test ran, it lowers a
+    ``claimed_not_run`` outcome to low confidence. Only a ``ci_contradicts``
+    outcome changes the status: ``present`` becomes ``partial``. A failure that
+    no later pass covered blocks ``ci_confirms``. With no
+    claim, no session outcome and no CI read, the finding comes back
+    unchanged.
     """
     tests = [run for run in runs if run["kind"] == "test"]
     latest: dict[str, dict[str, Any]] = {}
@@ -547,7 +710,7 @@ def apply_crosscheck(
     noted = reported_passed and not final
     all_passed = from_runs or noted
 
-    session = _session_outcome(tests, final, claim, tool_calls)
+    session = _session_outcome(tests, final, claim, tool_calls, described_test)
     outcome: tuple[str, str, str] | None = None
     if ci is not None and ci.state == "failed" and (claim is not None or all_passed):
         if claim is not None:
@@ -562,7 +725,7 @@ def apply_crosscheck(
         )
     elif session is not None:
         outcome = session
-    elif ci is not None and ci.state == "passed" and all_passed:
+    elif ci is not None and ci.state == "passed" and all_passed and not uncovered_failures(runs):
         runs_named = "the last runs in the review note" if noted else "the session's last test runs"
         outcome = ("ci_confirms", "high", f"CI on {ci.sha[:7]} passed, matching {runs_named}.")
     if claim is None and outcome is None and ci is None:
@@ -571,6 +734,8 @@ def apply_crosscheck(
     sentences = [outcome[2]] if outcome and outcome[2] else []
     if ci is not None and (outcome is None or not outcome[0].startswith("ci_")):
         sentences.append(ci.sentence())
+    elif ci is not None and ci.post_merge:
+        sentences.append(ci.post_merge_sentence())
     facts = dict(finding.facts)
     crosscheck: dict[str, Any] = {
         "outcome": outcome[0] if outcome else None,
@@ -579,6 +744,8 @@ def apply_crosscheck(
     }
     if ci is not None:
         crosscheck["ci"] = ci.to_dict()
+    if outcome is not None and outcome[:2] == ("claimed_not_run", "low"):
+        crosscheck["described_test"] = True
     facts["crosscheck"] = crosscheck
     status = finding.status
     if outcome and outcome[0] == "ci_contradicts" and status == "present":
@@ -590,19 +757,48 @@ def apply_crosscheck(
     return replace(finding, status=status, source=source, detail=detail, facts=facts)
 
 
-def ci_line(facts: dict[str, Any]) -> str:
-    """The text output line for the CI block in validation *facts*, or ""."""
+def _ci_facts(facts: dict[str, Any]) -> dict[str, Any]:
     crosscheck = facts.get("crosscheck")
     ci = crosscheck.get("ci") if isinstance(crosscheck, dict) else None
-    if not isinstance(ci, dict):
+    return ci if isinstance(ci, dict) else {}
+
+
+def ci_history_is_incomplete(facts: dict[str, Any]) -> bool:
+    return _ci_facts(facts).get("status_history_incomplete") is True
+
+
+def ci_note_lines(facts: dict[str, Any]) -> list[str]:
+    """Return the commit-status notes and an overflow marker when needed."""
+    ci = _ci_facts(facts)
+    notes = [inert(note) for note in (ci.get("status_notes") or [])]
+    omitted = ci.get("status_notes_omitted", 0)
+    if type(omitted) is int and omitted > 0:
+        notes.append(f"+{omitted} more")
+    return notes
+
+
+def ci_line(facts: dict[str, Any]) -> str:
+    """The text output line for the CI block in validation *facts*, or ""."""
+    ci = _ci_facts(facts)
+    if not ci:
         return ""
     if ci.get("state") == "unreadable":
         return f"CI: unreadable ({inert(ci.get('reason', ''))})"
     line = f"CI: {inert(ci.get('state', ''))} on {inert(str(ci.get('sha', ''))[:7])}"
+    if ci_history_is_incomplete(facts):
+        line += " (status history incomplete)"
     for key in ("failed", "pending"):
         names = ci.get(key) or []
         if names:
             line += f"; {key}: " + ", ".join(inert(name) for name in names)
+    post_merge = ci.get("post_merge") or []
+    if post_merge:
+        rendered = ", ".join(inert(name) for name in post_merge)
+        total = ci.get("post_merge_count", len(post_merge))
+        extra = total - len(post_merge) if type(total) is int else 0
+        if extra > 0:
+            rendered += f", +{extra} more"
+        line += f"; completed after merge: {rendered}"
     if ci.get("truncated"):
         line += " (more checks than were read)"
     return line
@@ -630,7 +826,9 @@ __all__ = [
     "Claim",
     "OUTCOMES",
     "apply_crosscheck",
+    "ci_history_is_incomplete",
     "ci_line",
+    "ci_note_lines",
     "claim_phrase",
     "classify_ci",
     "crosscheck_line",

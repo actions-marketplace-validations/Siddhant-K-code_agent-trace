@@ -35,6 +35,7 @@ from .event_data import (
     PATH_KEYS,
     is_edit,
     patch_paths,
+    patch_texts,
     require_object_event_data,
     tool_arguments,
 )
@@ -586,8 +587,6 @@ _EDIT_PAIRS = (
     ("old_text", "new_text"),
     ("oldText", "newText"),
 )
-# Argument keys that can hold apply_patch text.
-_PATCH_TEXT_KEYS = ("command", "input", "patch")
 # Event and argument keys that can hold a unified diff.
 _DIFF_KEYS = ("diff", "patch")
 _PATCH_SECTION = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.*)$")
@@ -702,9 +701,8 @@ def _patch_sections(text: str) -> list[tuple[str, int, bool]]:
 
 
 def _patch_text(args: Mapping[str, Any], raw: str | None) -> str | None:
-    candidates = [args.get(key) for key in _PATCH_TEXT_KEYS]
-    candidates.append(raw)
-    for value in candidates:
+    """Return the first patch text (see :func:`patch_texts`) that names a file."""
+    for value in (*patch_texts(args), raw):
         if isinstance(value, str) and patch_paths(value):
             return value
     return None
@@ -900,7 +898,14 @@ LOCAL_REVIEW_WEIGHTS = {
     "committed_after_session": 0.0,
     "reviewed_by_trailer": 0.75,
 }
-_REVIEWED_BY = re.compile(r"^[ \t]*reviewed-by:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+# _reviewers cuts the spaces after the value: a lazy (.*?)[ \t]*$ takes time
+# in the square of a long line's length.
+_REVIEWED_BY = re.compile(r"^[ \t]*reviewed-by:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _reviewers(body: str) -> list[str]:
+    """Return the value of each Reviewed-by trailer in a commit body."""
+    return [match.group(1).rstrip(" \t") for match in _REVIEWED_BY.finditer(body)]
 _TRAILER_EMAIL = re.compile(r"<([^<>]*)>")
 _BARE_EMAIL = re.compile(r"[^\s<>@()\[\]{},;:'\"]+@[^\s<>@()\[\]{},;:'\"]+")
 # A Reviewed-by trailer naming one of these is a bot or coding agent, not a person.
@@ -967,8 +972,8 @@ def _review_for_file(
             continue
         qualifying_commit = True
         if any(
-            _names_other_person(match.group(1), author_email, author_name)
-            for match in _REVIEWED_BY.finditer(body)
+            _names_other_person(reviewer, author_email, author_name)
+            for reviewer in _reviewers(body)
         ):
             signals.add("reviewed_by_trailer")
     if not qualifying_commit:

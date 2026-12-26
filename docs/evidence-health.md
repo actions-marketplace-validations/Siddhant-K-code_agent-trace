@@ -118,6 +118,27 @@ health = assess_evidence_health(
 
 A declared blind spot makes the result `partial` even when the observed event stream is structurally clean. Include the applicable `capture_matrix_version` in the assessment so downstream consumers can interpret provider limitations against the version of the matrix used to declare them. An empty version means the adapter did not supply a reference; it must not be interpreted as verified completeness. This prevents `healthy` from becoming a false claim about activity a provider cannot expose.
 
+### Sessions imported from a Claude Code Action run
+
+[`import --claude-action`](commands.md#claude-code-github-action-runs) reads
+the execution file a Claude Code GitHub Action run wrote. The `session_start`
+it writes records the mode `claude-action-import` and `redaction` as `on` or
+`off`. `health` applies the `claude-code-action` entry of the
+[capture matrix](capture-matrix.md#claude-code-github-action), with the
+capture method `action_output_import`. Its known gaps make every such session
+`partial` with the reason `provider_blind_spot`, never `healthy`:
+
+- The file is read after the run, not captured by hooks while it ran. It is
+  the workflow's own record and is unsigned.
+- The prompt is not in the file, and only assistant messages carry a time.
+- When the run stopped before Claude Code finished, the session ends with
+  status `error` and `result: missing`.
+
+In `review`, the Evidence health finding is then `partial` with high
+confidence, and its facts name the provider `claude-code-action`. With no
+prompt, the Rationale finding is `inconclusive`. See
+[Agents that run in CI](ci-agents.md#claude-code-github-action).
+
 ## External evidence
 
 Other tools record evidence that agent-strace did not capture. `health`,
@@ -146,8 +167,11 @@ with two exceptions that only describe the input: the `commit_trailers`
 signal for a range that could not be read or has no commits, and a signal with
 `facts.read_error` set, such as a logs file that could not be read. A
 `missing` signal never counts. Declared assistance counts too: a pull request
-whose commits carry an `Assisted-by` or `Generated-by` trailer or an agent
-co-author line, such as the Copilot app's, shows agent involvement. A
+whose commits carry an `Assisted-by`, `Generated-by` or `Made-with` trailer,
+an agent co-author line, such as the Copilot app's, Google Jules as author or
+committer, or an author name ending in ` (aider)` shows agent involvement. An
+`aider_name` signal for a committer name alone does not count, because aider
+also marks the committer when it commits a user's uncommitted changes. A
 [git-ai notes or Agent Trace records](git-ai-and-agent-trace.md) signal counts
 only when it attributes at least one line to an agent. The GitHub
 Action uses it to decide whether to post a PR comment when there is no session. It is not graded.
@@ -210,7 +234,17 @@ is turned off. The `session_start` the reader writes records the mode
 where event times came from: `transcript`, `checkpoint_created_at`, or
 `import_time` when the checkpoint gives no time. Without a compact transcript,
 each file in the session's `files_touched` list becomes a `file_write` with
-the source `entire files_touched`. A session is named the
+the source `entire files_touched`. Since Entire CLI 0.13.7, the transcript can
+hold the goal the agent stated with `echo "Entire-Session-Intent: <goal>"`
+and anchors that tie a commit to the turn that wrote it. The `session_start`
+records the latest goal as `session_intent`, whitespace collapsed and cut to
+200 characters as Entire cuts it, and the anchors as `entire_turn_anchors`, a
+list of `{"session": "<agent>:<id>", "turn": "<turn id>"}` in transcript
+order, without duplicates and at most 1,000. An anchor is dropped unless its
+session is `<agent>:<id>` and the agent, the ID and the turn are each 1 to 128
+letters, digits, `.`, `_` or `-`.
+Nothing grades either one yet; [`review`](review.md#the-agents-stated-goal)
+shows the goal in its text output. A session is named the
 way the agent's hooks name it, by the first 16 characters of the agent's own
 session ID, so a session captured by hooks and read from a checkpoint has one
 ID. Older Entire versions put the date before that ID; the dated and undated
@@ -226,7 +260,9 @@ with the reason `provider_blind_spot`, never `healthy`, even when its event
 stream is clean:
 
 - The checkpoint is read after the session, not captured by hooks while it
-  ran. It is the session author's own record and is unsigned.
+  ran. It is the session author's own record. Entire signs its commit when the
+  author's git signs commits, and a good signature shows who wrote the record,
+  not that it is true.
 - The compact transcript leaves out reasoning, system prompts, approval
   decisions and subagent transcripts, and long tool results keep only their
   start and end.
@@ -235,6 +271,16 @@ stream is clean:
 
 In `review`, the Evidence health finding is then `partial` with high
 confidence, and its facts name the provider `entire` and the reason code.
+
+`health` on a session read from a checkpoint also checks the signature on
+each checkpoint the session names, in the current clone, and reports its
+state under `checkpoint_signatures` in JSON and "Checkpoint signatures" in
+text. A checkpoint no longer in the clone is `not_found`. The state never
+changes the health status. The head commit it compares keys with is the pull
+request head in a pull request job, else the end of `--commits`, else `HEAD`.
+See
+[Checkpoint signatures](review.md#checkpoint-signatures) for the states.
+
 For the reviewer workflow, see
 [Review PRs from Entire users](review.md#review-prs-from-entire-users).
 
@@ -283,7 +329,7 @@ counts.
 
 ### Claude Code sessions and declared assistance
 
-Four more commit signals show that an agent took part. They are read on every
+More commit signals show that an agent took part. They are read on every
 line of every commit in the range, like `Agent-Logs-Url`, so squash-merge
 bodies count. They differ from the signals above in one way: they are added
 only when found. These lines are optional and easy to strip, and Claude Code
@@ -317,6 +363,10 @@ A value that is not short plain text (letters, digits, spaces and
 `._:+/()[],@-`, at most 100 characters) is never printed: its signals share an
 empty subject and `facts.value` is `null`.
 
+**`made_with`.** Grok Build (formerly Cursor) adds a `Made-with: Cursor`
+trailer to the commits it makes. Like the trailers above, there is one signal
+per distinct value. When the value is `Cursor`, `facts.agent` is `cursor`.
+
 **`agent_coauthor`.** Agents add a `Co-authored-by` line with a fixed
 address. The address identifies the agent; the name is reported in
 `facts.names` but never used to match, because Claude Code puts the model in
@@ -328,22 +378,51 @@ it, such as `Claude Opus 4.5`:
 | `noreply@openai.com` | `codex`, OpenAI Codex |
 | `cursoragent@cursor.com` | `cursor`, Cursor |
 | `223556219+Copilot@users.noreply.github.com` | `copilot`, the GitHub Copilot CLI and app |
+| `aider@aider.chat` | `aider`, aider |
+| `copilot@github.com` | `copilot`, VS Code, at low confidence |
 
-There is one signal per agent. The Copilot cloud agent co-author is reported
-only by the `copilot_agent_logs` signal above.
+There is one signal per agent, and a separate one for `copilot@github.com`,
+with the address in `facts.address`. The Copilot cloud agent co-author is
+reported only by the `copilot_agent_logs` signal above.
+
+VS Code adds `Co-authored-by: Copilot <copilot@github.com>` through its
+`git.addAICoAuthor` setting. VS Code 1.117 turned it on by default for all AI
+features, including inline completions, and a bug added it even with AI
+features turned off (microsoft/vscode#313064). 1.118 narrowed the default to
+chat and agent changes, and 1.119 turned it off again. The line alone does not
+show that Copilot wrote part of the change, so its signal is low confidence.
+See [Disclosure](review.md#observed) for what to do when it fails a check.
+
+**`agent_author`.** Google Jules commits as `google-labs-jules[bot]` with the
+noreply address of bot ID 161369871. A commit with Jules as author or
+committer, matched by either one, gives one `jules` signal with `authored` and
+`committed` counts in `facts`.
+
+**`aider_name`.** aider can append ` (aider)` to the git author and committer
+names, which it did by default before 0.85.0, when the `aider@aider.chat`
+co-author line replaced it. It marks the author only for changes aider wrote,
+and the committer of every commit it makes, including the user's uncommitted
+changes it commits before editing a file. So a committer suffix alone does not
+show that aider wrote the change. There is one signal for author suffixes, and
+one for commits where only the committer has it, with `facts.committed_only`
+set. Only the first shows agent involvement. The match is exact and
+case-sensitive.
 
 | Signal | Status | Confidence |
 |---|---|---|
 | A `Claude-Session` trailer with a claude.ai session URL | `present` | low. The session is not read, and it may be private. |
 | A `Claude-Session` trailer with any other value | `inconclusive` | medium |
-| An `Assisted-by` or `Generated-by` trailer | `inconclusive` | medium. It declares assistance but links no session log. |
+| An `Assisted-by`, `Generated-by` or `Made-with` trailer | `inconclusive` | medium. It declares assistance but links no session log. |
 | A `Co-authored-by` line with an agent address | `inconclusive` | medium. It shows the agent took part but links no session log. |
+| A `Co-authored-by` line with `copilot@github.com` | `inconclusive` | low. VS Code can add it without Copilot writing the change. |
+| Google Jules as author or committer | `inconclusive` | medium. The commits link no session log. |
+| An author or committer name ending in ` (aider)` | `inconclusive` | low. A name is easy to edit. |
 | None of these in the range | no signal | |
 
 At most 500 commits are read, as for the signals above, so a commit count can
 be a floor. JSON output names the source of each signal, so a consumer can
-tell a declaration (`assisted_by`, `generated_by`, `agent_coauthor`) from a
-link to evidence (`claude_session`).
+tell a declaration (`assisted_by`, `generated_by`, `made_with`,
+`agent_coauthor`, `aider_name`) from a link to evidence (`claude_session`).
 
 ### Claude Code OpenTelemetry
 
@@ -406,6 +485,16 @@ step.
   `codex-rs/ext/git-attribution` source in
   [openai/codex](https://github.com/openai/codex), and commits made by Cursor's
   agent and by the GitHub Copilot app.
+- Grok Build: [Git integration](https://docs.grok.com/build/agents-window/help/integrations/git)
+  for the `Made-with` trailer, and the footer on the PR descriptions it writes,
+  such as elastic/docs-content#9845.
+- Google Jules: commits by `google-labs-jules[bot]`, GitHub user ID 161369871.
+- aider: [Git integration](https://aider.chat/docs/git.html) for the
+  co-author line and the `--attribute-author` and `--attribute-committer`
+  name suffixes.
+- VS Code: microsoft/vscode#314311 for the `git.addAICoAuthor` defaults,
+  microsoft/vscode#313064 for the bug, and microsoft/vscode#313931 for the
+  1.119 default.
 - git-ai: [Git AI Standard v3.0.0](https://github.com/git-ai-project/git-ai/blob/main/specs/git_ai_standard_v3.0.0.md).
 - Agent Trace: [agent-trace.dev](https://agent-trace.dev/), RFC v0.1.0.
 

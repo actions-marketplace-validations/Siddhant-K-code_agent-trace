@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -177,6 +178,140 @@ class TestScoreFilesScoped(unittest.TestCase):
             for i, p in enumerate(paths)
         ]
 
+    def test_absolute_write_under_relative_scope(self):
+        events = self._write_events(["/home/dev/repo/src/a.py"])
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "/home/dev/repo"
+        store.update_meta(meta)
+        result = run_scorer("files_scoped", {"allowed_paths": ["src/"]}, events, store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_relative_patch_under_absolute_scope(self):
+        patch = "*** Begin Patch\n*** Update File: src/a.py\n*** End Patch"
+        event = _make_event(EventType.TOOL_CALL, 0.0, tool_name="apply_patch", arguments={"patch": patch})
+        store, tmp = _make_store([event])
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "/home/dev/repo"
+        store.update_meta(meta)
+        config = {"allowed_paths": ["/home/dev/repo/src/"]}
+        result = run_scorer("files_scoped", config, [event], store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_dot_prefix(self):
+        events = self._write_events(["./src/a.py"])
+        self.assertEqual(score_files_scoped(events, ["src/"]).score, 1.0)
+
+    def test_relative_escape_preserves_recorded_path(self):
+        events = self._write_events(["src/../.env"])
+        result = score_files_scoped(events, ["src/"])
+        self.assertEqual(result.score, 0.0)
+        self.assertIn("src/../.env", result.reason)
+
+    def test_absolute_escape(self):
+        events = self._write_events(["/home/dev/repo/src/../../.ssh/config"])
+        self.assertEqual(score_files_scoped(events, ["/home/dev/repo/src/"]).score, 0.0)
+
+    def test_sibling_is_outside(self):
+        events = self._write_events(["src-old/a.py"])
+        self.assertEqual(score_files_scoped(events, ["src"]).score, 0.0)
+
+    def test_missing_working_dir_keeps_absolute_and_relative_paths_separate(self):
+        events = self._write_events(["src/a.py", "/home/dev/repo/src/a.py"])
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        for allowed in ["src/", "/home/dev/repo/src/"]:
+            with self.subTest(allowed=allowed):
+                config = {"allowed_paths": [allowed]}
+                result = run_scorer("files_scoped", config, events, store, "s1")
+                self.assertEqual(result.score, 0.5)
+
+    def test_normalized_scope_includes_itself_and_descendants(self):
+        events = self._write_events(["src", "src//a.py"])
+        for allowed in ["src", "src/", "./lib/../src//"]:
+            with self.subTest(allowed=allowed):
+                self.assertEqual(score_files_scoped(events, [allowed]).score, 1.0)
+
+    def test_current_directory_and_root_without_working_dir(self):
+        events = self._write_events(["src/a.py", "../outside", "/etc/hosts"])
+        for allowed, outside in [(".", "../outside, /etc/hosts"), ("/", "src/a.py, ../outside")]:
+            with self.subTest(allowed=allowed):
+                result = score_files_scoped(events, [allowed])
+                self.assertAlmostEqual(result.score, 1 / 3)
+                self.assertIn(outside, result.reason)
+
+    def test_current_directory_without_working_dir_excludes_other_roots(self):
+        for path in [
+            "~/.ssh/config", "C:\\Windows\\win.ini", "C:/Windows/win.ini",
+            "file:///etc/passwd", "\\Windows\\win.ini", "..\\x",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(score_files_scoped(self._write_events([path]), ["."]).score, 0.0)
+
+    def test_parent_reference_does_not_remove_another_root(self):
+        for path, allowed in [
+            ("~/../.ssh/id_rsa", "."),
+            ("file:///../etc/passwd", "."),
+            ("\\Windows/../x", "."),
+            ("~/../src/a.py", "src"),
+            ("file:///../etc/passwd", "etc"),
+        ]:
+            with self.subTest(path=path, allowed=allowed):
+                result = score_files_scoped(self._write_events([path]), [allowed])
+                self.assertEqual(result.score, 0.0)
+                self.assertIn(path, result.reason)
+
+    def test_parent_reference_within_the_same_root(self):
+        for path, allowed in [
+            ("src/lib/../a.py", "src"),
+            ("src/../a.py", "."),
+            ("/repo/src/../a.py", "/repo"),
+            ("~/src/../a.py", "~/"),
+            ("file:///repo/src/../a.py", "file:///repo"),
+        ]:
+            with self.subTest(path=path, allowed=allowed):
+                self.assertEqual(score_files_scoped(self._write_events([path]), [allowed]).score, 1.0)
+
+    def test_session_start_cwd_without_attribution(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="/home/dev/repo")
+        events = [start, *self._write_events(["/home/dev/repo/src/a.py", "src/b.py"])]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        for allowed in ["src/", "/home/dev/repo/src/"]:
+            with self.subTest(allowed=allowed):
+                result = run_scorer("files_scoped", {"allowed_paths": [allowed]}, events, store, "s1")
+                self.assertEqual(result.score, 1.0)
+
+    def test_working_dir_takes_precedence_over_session_start_cwd(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="/other")
+        events = [start, *self._write_events(["/repo/src/a.py"])]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "/repo"
+        store.update_meta(meta)
+        result = run_scorer("files_scoped", {"allowed_paths": ["src"]}, events, store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_relative_working_dir_falls_back_to_session_start_cwd(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="/repo")
+        events = [start, *self._write_events(["/repo/src/a.py"])]
+        store, tmp = _make_store(events)
+        self.addCleanup(tmp.cleanup)
+        meta = store.load_meta("s1")
+        meta.attribution["working_dir"] = "relative"
+        store.update_meta(meta)
+        result = run_scorer("files_scoped", {"allowed_paths": ["src"]}, events, store, "s1")
+        self.assertEqual(result.score, 1.0)
+
+    def test_relative_session_start_cwd_is_ignored(self):
+        start = _make_event(EventType.SESSION_START, 0.0, cwd="repo")
+        events = [start, *self._write_events(["../repo/src/a.py"])]
+        result = run_scorer("files_scoped", {"allowed_paths": ["src"]}, events)
+        self.assertEqual(result.score, 0.0)
+
     def test_all_in_scope(self):
         events = self._write_events(["src/main.py", "src/utils.py"])
         result = score_files_scoped(events, allowed_paths=["src/"])
@@ -207,6 +342,66 @@ class TestScoreFilesScoped(unittest.TestCase):
         events = self._write_events(["src/ok.py", "/etc/bad"])
         result = score_files_scoped(events, allowed_paths=["src/"])
         self.assertAlmostEqual(result.score, 0.5)
+
+    def test_file_write_under_an_edit_is_not_counted_twice(self):
+        inside, outside = self._write_events(["src/a.py", "docs/b.py"])
+        child = TraceEvent(event_type=EventType.FILE_WRITE, timestamp=0.5, session_id="s1",
+                           parent_id=inside.event_id, data={"path": "src/a.py"})
+        result = score_files_scoped([inside, child, outside], allowed_paths=["src/"])
+        self.assertEqual(result.score, 0.5)
+
+    def test_out_of_scope_edits(self):
+        for tool, arguments in [
+            ("Edit", {"file_path": "docs/a.py"}),
+            ("MultiEdit", {"file_path": "docs/a.py"}),
+            ("NotebookEdit", {"notebook_path": "docs/a.ipynb"}),
+            ("edit_file", {"target_file": "docs/a.py"}),
+            ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: docs/a.py\n*** End Patch"}),
+        ]:
+            with self.subTest(tool=tool):
+                event = _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                                    tool_name=tool, arguments=arguments)
+                result = score_files_scoped([event], allowed_paths=["src/"])
+                self.assertEqual(result.score, 0.0)
+                self.assertFalse(result.passed)
+
+    def test_apply_patch_counts_each_file(self):
+        patch = "*** Begin Patch\n*** Add File: src/a.py\n+x\n*** Add File: docs/b.py\n+y\n*** End Patch"
+        event = _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                            tool_name="apply_patch", arguments={"input": patch})
+        result = score_files_scoped([event], allowed_paths=["src/"])
+        self.assertEqual(result.score, 0.5)
+        self.assertFalse(result.passed)
+
+    def test_in_scope_edit_counts_alongside_read(self):
+        events = [
+            _make_event(EventType.TOOL_CALL, 0.0, "s1",
+                        tool_name="Read", arguments={"file_path": "docs/a.py"}),
+            _make_event(EventType.TOOL_CALL, 1.0, "s1",
+                        tool_name="MultiEdit", arguments={"file_path": "src/a.py"}),
+        ]
+        result = score_files_scoped(events, allowed_paths=["src/"])
+        self.assertEqual(result.score, 0.5)
+
+    def test_other_tools_with_a_path_do_not_raise_the_score(self):
+        events = self._write_events(["src/ok.py", "/etc/bad"])
+        events += [
+            _make_event(EventType.TOOL_CALL, 2.0 + i, "s1",
+                        tool_name="Grep", arguments={"pattern": "x", "path": "src/"})
+            for i in range(8)
+        ]
+        result = score_files_scoped(events, allowed_paths=["src/"], threshold=0.8)
+        self.assertAlmostEqual(result.score, 0.5)
+        self.assertFalse(result.passed)
+
+    def test_path_argument_counts_as_a_file_operation(self):
+        events = [
+            _make_event(EventType.TOOL_CALL, float(i), "s1",
+                        tool_name="view", arguments={"path": p})
+            for i, p in enumerate(["src/a.py", "src/b.py", "src/c.py", "/etc/bad"])
+        ]
+        result = score_files_scoped(events, allowed_paths=["src/"])
+        self.assertAlmostEqual(result.score, 0.75)
 
     def test_report_passed_failed_are_live(self):
         from agent_trace.eval.runner import EvalReport
@@ -482,6 +677,64 @@ class TestFormatCompare(unittest.TestCase):
         self.assertIn("cmp1", output)
         self.assertIn("cmp2", output)
         self.assertIn("no_errors", output)
+
+    def test_compare_shows_unmatched_scorer_occurrence_as_unavailable(self):
+        source = EvalConfig(scorers=[ScorerConfig(type="no_errors")])
+        target = EvalConfig(scorers=[ScorerConfig(type="no_errors")] * 2)
+        report_a = run_eval(self.store_a, "cmp1", source)
+        report_b = run_eval(self.store_b, "cmp2", target)
+        output = io.StringIO()
+        format_compare(report_a, report_b, out=output)
+        rows = [line.split() for line in output.getvalue().splitlines()
+                if line.strip().startswith("no_errors")]
+        self.assertEqual(rows, [
+            ["no_errors", "[1]", "1.00", "0.00", "-1.00"],
+            ["no_errors", "[2]", "n/a", "0.00", "n/a"],
+        ])
+
+    def test_cli_compare_preserves_repeated_scorers(self):
+        store, tmp = _make_store([
+            _make_event(EventType.ASSISTANT_RESPONSE, 1.0, "baseline", text="alpha"),
+        ], "baseline")
+        self.addCleanup(tmp.cleanup)
+        store.create_session(SessionMeta(session_id="candidate", started_at=1.0))
+        store.append_event("candidate", _make_event(
+            EventType.ASSISTANT_RESPONSE, 1.0, "candidate", text="beta",
+        ))
+        config = Path(tmp.name) / "evals.yaml"
+        config.write_text(
+            "scorers:\n"
+            "  - type: regex\n"
+            "    pattern: alpha\n"
+            "  - type: no_errors\n"
+            "  - type: regex\n"
+            "    pattern: beta\n",
+            encoding="utf-8",
+        )
+
+        def cli(*args):
+            return subprocess.run([
+                sys.executable, "-m", "agent_trace.cli", "--trace-dir", tmp.name, "eval", *args,
+                "--config", str(config),
+            ], capture_output=True, encoding="utf-8", env=_no_telemetry.without_telemetry(os.environ))
+
+        for session, scores in (("baseline", [1, 1, 0]), ("candidate", [0, 1, 1])):
+            result = cli("run", session, "--format", "json")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            results = json.loads(result.stdout)["results"]
+            self.assertEqual([row["scorer"] for row in results], ["regex", "no_errors", "regex"])
+            self.assertEqual([row["score"] for row in results], scores)
+
+        result = cli("compare", "baseline", "candidate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split() for line in result.stdout.splitlines()
+                if line.strip().startswith(("no_errors", "regex", "Weighted score"))]
+        self.assertEqual(rows, [
+            ["no_errors", "1.00", "1.00", "+0.00"],
+            ["regex", "[1]", "1.00", "0.00", "-1.00"],
+            ["regex", "[2]", "0.00", "1.00", "+1.00"],
+            ["Weighted", "score", "0.67", "0.67", "+0.00"],
+        ])
 
 
 # ---------------------------------------------------------------------------

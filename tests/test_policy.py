@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from agent_trace.audit import Policy, _url_allowed, audit_session
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.policy import (
     PolicySuggestion,
@@ -101,6 +102,17 @@ class TestObserveSession(unittest.TestCase):
         obs = observe_session(store, sid)
         self.assertIn("output.txt", obs["files_written"])
 
+    def test_writes_files_with_every_edit_tool(self):
+        store, sid = _make_store_with_session([
+            _tool("MultiEdit", file_path="src/a.py"),
+            _tool("apply_patch", command=(
+                "*** Begin Patch\n*** Add File: src/b.py\n+x\n*** Delete File: src/c.py\n*** End Patch"
+            )),
+        ])
+        self.assertEqual(
+            observe_session(store, sid)["files_written"], ["src/a.py", "src/b.py", "src/c.py"],
+        )
+
     def test_bash_commands(self):
         events = [
             TraceEvent(event_type=EventType.TOOL_CALL, data={
@@ -122,6 +134,36 @@ class TestObserveSession(unittest.TestCase):
         store, sid = _make_store_with_session(events)
         obs = observe_session(store, sid)
         self.assertIn("api.example.com", obs["network_hosts"])
+
+    def test_audit_allows_the_hosts_of_the_generated_policy(self):
+        store, sid = _make_store_with_session([
+            TraceEvent(
+                event_type=EventType.TOOL_CALL,
+                data={"tool_name": "Bash", "arguments": {"command": command}},
+            )
+            for command in ('curl "https://api.example.com"', "curl https://example.org|jq .")
+        ])
+        policy = render_policy_json(suggest_policy(store, [sid]))
+        self.assertEqual(policy["network"]["allow"], ["api.example.com", "example.org"])
+        path = os.path.join(tempfile.mkdtemp(), "policy.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(policy, f)
+        self.assertEqual(audit_session(store, sid, policy_path=path).denied, [])
+
+    def test_a_host_with_a_glob_becomes_no_pattern(self):
+        store, sid = _make_store_with_session([
+            TraceEvent(
+                event_type=EventType.TOOL_CALL,
+                data={"tool_name": "Bash", "arguments": {"command": command}},
+            )
+            for command in ("curl 'https://*.github.com/'", "curl 'https://[a-z]*.com/'", "curl 'http://[::1]/'")
+        ])
+        allow = render_policy_json(suggest_policy(store, [sid]))["network"]["allow"]
+        policy = Policy(network_deny_all=True, network_allow=allow)
+        self.assertFalse(_url_allowed("api.github.com", policy))
+        self.assertFalse(_url_allowed("evil.com", policy))
+        # Unquoted, the shell can turn [::1] into a one-character file name.
+        self.assertFalse(_url_allowed("[::1]", policy))
 
 
 class TestSuggestPolicy(unittest.TestCase):
@@ -155,11 +197,11 @@ class TestSuggestPolicy(unittest.TestCase):
         self.assertIn("allow", policy["commands"])
 
 
-# A payload with no whitespace and no slash, for a value that cannot hold
-# them: a command pattern keeps only the first word of a command, and a host
-# ends at whitespace or a slash.
-WORD = "A\x1b]52;c;aWQK\x07B\x1b[2KC\x9bD\u202eE"
-WORD_TEXT = r"A\x1b]52;c;aWQK\x07B\x1b[2KC\x9bD\u202eE"
+# A payload with no whitespace, slash or semicolon, for a value that cannot
+# hold them: a command pattern keeps only the first word of a command, and a
+# host ends at whitespace, a slash or a semicolon.
+WORD = "A\x1b]52,c,aWQK\x07B\x1b[2KC\x9bD\u202eE"
+WORD_TEXT = r"A\x1b]52,c,aWQK\x07B\x1b[2KC\x9bD\u202eE"
 WORD_PLAIN = "café✓日本語😀"
 
 
@@ -268,10 +310,75 @@ class TestPolicyGenerateShowsTraceTextAsText(unittest.TestCase):
             _tool("bash", command=WORD),
             _tool("bash", command=f"curl https://{WORD}/x"),
         ]))
-        self.assertEqual(policy["files"]["read"]["allow"], [_escapes.PAYLOAD])
-        self.assertEqual(policy["files"]["write"]["allow"], [_escapes.PAYLOAD])
-        self.assertEqual(policy["commands"]["allow"], [WORD, "curl *"])
-        self.assertEqual(policy["network"]["allow"], [WORD])
+        # The escape codes stay as they are. Only the glob character "[" is
+        # written as "[[]", so each entry matches only itself.
+        payload, word = _escapes.PAYLOAD.replace("[", "[[]"), WORD.replace("[", "[[]")
+        self.assertEqual(policy["files"]["read"]["allow"], [payload])
+        self.assertEqual(policy["files"]["write"]["allow"], [payload])
+        self.assertEqual(policy["commands"]["allow"], [word, "curl *"])
+        self.assertEqual(policy["network"]["allow"], [word])
+
+
+class TestGeneratedPolicyMatchesOnlyWhatTheSessionsTouched(unittest.TestCase):
+    """audit reads each policy entry with fnmatch, so policy generate writes a
+    "*", "?" or "[" from a trace as a literal."""
+
+    def _policy(self, events):
+        store, sid = _make_store_with_session(events)
+        return store, sid, render_policy_json(suggest_policy(store, [sid]))
+
+    def _denied(self, policy, events, store=None, sid=None):
+        """Return the calls that audit denies in a session against *policy*."""
+        if store is None:
+            store, sid = _make_store_with_session(events)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, ".agent-scope.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(policy, f)
+            return audit_session(store, sid, path).denied
+
+    def test_paths_with_glob_characters_allow_the_session_itself(self):
+        store, sid, policy = self._policy([
+            _tool("read", file_path="pages/[id].tsx"),
+            _tool("glob", pattern="src/*.py"),
+            _tool("write", file_path="app/[slug]/page.tsx"),
+        ])
+        self.assertEqual(policy["files"]["read"]["allow"], ["pages/[[]id].tsx", "src/[*].py"])
+        self.assertEqual(policy["files"]["write"]["allow"], ["app/[[]slug]/page.tsx"])
+        self.assertEqual(self._denied(policy, None, store, sid), [])
+        for other in ("pages/i.tsx", "pages/d.tsx", "src/secret.py", ".env"):
+            with self.subTest(other):
+                self.assertEqual(len(self._denied(policy, [_tool("read", file_path=other)])), 1)
+
+    def test_hosts_and_commands_from_a_trace_allow_nothing_else(self):
+        _, _, policy = self._policy([
+            _tool("bash", command="curl 'https://*.github.com/'"),
+            _tool("bash", command="curl 'https://[a-z]*.com/'"),
+            _tool("bash", command="* --version"),
+            _tool("bash", command="?"),
+        ])
+        self.assertIn("[*] *", policy["commands"]["allow"])
+        self.assertIn("[?]", policy["commands"]["allow"])
+        for command in ("curl https://api.github.com/x", "curl https://evil.com/x", "rm -rf /", "x"):
+            with self.subTest(command):
+                self.assertEqual(len(self._denied(policy, [_tool("bash", command=command)])), 1)
+
+    def test_a_shared_directory_still_becomes_a_recursive_pattern(self):
+        _, _, policy = self._policy(
+            [_tool("read", file_path=f"src/{name}.py") for name in "abc"]
+            + [_tool("read", file_path=f"[id]/{name}.tsx") for name in "abc"]
+        )
+        self.assertEqual(policy["files"]["read"]["allow"], ["[[]id]/**", "src/**"])
+        for path, denied in (("[id]/d.tsx", 0), ("src/pkg/d.py", 0), ("i/d.tsx", 1)):
+            with self.subTest(path):
+                self.assertEqual(len(self._denied(policy, [_tool("read", file_path=path)])), denied)
+
+    def test_patterns_that_did_not_come_from_a_trace_are_kept(self):
+        policy = render_policy_json(_suggestion(
+            file_read_patterns=["docs/*.md"], cmd_patterns=["git *"],
+        ))
+        self.assertEqual(policy["files"]["read"]["allow"], ["docs/*.md"])
+        self.assertEqual(policy["commands"]["allow"], ["git *"])
 
 
 if __name__ == "__main__":

@@ -27,12 +27,10 @@ from .correlation import correlate_tool_events
 from .cost import cost_inputs_captured, estimate_cost
 from .entire_checkpoint import EntireCheckpointError
 from .event_data import (
+    PATCH_TOOLS,
     NonObjectEventDataError,
     UnusableTimestampError,
-    change_paths,
-    event_paths,
-    patch_paths,
-    tool_arguments,
+    patch_targets as _patch_targets,
     require_object_event_data,
     require_usable_timestamps,
 )
@@ -133,28 +131,12 @@ def _path_from_event(event: TraceEvent) -> str:
 
 
 def _is_apply_patch(event: TraceEvent) -> bool:
+    """True for a call to a PATCH_TOOLS tool, such as ``apply_patch`` or
+    OpenCode's ``patch``."""
     return (
         event.event_type == EventType.TOOL_CALL
-        and str(event.data.get("tool_name", "")).lower() == "apply_patch"
+        and str(event.data.get("tool_name", "")).lower() in PATCH_TOOLS
     )
-
-
-# Arguments that hold ``apply_patch`` text; hooked Codex calls use ``command``.
-_PATCH_TEXT_KEYS = ("command", "input", "patch")
-
-
-def _patch_targets(event: TraceEvent) -> list[str]:
-    """Files an ``apply_patch`` call writes: paths in its patch text (the
-    whole arguments, or a ``command``, ``input`` or ``patch`` argument),
-    path arguments and an imported Codex ``changes`` argument."""
-    paths = event_paths(event, "apply_patch")
-    args = tool_arguments(event)[0]
-    for key in _PATCH_TEXT_KEYS:
-        text = args.get(key)
-        if isinstance(text, str):
-            paths.extend(patch_paths(text))
-    paths.extend(change_paths(args.get("changes")))
-    return [path.strip() for path in dict.fromkeys(paths) if path.strip()]
 
 
 def _patch_refused(result: TraceEvent) -> bool:
@@ -176,8 +158,9 @@ def _patch_refused(result: TraceEvent) -> bool:
 
 
 def _unapplied_patches(events: list[TraceEvent]) -> set[int]:
-    """Indexes of ``apply_patch`` calls whose one correlated result says the
-    patch failed or was declined, so it changed no file."""
+    """Indexes of patch calls (see :func:`_is_apply_patch`) whose one
+    correlated result says the patch failed or was declined, so it changed
+    no file."""
     if not any(map(_is_apply_patch, events)):
         return set()
     correlation = correlate_tool_events(events)
@@ -193,9 +176,9 @@ def _file_activity(
     """Return explicit file event ``(reads, writes, redundant reads)``.
 
     With ``cwd``, paths are made relative to it first, so ``/tmp/x/a.py``,
-    ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. An
-    ``apply_patch`` call writes every file it names, unless its result says
-    it failed or was declined.
+    ``/private/tmp/x/a.py`` and ``./a.py`` count as one file. A patch call,
+    such as ``apply_patch`` or OpenCode's ``patch``, writes every file it
+    names, unless its result says it failed or was declined.
     """
     read_counts: Counter[str] = Counter()
     modified: set[str] = set()
@@ -839,10 +822,10 @@ def _format_path_preview(paths: list[str], limit: int = 8) -> str:
 
 
 def _format_duration(seconds: float) -> str:
-    whole = max(0, int(round(seconds)))
-    if whole < 60:
-        return f"{whole}s"
-    return f"{whole // 60}m {whole % 60:02d}s"
+    """The same duration format as the review's insight blocks: 2 min 14 s."""
+    from .html_view import fmt_duration
+
+    return fmt_duration(seconds)
 
 
 def _plural(count: int, singular: str, plural: str | None = None) -> str:
@@ -879,7 +862,8 @@ def _session_table(summaries: list[SessionSummary], *, drop_uncaptured: bool = F
         lines = [
             "| | |",
             "|---|---|",
-            f"| **Session** | `{_table_text(summary.session_id)}` · {_format_duration(summary.duration_seconds)} |",
+            f"| **Session** | `{_table_text(summary.session_id)}` |",
+            f"| **Duration** | {_format_duration(summary.duration_seconds)} |",
         ]
         if show_cost:
             lines.append(f"| **Cost** | {cost} |")
@@ -1255,6 +1239,16 @@ def _valid_project(project: str, platform: str) -> bool:
     segments = project.split("/")
     expected = len(segments) == 2 if platform == "github" else len(segments) >= 2
     return expected and all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in segments)
+
+
+def pull_request_merged_at() -> str:
+    """Return the pull request's ``merged_at`` timestamp from GitHub event data, or ""."""
+    event = _github_event()
+    pull = event.get("pull_request")
+    if not isinstance(pull, dict):
+        return ""
+    merged_at = pull.get("merged_at")
+    return merged_at.strip() if isinstance(merged_at, str) and merged_at.strip() else ""
 
 
 def _github_event() -> dict[str, Any]:

@@ -9,7 +9,6 @@ and returns structured reports suitable for terminal or JSON output.
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import sys
 import time
@@ -25,8 +24,9 @@ from .audit import (
     _cmd_matches,
     _extract_urls,
     _glob_match,
+    _host_matches,
 )
-from .event_data import event_id_of
+from .event_data import edited_paths, event_id_of, is_edit
 from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_time
 from .store import TraceStore
@@ -356,7 +356,7 @@ def _first_command_rule(
 
 def _first_network_allow_rule(host: str, policy: Policy) -> str | None:
     for index, pattern in enumerate(policy.network_allow):
-        if host == pattern or fnmatch.fnmatch(host, pattern):
+        if _host_matches(host, pattern):
             return _rule_key("network", "allow", index)
     return None
 
@@ -387,14 +387,18 @@ def _effective_rule(event: TraceEvent, policy: Policy) -> str | None:
             or _first_path_rule(path, "files.read", "allow", policy.file_read_allow)
         )
 
-    if tool_name in ("write", "edit", "create"):
-        path = str(args.get("file_path") or args.get("path") or "")
-        if not path:
-            return None
-        return (
-            _first_path_rule(path, "files.write", "deny", policy.file_write_deny)
-            or _first_path_rule(path, "files.write", "allow", policy.file_write_allow)
-        )
+    if is_edit(event):
+        paths = edited_paths(event)
+        for path in paths:
+            deny_rule = _first_path_rule(path, "files.write", "deny", policy.file_write_deny)
+            if deny_rule:
+                return deny_rule
+        allow_rules = [
+            _first_path_rule(path, "files.write", "allow", policy.file_write_allow)
+            for path in paths
+        ]
+        # One path outside the allow-list denies the whole call, by no explicit rule.
+        return allow_rules[0] if allow_rules and all(allow_rules) else None
 
     if tool_name != "bash":
         return None
@@ -446,7 +450,8 @@ def _evaluate_call(
 
     data = event.data
     arguments = data.get("arguments", {})
-    if arguments is not None and not isinstance(arguments, Mapping):
+    # A patch can be stored as plain text, which still names its files.
+    if arguments is not None and not isinstance(arguments, Mapping) and not edited_paths(event):
         tool_name = str(data.get("tool_name", "?"))
         return CallEvaluation(
             session_id=session_id,

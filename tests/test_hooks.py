@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -271,6 +272,63 @@ class TestHooksSessionLifecycle(unittest.TestCase):
         events = TraceStore(self.tmpdir).load_events(sid)
         ends = [e for e in events if e.event_type == EventType.SESSION_END]
         self.assertEqual(len(ends), 1)
+
+    def test_session_end_when_another_process_removes_a_marker_first(self):
+        read_text = Path.read_text
+        # With a session ID in the payload, the hook clears its scoped marker,
+        # then the canonical one. Without it, it is the reverse, and the first
+        # read is the one that finds the session.
+        for number, (scoped, kept) in enumerate(((True, 0), (False, 1))):
+            with self.subTest(scoped=scoped):
+                sid = f"lostmarker{number:06d}"
+                handle_session_start({"session_id": sid, "source": "startup"})
+                handle_pre_tool({"session_id": sid, "tool_name": "Bash", "tool_use_id": "t1"})
+                root = Path(self.tmpdir)
+                self.assertEqual(len(list(root.glob(".active-session*"))), 2)
+                reads = []
+
+                def read_then_lose(path, *args, **kwargs):
+                    text = read_text(path, *args, **kwargs)
+                    if path.name.startswith(".active-session"):
+                        reads.append(path.name)
+                        if len(reads) > kept:
+                            path.unlink()
+                    return text
+
+                with patch.dict(os.environ), patch.object(Path, "read_text", read_then_lose):
+                    if not scoped:
+                        del os.environ["AGENT_TRACE_CLAUDE_SESSION_ID"]
+                    handle_session_end({"session_id": sid} if scoped else {})
+                self.assertEqual(len(reads), 2 + kept)
+                self.assertEqual(reads[-1] == ".active-session", scoped)
+                self.assertEqual(list(root.glob(".active-session*")), [])
+                self.assertEqual(list(root.glob(".run-start.*")), [])
+
+    def test_a_marker_written_after_the_read_is_kept(self):
+        new = Path(self.tmpdir) / ".active-session"
+        read_text = Path.read_text
+
+        def read_before_a_new_session(path, *args, **kwargs):
+            try:
+                return read_text(path, *args, **kwargs)
+            except FileNotFoundError:
+                new.write_text("newsession")
+                raise
+
+        with patch.dict(os.environ), patch.object(Path, "read_text", read_before_a_new_session):
+            os.environ.pop("AGENT_TRACE_CLAUDE_SESSION_ID", None)
+            _clear_active_session()
+        self.assertEqual(new.read_text(), "newsession")
+
+    def test_a_marker_that_goes_away_after_the_check_reads_as_none(self):
+        exists = Path.exists
+
+        def still_there(path, *args, **kwargs):
+            return path.name.startswith(".active-session") or exists(path, *args, **kwargs)
+
+        with patch.object(Path, "exists", still_there):
+            self.assertIsNone(_read_active_session())
+            _clear_active_session()  # should not raise
 
 
 class TestHooksSessionContinuation(unittest.TestCase):
@@ -659,6 +717,15 @@ class TestHooksStop(unittest.TestCase):
         responses = [e for e in events if e.event_type == EventType.ASSISTANT_RESPONSE]
         self.assertEqual(len(responses), 1)
         self.assertIn("fixed the bug", responses[0].data["text"])
+
+    def test_stop_ignores_invalid_model_values(self):
+        for model in (None, "", "  ", 123, {"name": "private"}):
+            handle_stop({"model": model, "last_assistant_message": "done"})
+        events = TraceStore(self.tmpdir).load_events(self.session_id)
+        responses = [e for e in events if e.event_type == EventType.ASSISTANT_RESPONSE]
+        self.assertEqual(len(responses), 5)
+        for response in responses:
+            self.assertNotIn("model", response.data)
 
     def test_stop_skips_when_stop_hook_active(self):
         handle_stop({
@@ -1091,10 +1158,40 @@ class TestHooksNonFiniteNumbers(unittest.TestCase):
 
 
 SUFFIX = "." * 3 + " (truncated)"
+
+
+def _cut(text, limit):
+    """The cut _cut_tool_output applies to already-finalised text."""
+    if len(text) <= limit:
+        return text
+    budget = limit - len(SUFFIX)
+    cut = len(text) - budget
+    for _ in range(3):
+        marker = f"... ({cut} characters cut) ..."
+        keep = max(0, budget - len(marker))
+        new_cut = len(text) - keep
+        if new_cut == cut:
+            break
+        cut = new_cut
+    marker = f"... ({cut} characters cut) ..."
+    keep = max(0, budget - len(marker))
+    head = keep * 3 // 5
+    tail = keep - head
+    return f"{text[:head]}{marker}{text[-tail:] if tail else ''}{SUFFIX}"
 REDACTION_WARNING = "agent-strace: redacted secrets from trace event\n"
 KEY_MARKER = redaction_marker("private-key")
 SENSITIVE = redaction_marker("sensitive")
 GITHUB_TOKEN = "ghp_" + "A1b2" * 9
+
+
+def _cut_fields(text, limit):
+    """The length and digest a cut event records of its whole output."""
+    if len(text) <= limit:
+        return {}
+    return {
+        "output_chars": len(text),
+        "output_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    }
 
 
 def _as_json(value):
@@ -1240,7 +1337,7 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
             ("text", {"error": text}, text, False),
             ("message", {"error": {"message": text}}, text, False),
             ("secret", {"error": "Exit code 1\n" + self.KEY}, "Exit code 1\n" + KEY_MARKER + "\n", True),
-            ("long", {"error": long_text}, long_text[:500], False),
+            ("long", {"error": long_text}, _cut(long_text, 500), False),
             ("no error", {}, "tool call failed", False),
             ("tool_response", {"error": text, "tool_response": "kept"}, "kept", False),
         )
@@ -1260,6 +1357,45 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
         self.hook(["--metadata-only", "session-start"], {"session_id": sid, "source": "startup"})
         self.hook(["--metadata-only", "post-tool-failure"], {**failure, "session_id": sid, "error": text})
         self.assertEqual(self.last_result(sid).data["error"], "[OMITTED]")
+
+    def test_local_claude_pytest_failure_can_fit_without_the_banner(self):
+        header = (
+            "Exit code 1\n= test session starts =\nplatform linux -- Python 3.13, pytest-9.2.0\n"
+            "rootdir: /" + "repo/" * 70 + "\ncollected 1 item\n\ntest_a.py F    [100%]\n\n"
+            "=== FAILURES ===\n___ test_n ___\n"
+        )
+        diagnostic = (
+            "\n    def test_n():\n>       assert len(rows) == 1\nE       assert 0 == 1\n\n"
+            "test_a.py:7: AssertionError\n=== short test summary info ===\n"
+            "FAILED test_a.py::test_n - assert 0 == 1\n=== 1 failed in 0.02s ==="
+        )
+        text = header + diagnostic
+        self.assertGreater(len(text), 500)
+        failure = {
+            "session_id": self.session_id, "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash", "tool_input": {"command": "pytest"}, "is_interrupt": False, "error": text,
+        }
+        self.hook(["post-tool-failure"], failure)
+        event = self.last_result(self.session_id)
+        self.assertEqual(event.data["error"], "Exit code 1\n[pytest header omitted]\ntest_n\n" + diagnostic)
+        self.assertLess(len(event.data["error"]), 500)
+
+        for override in (
+            {"is_interrupt": True}, {"tool_input": {"command": "cat output"}},
+            {"error": text.replace("collected", "run-last-failure: rerun previous\ncollected")},
+            {"error": text + "\n1 passed in 0.01s"}, {"error": text + "\nunfinished"},
+            {"error": text.replace("0 == 1", "1" * 501)}, {"error": text.replace("FAILED ", "UNKNOWN ")},
+            {"error": text.replace("- assert", "- " + GITHUB_TOKEN)},
+            {"error": text.replace("FAILED ", "INTERNALERROR> error\nFAILED ")},
+        ):
+            with self.subTest(keys=list(override)):
+                payload = {**failure, **override}
+                self.hook(["post-tool-failure"], payload)
+                # The plain cut of the (redacted) error, with no preview. The
+                # error is redacted before the cut, so a secret-like run in
+                # its tail (the token, or the 501-digit run) is a marker there.
+                expected = redact_data(payload["error"])
+                self.assertEqual(self.last_result(self.session_id).data["error"], _cut(expected, 500))
 
     def test_sensitive_key_names_in_tool_output_dict(self):
         output = {"password": "hunter2-Rz2ArIYF", "api_key": "plainbLcOBXlE3A2P"}
@@ -1304,27 +1440,57 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
         )
         self.assert_redacted_once(event, err)
 
-    def test_secret_past_the_cut_stores_the_same_event(self):
+    def test_secret_in_the_tail_is_redacted_before_the_cut(self):
+        # The key starts past the old 1000-char head cut, but the tail the
+        # cut now keeps would carry its end; redaction before the cut
+        # replaces it in both halves.
         event, err = self.post("x" * 1200 + self.KEY)
-        self.assertEqual(event.data, {"tool_name": "Bash", "result": "x" * 1000 + SUFFIX})
-        self.assertFalse(event.redacted)
-        self.assertEqual(err, "")
+        redacted = "x" * 1200 + KEY_MARKER + "\n"
+        self.assertEqual(event.data, {
+            "tool_name": "Bash", "result": _cut(redacted, 1000), **_cut_fields(redacted, 1000),
+        })
+        self.assertNotIn(self.KEY[40:80], event.data["result"])
+        self.assert_redacted_once(event, err)
 
     def test_text_after_a_key_fills_the_cut(self):
         listing = "$ ls\n" + "notes.txt\n" * 100
         event, err = self.post(self.KEY + listing)
-        self.assertEqual(event.data["result"], (KEY_MARKER + "\n" + listing)[:1000] + SUFFIX)
+        self.assertEqual(event.data["result"], _cut(KEY_MARKER + "\n" + listing, 1000))
         self.assert_redacted_once(event, err)
 
-    def test_cut_inside_a_marker_flags_the_event(self):
-        for failed, kept, field, tail in (
-            (False, 995, "result", "[REDA" + SUFFIX),
-            (True, 495, "error", "[REDA"),
+    def test_token_at_the_cut_flags_the_event(self):
+        for failed, kept, field in (
+            (False, 995, "result"),
+            (True, 495, "error"),
         ):
             with self.subTest(failed=failed):
                 event, err = self.post("x" * kept + GITHUB_TOKEN, failed=failed)
-                self.assertEqual(event.data[field], "x" * kept + tail)
+                limit = 500 if failed else 1000
+                redacted = "x" * kept + redaction_marker("github-token")
+                self.assertEqual(event.data[field], _cut(redacted, limit))
+                self.assertNotIn(GITHUB_TOKEN[:12], event.data[field])
                 self.assert_redacted_once(event, err)
+
+    def test_cut_inside_a_marker_flags_the_event(self):
+        # Either cut can split a marker. No full marker is left for the
+        # store to find, so only the hook's flag marks the event.
+        # For 3-digit cut counts, marker len is 28 and suffix len is 15.
+        for failed, field in ((False, "result"), (True, "error")):
+            limit = 500 if failed else 1000
+            keep = limit - len(SUFFIX) - len("... (500 characters cut) ...")
+            head = keep * 3 // 5
+            tail = keep - head
+            for cut, output, part in (
+                ("head", "x" * (head - 5) + GITHUB_TOKEN + "\n" + "y" * 1000, "[REDA"),
+                ("tail", "y" * 1000 + "\n" + GITHUB_TOKEN + "\n" + "z" * (tail - 8), "-token]"),
+            ):
+                with self.subTest(failed=failed, cut=cut):
+                    event, err = self.post(output, failed=failed)
+                    self.assertEqual(len(event.data[field]), limit)
+                    self.assertIn(part, event.data[field])
+                    self.assertNotIn("[REDACTED", event.data[field])
+                    self.assertNotIn(GITHUB_TOKEN[4:12], event.data[field])
+                    self.assert_redacted_once(event, err)
 
     def test_output_without_a_secret_stores_the_same_event(self):
         for output, failed in (
@@ -1339,9 +1505,10 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
                 event, err = self.post(output, failed=failed)
                 text = output if isinstance(output, str) else _as_json(output)
                 if failed:
-                    expected = {"tool_name": "Bash", "error": text[:500] if output else "tool call failed"}
+                    expected = {"tool_name": "Bash", "error": _cut(text, 500) if output else "tool call failed"}
+                    expected.update(_cut_fields(text, 500))
                 else:
-                    expected = {"tool_name": "Bash", "result": text[:1000] + SUFFIX if len(text) > 1000 else text}
+                    expected = {"tool_name": "Bash", "result": _cut(text, 1000), **_cut_fields(text, 1000)}
                 self.assertEqual(event.data, expected)
                 self.assertFalse(event.redacted)
                 self.assertEqual(err, "")
@@ -1349,9 +1516,134 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
     def test_redaction_off_stores_the_raw_cut(self):
         with patch.dict(os.environ, {"AGENT_TRACE_NO_REDACT": "1"}):
             event, err = self.post(self.KEY)
-        self.assertEqual(event.data, {"tool_name": "Bash", "result": self.KEY[:1000] + SUFFIX})
+        self.assertEqual(event.data, {
+            "tool_name": "Bash", "result": _cut(self.KEY, 1000), **_cut_fields(self.KEY, 1000),
+        })
         self.assertFalse(event.redacted)
         self.assertEqual(err, "")
+
+    def test_a_cut_records_the_length_and_digest_of_the_whole_output(self):
+        for failed, field, limit in ((False, "result", 1000), (True, "error", 500)):
+            for size in (limit - 1, limit, limit + 1, 20 * limit):
+                text = ("line of build output\n" * (size // 21 + 1))[:size]
+                with self.subTest(failed=failed, size=size):
+                    event, err = self.post(text, failed=failed)
+                    self.assertEqual(event.data[field], _cut(text, limit))
+                    if size > limit:
+                        self.assertEqual(event.data["output_chars"], size)
+                        self.assertEqual(
+                            event.data["output_sha256"], hashlib.sha256(text.encode()).hexdigest(),
+                        )
+                    else:
+                        self.assertNotIn("output_chars", event.data)
+                        self.assertNotIn("output_sha256", event.data)
+                    self.assertEqual(err, "")
+
+    def test_the_digest_is_of_the_redacted_output(self):
+        # The token sits in the middle, which the cut drops. The digest still
+        # describes the output with the token replaced, and the store's own
+        # redaction pass leaves the digest alone.
+        raw = "x" * 2000 + GITHUB_TOKEN + "\n" + "y" * 2000
+        redacted = "x" * 2000 + redaction_marker("github-token") + "\n" + "y" * 2000
+        event, _ = self.post(raw)
+        self.assertEqual(event.data["result"], _cut(redacted, 1000))
+        self.assertEqual(event.data["output_chars"], len(redacted))
+        self.assertEqual(event.data["output_sha256"], hashlib.sha256(redacted.encode()).hexdigest())
+        self.assertNotIn(GITHUB_TOKEN[4:12], json.dumps(event.data))
+
+        # An object is digested as the compact JSON the cut is taken from.
+        output = {"stdout": "x" * 2000 + GITHUB_TOKEN, "stderr": "", "exit_code": 0}
+        event, _ = self.post(output)
+        text = _as_json({**output, "stdout": "x" * 2000 + redaction_marker("github-token")})
+        self.assertEqual(event.data["result"], _cut(text, 1000))
+        self.assertEqual(event.data["output_sha256"], hashlib.sha256(text.encode()).hexdigest())
+
+    def test_digest_of_text_that_is_not_ascii(self):
+        # A lone surrogate from a JSON escape is hashed as it is, not refused.
+        text = "\u00e9" * 600 + "\ud800" + "z" * 600
+        event, _ = self.post(text)
+        self.assertEqual(event.data["result"], _cut(text, 1000))
+        self.assertEqual(event.data["output_chars"], 1201)
+        self.assertEqual(
+            event.data["output_sha256"],
+            hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(),
+        )
+
+    def test_metadata_only_records_the_length_without_a_digest(self):
+        sid = "metaonlycut00001"
+        self.hook(["--metadata-only", "session-start"], {"session_id": sid, "source": "startup"})
+        text = "build output line\n" * 200
+        self.hook(["--metadata-only", "post-tool"], {"session_id": sid, "tool_name": "Bash", "tool_response": text})
+        data = self.last_result(sid).data
+        self.assertEqual(data["result"], "[OMITTED]")
+        self.assertEqual(data["output_chars"], len(text))
+        self.assertNotIn("output_sha256", data)
+
+    def post_in(self, workspace, output, failed=False):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            handle_post_tool(
+                {"tool_name": "Bash", "tool_response": output, "cwd": workspace}, failed=failed,
+            )
+        return self.last_result(self.session_id), err.getvalue()
+
+    def test_capture_settings_set_the_limits(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        config = Path(workspace.name, ".agent-strace.yaml")
+        config.write_text("capture:\n  tool_output_chars: 3000\n  tool_error_chars: 200\n")
+        text = "collected 40 items\n" + "test_x.py F\n" * 300 + "40 failed in 0.42s\n"
+        for failed, field, limit in ((False, "result", 3000), (True, "error", 200)):
+            with self.subTest(failed=failed):
+                event, err = self.post_in(workspace.name, text, failed=failed)
+                self.assertEqual(event.data[field], _cut(text, limit))
+                self.assertEqual(len(event.data[field]), limit)
+                self.assertIn("40 failed in 0.42s", event.data[field])
+                self.assertEqual(event.data["output_chars"], len(text))
+                self.assertEqual(err, "")
+        event, _ = self.post_in(workspace.name, "x" * 2500)
+        self.assertEqual(event.data, {"tool_name": "Bash", "result": "x" * 2500})
+
+        # Without the payload cwd, the config of another directory is not read.
+        event, _ = self.post("x" * 2500)
+        self.assertEqual(event.data["result"], _cut("x" * 2500, 1000))
+
+        config.write_text("capture:\n  tool_output_chars: lots\n  tool_error_chars: 10\n")
+        event, err = self.post_in(workspace.name, text)
+        self.assertEqual(event.data["result"], _cut(text, 1000))
+        self.assertEqual(err, (
+            "agent-strace: capture.tool_output_chars in .agent-strace.yaml is not a whole number;"
+            " using 1000\n"
+            "agent-strace: capture.tool_error_chars in .agent-strace.yaml must be from 200 to 100000;"
+            " using 200\n"
+        ))
+
+    def test_pytest_preview_fits_the_error_limit(self):
+        text = (
+            "Exit code 1\n= test session starts =\nplatform linux -- Python 3.13, pytest-9.2.0\n"
+            "rootdir: /" + "repo/" * 70 + "\ncollected 1 item\n\ntest_a.py F    [100%]\n\n"
+            "=== FAILURES ===\n___ test_n ___\n"
+            "\n    def test_n():\n>       assert len(rows) == 1\nE       assert 0 == 1\n\n"
+            "test_a.py:7: AssertionError\n=== short test summary info ===\n"
+            "FAILED test_a.py::test_n - assert 0 == 1\n=== 1 failed in 0.02s ==="
+        )
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        config = Path(workspace.name, ".agent-strace.yaml")
+        failure = {
+            "session_id": self.session_id, "hook_event_name": "PostToolUseFailure", "cwd": workspace.name,
+            "tool_name": "Bash", "tool_input": {"command": "pytest"}, "is_interrupt": False, "error": text,
+        }
+        for limit, expect_preview in ((300, True), (200, False), (2000, False)):
+            with self.subTest(limit=limit):
+                config.write_text(f"capture:\n  tool_error_chars: {limit}\n")
+                self.hook(["post-tool-failure"], failure)
+                error = self.last_result(self.session_id).data["error"]
+                self.assertLessEqual(len(error), limit)
+                if expect_preview:
+                    self.assertTrue(error.startswith("Exit code 1\n[pytest header omitted]\ntest_n\n"))
+                else:
+                    self.assertEqual(error, _cut(text, limit))
 
     def test_provider_keys_in_claude_hook_output(self):
         stripe = "sk_" + "live_" + "A1b2" * 6
@@ -1431,18 +1723,19 @@ class TestHooksRedactBeforeCut(unittest.TestCase):
         self.assert_redacted_once(event, err)
 
     def test_output_too_deep_to_walk_is_redacted_before_the_cut(self):
-        # The token crosses the cut. The 20 characters before the cut match
-        # no pattern, so only the hook's pass before the cut can hide them.
+        # The token sits in the tail the cut keeps, past the head. Only the
+        # hook's pass before the cut can hide it in the stored text.
         marker = redaction_marker("github-token")
-        for failed, limit, field, suffix in (
-            (False, 1000, "result", SUFFIX),
-            (True, 500, "error", ""),
+        for failed, limit, field in (
+            (False, 1000, "result"),
+            (True, 500, "error"),
         ):
             with self.subTest(failed=failed):
                 text = "x" * (limit - 20 - len('{"t":"'))
                 with patch("agent_trace.hooks.redact_data", side_effect=_too_deep_to_walk):
                     event, err = self.post({"t": text + GITHUB_TOKEN}, failed=failed)
-                self.assertEqual(event.data[field], _as_json({"t": text + marker})[:limit] + suffix)
+                self.assertEqual(event.data[field], _cut(_as_json({"t": text + marker}), limit))
+                self.assertNotIn(GITHUB_TOKEN[:12], event.data[field])
                 self.assert_redacted_once(event, err)
 
 
@@ -1534,23 +1827,24 @@ class TestHooksObjectOutput(unittest.TestCase):
                 self.assertEqual(_result_status(event)[:2], ("passed" if exit_code == 0 else "failed", exit_code))
         self.assertEqual(output_text(_stored_result(_as_json({"exit_code": 0, "output": "ok"}))), "ok")
 
-    def test_long_object_is_cut_after_1000_characters(self):
+    def test_long_object_keeps_head_and_tail_within_1000_characters(self):
         response = {**self.BASH, "stdout": "build line\n" * 150}
         event, _ = self.record("post-tool", {"tool_name": "Bash", "tool_response": response})
         stored = event.data["result"]
-        self.assertEqual(stored, _as_json(response)[:1000] + SUFFIX)
+        self.assertEqual(stored, _cut(_as_json(response), 1000))
         self.assertTrue(stored.startswith('{"stdout":"build line\\nbuild line\\n'))
         self.assertIsNone(output_text(event))
 
     def test_object_is_redacted_before_the_cut(self):
-        # The token crosses the cut at 1000 characters, so a pass after the cut
-        # would see only its first characters.
+        # The token sits near the end of the stored text, in the tail the
+        # cut keeps: a pass after the cut would see a marker, not the token
+        # the hook removed before cutting.
         marker = redaction_marker("github-token")
         stdout = "x" * (990 - len('{"stdout":"'))
         response = {"stdout": stdout + GITHUB_TOKEN + "\ndone\n", "stderr": ""}
         event, err = self.record("post-tool", {"tool_name": "Bash", "tool_response": response})
         expected = _as_json({"stdout": stdout + marker + "\ndone\n", "stderr": ""})
-        self.assertEqual(event.data["result"], expected[:1000] + SUFFIX)
+        self.assertEqual(event.data["result"], _cut(expected, 1000))
         self.assertNotIn(GITHUB_TOKEN[:12], event.data["result"])
         self.assertTrue(event.redacted)
         self.assertEqual(err, REDACTION_WARNING)
@@ -1568,7 +1862,7 @@ class TestHooksObjectOutput(unittest.TestCase):
 
         long_error = {"code": "ENOENT", "detail": "no such file\n" * 60}
         event, _ = self.record("post-tool-failure", {**failure, "error": long_error}, sid="objectoutput0002")
-        self.assertEqual(event.data["error"], _as_json(long_error)[:500])
+        self.assertEqual(event.data["error"], _cut(_as_json(long_error), 500))
 
     def test_non_json_values_are_stored_as_text(self):
         when = datetime(2026, 1, 2, tzinfo=timezone.utc)
@@ -1577,6 +1871,72 @@ class TestHooksObjectOutput(unittest.TestCase):
         self.assertEqual(_cut_tool_output(["a", 1], True), '["a",1]')
         self.assertEqual(_cut_tool_output({}, True), "tool call failed")
         self.assertEqual(_cut_tool_output("plain text", False), "plain text")
+
+    def test_cut_tool_output_keeps_the_final_summary_line(self):
+        body = "FFFF....\n" + "test_x.py:10: AssertionError\n" * 80
+        for failed, summary in (
+            (True, "3 failed, 1 passed in 0.42s"),
+            (False, "3 failed, 1 passed in 0.42s"),
+            (False, "12 passed in 0.42s"),
+            (True, "12 passed in 0.42s"),
+        ):
+            with self.subTest(failed=failed, summary=summary):
+                text = body + summary + "\n"
+                limit = 500 if failed else 1000
+                cut = _cut_tool_output(text, failed)
+                self.assertEqual(len(cut), limit)
+                self.assertIn(summary, cut)
+                self.assertTrue(cut.startswith(text[:200]))
+                self.assertTrue(cut.endswith(SUFFIX))
+                self.assertIn("characters cut", cut)
+
+        # Pin literal outputs so test helper and implementation cannot drift together.
+        self.assertEqual(
+            _cut_tool_output("a" * 600 + "b" * 500 + "c" * 400, False),
+            "a" * 574 + "... (543 characters cut) ..." + "c" * 383 + SUFFIX,
+        )
+        self.assertEqual(len(_cut_tool_output("x" * 501, True)), 500)
+
+        # Trailing blank lines after the verdict do not push it out.
+        text = body + "3 failed, 1 passed in 0.42s\n\n\n"
+        self.assertIn("3 failed, 1 passed in 0.42s", _cut_tool_output(text, True))
+        self.assertIn("3 failed, 1 passed in 0.42s", _cut_tool_output(text, False))
+
+        # A dict payload keeps the verdict in its tail too.
+        response = {"stdout": body + "3 failed, 1 passed in 0.42s\n", "exit_code": 1}
+        self.assertIn("3 failed, 1 passed in 0.42s", _cut_tool_output(response, False))
+
+        # Codex exit_code: 1 stores a truncated error with a 40% tail that keeps
+        # the summary, ends with SUFFIX, and is rejected by output_text().
+        codex_resp = {"output": body + "3 failed, 1 passed in 0.42s\n", "exit_code": 1}
+        event, _ = self.record("post-tool", {
+            "tool_name": "Bash",
+            "tool_use_id": "call_codex_cut",
+            "tool_response": codex_resp,
+        }, provider="codex", sid="codexcutsummary1")
+        self.assertEqual(event.event_type, EventType.ERROR)
+        error = event.data["error"]
+        self.assertEqual(len(error), 500)
+        self.assertIn("3 failed, 1 passed in 0.42s", error)
+        self.assertTrue(error.endswith(SUFFIX))
+        self.assertIsNone(output_text(_stored_result(error)))
+
+    def test_cut_tool_output_short_and_single_line_output(self):
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                self.assertEqual(_cut_tool_output("3 passed in 0.42s", failed), "3 passed in 0.42s")
+        self.assertEqual(_cut_tool_output("", False), "")
+        self.assertEqual(_cut_tool_output("", True), "tool call failed")
+
+        # One huge line with no newlines still truncates cleanly.
+        text = "HEAD" + "x" * 5000 + "TAIL"
+        for failed, limit in ((False, 1000), (True, 500)):
+            with self.subTest(failed=failed, single_line=True):
+                cut = _cut_tool_output(text, failed)
+                self.assertEqual(len(cut), limit)
+                self.assertTrue(cut.startswith("HEAD"))
+                self.assertTrue(cut.endswith("TAIL" + SUFFIX))
+                self.assertIn("characters cut", cut)
 
     def test_readers_still_parse_results_stored_before_the_fix(self):
         old = str({"stdout": "", "stderr": "Ran 2 tests in 0.0s\n\nOK", "interrupted": False, "isImage": False})

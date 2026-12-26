@@ -611,25 +611,18 @@ def context_diff_for_compaction(
 
 
 def _tool_loop_count(events: list[TraceEvent], threshold: int) -> int:
-    count = 0
-    run_tool = ""
-    run_length = 0
-    for event in events + [TraceEvent(event_type=EventType.SESSION_END)]:
-        if event.event_type == EventType.TOOL_CALL:
-            tool = str(event.data.get("tool_name", ""))
-            if tool and tool == run_tool:
-                run_length += 1
-            else:
-                if run_length >= threshold:
-                    count += 1
-                run_tool = tool
-                run_length = 1 if tool else 0
-        else:
-            if run_length >= threshold:
-                count += 1
-            run_tool = ""
-            run_length = 0
-    return count
+    # Imported here to keep module imports acyclic.
+    from .lint import tool_runs
+
+    return sum(1 for tool, _, _, count in tool_runs(events) if tool and count >= threshold)
+
+
+# Lint rules the behavior diff does not compare: the compaction rule itself,
+# and rules about how a test run's result was read, which test runs late in a
+# session would make look like a regression after any compaction.
+_NOT_BEHAVIOR_RULES = frozenset({
+    "post-compaction-regression", "masked-exit-code", "unread-pass-claim",
+})
 
 
 def _behavior_metrics(
@@ -662,7 +655,7 @@ def _behavior_metrics(
     lint_counts: dict[str, int] = {}
     failed_rules: list[str] = []
     for rule_name, rule_fn in lint_module._RULES.items():
-        if rule_name == "post-compaction-regression":
+        if rule_name in _NOT_BEHAVIOR_RULES:
             continue
         rule_config = dict(lint_module.DEFAULT_CONFIG.get(rule_name, {}))
         if rule_name == "redundant-read":

@@ -29,11 +29,11 @@ from typing import Any, Iterable, TextIO
 
 from .approval import APPROVAL_STATES, DECIDED_STATES, PENDING, ApprovalRequest
 from .audit import Policy, _audit_event, _extract_urls, _is_sensitive
-from .event_data import str_field
+from .event_data import edited_paths, str_field
 from .fileutil import has_untrusted_symlink
 from .models import EventType, SessionMeta, TraceEvent
 from .correlation import correlate_tool_events
-from .read_context import pop_tool_result_read_sha256
+from .read_context import pop_content_digests
 from .redact import contains_redaction_marker, redact_data
 from .store import TraceStore, resolve_trace_dir
 from .team_report import session_engineer_attribution
@@ -920,11 +920,19 @@ def _authorization(
             "call_before_request_before_decision", None,
         )
     if policy is not None:
-        _, arguments = _tool_data(event)
+        tool_name, arguments = _tool_data(event)
         observed_values = [
             str(arguments.get(key) or "")
             for key in ("file_path", "path", "pattern", "command")
         ]
+        safe_event = copy.copy(event)
+        raw = event.data.get("arguments")
+        # A patch can be stored as plain text, which still names its files.
+        safe_event.data = {
+            "tool_name": tool_name,
+            "arguments": raw if isinstance(raw, str) else arguments,
+        }
+        observed_values.extend(edited_paths(safe_event))
         if any(
             len(value) > 8192
             or len(value.replace("\\", "/").split("/")) > 128
@@ -934,8 +942,6 @@ def _authorization(
                 "retrospective_policy", "not_covered", False,
                 "observed_value_complexity_exceeded", None,
             )
-        safe_event = copy.copy(event)
-        safe_event.data = {"tool_name": _tool_data(event)[0], "arguments": arguments}
         try:
             entries = _audit_event(safe_event, event_index, policy)
         except (AttributeError, RecursionError, TypeError, ValueError):
@@ -1129,8 +1135,8 @@ def _scan_snapshot(
                 metrics["event_errors"] += 1
                 metrics["error_event_keys"].add((scope_key, event_index))
                 metrics["error_evidence_refs"].append(session_ref)
-            # A read's content hash looks like a hex token to the redactor.
-            signal_data, _ = pop_tool_result_read_sha256(event.event_type, event.data)
+            # Content hashes look like hex tokens to the redactor.
+            signal_data, _ = pop_content_digests(event.event_type, event.data)
             if redact_data(signal_data) != signal_data or contains_redaction_marker(signal_data):
                 metrics["secret_redaction_signals"] += 1
             for group in _EXPLICIT_SIGNAL_NAMES:

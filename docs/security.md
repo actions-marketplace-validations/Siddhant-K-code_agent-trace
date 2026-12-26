@@ -25,7 +25,7 @@ See [Product telemetry](telemetry.md) for the complete schemas and controls.
 
 ## Secret redaction
 
-Strips API keys, tokens, and credentials before they hit disk. The original data is never stored. Redaction is enabled by default for all trace writes. A hook redacts a tool's output before it cuts the output to 1000 characters, or to 500 for a failed call. Output sent as an object is redacted field by field, then written as JSON and cut. `agent-strace import` also redacts each prompt, response and tool result before it cuts them to their stored length, so a secret that crosses the cut is still removed.
+Strips API keys, tokens, and credentials before they hit disk. The original data is never stored. Redaction is enabled by default for all trace writes. A hook redacts a tool's output before it cuts the output to 1000 characters, or to 500 for a failed call. The cut keeps the start and the end of the output, so stored text can include values printed at the end. Output sent as an object is redacted field by field, then written as JSON and cut. `agent-strace import` also redacts each prompt, response and tool result before it cuts them to their stored length, so a secret that crosses the cut is still removed.
 
 ```bash
 # Default: redact before writing traces
@@ -43,31 +43,78 @@ Detected patterns:
 |---|---|
 | OpenAI API keys | `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`, and older `sk-*` keys |
 | GitHub tokens | `ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*` |
-| AWS credentials | `AKIA*`, `aws_secret_access_key` |
+| AWS credentials | `AKIA*`, `ASIA*`, `aws_secret_access_key` |
 | Anthropic API keys | `sk-ant-*` |
-| Slack tokens | `xox*` |
+| Slack tokens | `xoxb-*`, `xoxp-*`, `xoxa-*`, `xoxr-*` and `xoxs-*` with 10 or more letters, digits or `-` after the prefix. App-level `xapp-*`, rotating app-level `xoxe.xapp-*` and refresh `xoxe-*` tokens with a digit, a `-` and 20 or more letters, digits or `-` after the prefix. Workflow tokens `xwfp-*` with 20 or more letters, digits or `-`. |
 | Stripe keys | Secret and restricted keys `sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*` with 24 or more letters or digits after the prefix. Organization keys `sk_org_*` with 24 or more letters or digits, after an optional short segment such as `live_`. Webhook signing secrets `whsec_*` with 32 or more letters, digits, `+` or `/`, and up to two `=`. Publishable keys (`pk_live_*`, `pk_test_*`) are public and are kept. |
 | Google API keys | `AIza` followed by exactly 35 letters, digits, `_` or `-` |
 | GitLab tokens | Tokens with 20 or more characters after a prefix GitLab documents: `glpat-` (personal, project and group access), `glptt-` (pipeline trigger), `gldt-` (deploy), `glrt-` and `glrtr-` (runner authentication), `glrct-` (runner controller), `glcbt-` (CI/CD job, including JWT job tokens), `glft-` (feed), `glimt-` (incoming email), `glagent-` (Kubernetes agent), `gloas-` (OAuth application secret), `glsoat-` (SCIM), `glffct-` (feature flags client) and `glwt-` (workspace). Includes routable and versioned tokens and an instance prefix such as `acme-glrt-*`. Not matched: a custom personal access token prefix, legacy runner registration tokens (`GR1348941*`), and prefixes GitLab does not document, such as `glsat-` and `gliamat-`. |
 | npm tokens | `npm_` followed by exactly 36 letters or digits |
 | Hugging Face tokens | `hf_` followed by 30 or more letters or digits. Organization tokens (`api_org_*`) are not matched, because Hugging Face does not document their format. |
+| HashiCorp Vault tokens | Service (`hvs.`), batch (`hvb.`), and recovery (`hvr.`) tokens followed by 24 or more `[A-Za-z0-9_-]` characters. Legacy `s.`, `b.`, and `r.` prefixes are not matched. |
+| Docker Hub tokens | `dckr_pat_` followed by exactly 27 letters, digits, `_` or `-`, and `dckr_oat_` followed by exactly 32 |
+| PyPI API tokens | `pypi-AgE` followed by 50 or more base64url characters |
+| SendGrid API keys | `SG.` followed by exactly 22 `[A-Za-z0-9_-]` characters, `.`, and exactly 43 `[A-Za-z0-9_-]` characters. |
 | JWTs | Three base64 segments separated by `.` |
 | Bearer tokens | `Bearer\s+[a-zA-Z0-9\-._~+/]+=*` |
 | Connection strings | `postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://` |
-| Basic-auth URLs | `https://user:pass@example.com` |
+| Basic-auth URLs | `https://user:pass@example.com`, and a password without a user name as in `rediss://:pass@example.com` |
+| URL parameters | In a URL with `://`, the value of a query, fragment or `;` parameter with one of the key names below, such as `?api_key=*`, `#access_token=*` or `jdbc:sqlserver://host;password=*`. A path without a scheme, as in `GET /api?token=*`, is not matched. |
+| Headers in commands | The value of a `-H` or `--header` option whose header has one of the key names below, such as `curl -H "x-api-key: *"`. A shell variable, as in `"Authorization: Bearer $TOKEN"`, is kept. |
 | `key-` values | `key-` followed by 16 or more letters or digits |
 | `token-` values | `token-` followed by 16 or more letters or digits |
-| Key-named values | A string value under one of these keys: `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `api-key`, `access_token`, `refresh_token`, `auth_token`, `authorization`, `credential`, `credentials`, `private_key`, `privatekey`, `client_secret`, `connection_string`, `database_url`, `db_url`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`. Key names match case-insensitively, and `-` counts as `_`. Every string under the key is replaced, at any depth: in a list, in a nested object, or in a list of objects. Numbers, booleans and `null` are kept. |
-| Long lowercase hex strings | Any run of 40 or more characters from `[0-9a-f]`, anywhere in a string. This includes full 40-character git commit SHAs and SHA-256 digests (`sha256:<hex>` keeps the prefix). Uppercase hex is not matched. The only exception is the `policy_sha256` digest of a schema-validated `agent_trace_authorization` v1 record. |
+| Key-named values | A string value under one of these keys: `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `api-key`, `x-api-key`, `access_token`, `refresh_token`, `auth_token`, `authorization`, `credential`, `credentials`, `private_key`, `privatekey`, `passphrase`, `client_secret`, `connection_string`, `database_url`, `db_url`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `access_key_id`, `secret_access_key`, `session_token`. Case, `_` and `-` do not count, so `clientSecret` and `CLIENT-SECRET` match `client_secret`. Every string under the key is replaced, at any depth: in a list, in a nested object, or in a list of objects. Numbers, booleans and `null` are kept. |
+| Long lowercase hex strings | Any run of 40 or more characters from `[0-9a-f]`, anywhere in a string. This includes full 40-character git commit SHAs and SHA-256 digests (`sha256:<hex>` keeps the prefix). Uppercase hex is not matched. The exceptions are the `policy_sha256` digest of a schema-validated `agent_trace_authorization` v1 record, and the digests a hook records of content it captured: `read.sha256` on a tool result, and `output_sha256` on a [cut tool result or error](commands.md#hook). |
 | Private keys | PEM blocks whose label ends in `PRIVATE KEY`, such as `RSA PRIVATE KEY`, `ENCRYPTED PRIVATE KEY` or `OPENSSH PRIVATE KEY`, and `PGP PRIVATE KEY BLOCK` blocks. A block with no END line before the next BEGIN line, such as a key cut short, is redacted from its BEGIN line to the end of its base64 body. Base64 body lines that end in an END line with no BEGIN line, such as the output of `tail` on a key file, are redacted from the first body line through the END line. Body lines may start with a line number as printed by `cat -n` or Claude Code. Certificates and public keys are not matched. |
 
 In the Python decorator, keywords collected by a `**kwargs` parameter are stored as an object, so a key-named keyword such as `password` is redacted. A dict passed as one argument is stored as repr text, so its keys are not matched.
 
-Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token` and `huggingface-token`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_` and `hf_`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
+Redacted values become typed markers such as `[REDACTED:openai-key]`, `[REDACTED:bearer-token]`, or `[REDACTED:sensitive]`. The provider keys above use `stripe-key`, `stripe-webhook-secret`, `google-api-key`, `gitlab-token`, `npm-token`, `huggingface-token`, `vault-token`, `docker-token`, `pypi-token` and `sendgrid-key`. Slack tokens use `slack-token`. A provider prefix inside a longer word, such as `risk_live_` or `xnpm_`, is not matched. A `-` before a prefix does not stop a match, as in `x-sk_live_*` or a removed diff line, except before the short prefixes `AIza`, `npm_`, `hf_`, `ASIA`, `hvs.`, `hvb.`, `hvr.`, `xapp-`, `xwfp-`, `xoxe` and `SG.`, which can appear by chance after a `-` inside other tokens. Events with redaction are marked with `"redacted": true`. See [ADR-0007](https://github.com/Siddhant-K-code/agent-trace/blob/main/ADRs/0007-heuristic-redaction.md) for design rationale.
+
+The cases for these patterns are also in a language-neutral file, [`tests/fixtures/redact/secret-patterns.json`](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/redact/secret-patterns.json), so any other implementation of them can be tested against the same cases as agent-strace: a port to another language, a collector, or a pre-commit check. Fetch it at a pinned commit. Each case gives an input and its exact redacted output, and some cases give text that must be kept. Each pattern is marked `high` confidence (a documented prefix, or a PEM private key BEGIN line) or `heuristic` (key names, URL and command shapes, generic shapes). It also lists the lookarounds, backreferences and conditionals that the pattern's Python code uses, which engines without lookaround support, such as RE2, lack. The test suite runs every case against the Python redaction. See the [fixture README](https://github.com/Siddhant-K-code/agent-trace/blob/main/tests/fixtures/redact/README.md) for the format.
 
 For capture without prompts, responses, or tool input and output, use `agent-strace hook --metadata-only`, which `setup --managed` configures. See [Platform-team install](platform-install.md).
 
-Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files and Codex rollouts. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+Hook sessions also record the redaction mode on each `session_start` event, as `"redaction": "on"` or `"off"`, and so do sessions built by `agent-strace import` from Copilot `events.jsonl` files, Codex rollouts and Claude Code Action execution files. [`agent-strace health`](commands.md#health) reports that mode and the number of redacted events. Older traces and other capture paths do not record the mode, and health reports it as not recorded. The `redacted` flag is set only when redaction changed something, so zero redacted events does not prove that redaction was on.
+
+### Local gh-aw firewall grades
+
+[`import --grade-firewall`](gh-aw.md#grade-firewall-evidence-locally) reads
+the original gh-aw session in memory without creating a trace or sending
+telemetry. It computes aggregate results from the recorded evidence. It
+ignores embedded grader messages and never executes workflow code. Keep the
+input file private. Counts in the report can reveal request volume, and
+file integrity checks alone cannot authenticate the producer.
+
+### Claude Code pytest errors
+
+A local Claude Code Bash failure can spend most of the 500-character
+preview on pytest setup. With default redaction enabled the hook can
+replace a recognized banner with `[pytest header omitted]` and keep the
+failure and its summary. This can include source lines and values beyond
+the first 500 characters of the original output. Review local errors
+before sharing traces.
+
+This applies only to a single, uninterrupted pytest assertion failure
+whose remaining text fits under 500 characters. The hook checks the
+whole error for secrets first. It skips this step for redacted output,
+errors over 65,536 characters, remote collectors and metadata-only capture.
+
+### Codex assertion locations
+
+By default the local Codex `SessionEnd` hook can recover a missing line
+number for a single Python assertion edit. It checks the hook events for
+an eligible patch before reading the active rollout named by Codex under
+`$CODEX_HOME/sessions/YYYY/MM/DD/` (default `~/.codex/sessions/`).
+It checks the full session ID, working directory, turn, tool call, file
+and changed lines against one completed `FileChange`.
+
+The only additional data saved is a map from existing event IDs to original
+line numbers in `session_end.codex_patch_lines`. The hook copies no rollout
+text into the trace. It skips remote collectors, metadata-only mode,
+missing or ambiguous matches, and files larger than 8 MiB. The minimized
+packet reports only the [assertion change](review.md#a-passing-retry-changed-the-failing-assertion).
+Opening a recorded session for review never follows its transcript path.
 
 ### Copilot transcript enrichment
 
@@ -114,6 +161,14 @@ Anonymized by default:
 - Hostnames → `<hostname>`
 - OS usernames → `<user>`
 - Email addresses → `<email>`
+
+The rules also apply to the exported session metadata. In `attribution`,
+`actor_id`, `engineer_id`, `user_id`, `git_author`, and `os_user` are
+replaced with `<user>`, `git_author_email` with `<email>`, and `hostname`
+with `<hostname>`. Empty and null fields are preserved. Elsewhere, in events
+and metadata, home paths, user names and hostnames are matched against the
+machine that runs the export, so a session recorded on another machine can
+keep them, for example in `working_dir`.
 
 Add custom patterns via `.agent-strace/anonymize.yaml`:
 
@@ -162,8 +217,10 @@ Run `agent-strace share <session-id> --dry-run` to review the selected
 disclosure boundary without values.
 
 Minimized packets replace event, parent, and annotation identifiers with
-packet-local references. Annotation labels and notes marked `--shareable` are
-included verbatim and should be reviewed before sharing.
+packet-local references. Recognized checks show a fixed runner label such as
+`pytest`, the check kind and its outcome. These labels omit command text,
+arguments, paths, test names and output. Annotation labels and notes marked
+`--shareable` are included verbatim and should be reviewed before sharing.
 
 Full replay content requires `--include-content`:
 
@@ -207,7 +264,7 @@ agent-strace audit --policy .agent-scope.json || exit 1
 }
 ```
 
-Glob patterns support `**` as a recursive wildcard. File read policy applies to `Read`, `View`, `Grep`, and `Glob` tool calls. Network policy checks URLs embedded in `Bash` commands.
+Glob patterns support `**` as a recursive wildcard. File read policy applies to `Read`, `View`, `Grep`, and `Glob` tool calls. File write policy applies to every edit tool call, such as `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `apply_patch` and OpenCode's `patch`; a patch is checked for each file it names. The patch text can be the whole arguments, or a `command`, `input`, `patch` or `patchText` argument, as a string or as a list of strings such as `["apply_patch", "<patch>"]`. Network policy checks URLs embedded in `Bash` commands.
 
 ### Auto-generate a policy from traces
 

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from agent_trace import __version__
 from agent_trace.cli import _codex_hooks_config, build_parser, cmd_setup
+from agent_trace.health import load_capture_matrix
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.store import TraceStore
 
@@ -166,6 +167,8 @@ class LiveSetupVerifyTests(unittest.TestCase):
         self.assertEqual((status, err), (0, ""))
         for expected in (
             "Codex static hook setup verified.",
+            "Configured: 9/9",
+            "Trusted: 0/9",
             f"hooks:      {self.hooks_path}",
             "executable: /bin/agent-strace",
             "Capture evidence: observed",
@@ -180,20 +183,25 @@ class LiveSetupVerifyTests(unittest.TestCase):
             "End marker: observed",
             "Redaction: on",
             "Capture matrix gaps (",
-            'SessionEnd always reports reason "other"',
         ):
             self.assertIn(expected, out)
+        gaps = load_capture_matrix().entry("codex")["known_gaps"]
+        self.assertTrue(gaps)
+        for gap in gaps:
+            self.assertIn(f"  - {gap}", out)
         self.assertNotIn("claude-newest-session", out)
+        self.assertNotIn("Live capture: not checked", out)
 
     def test_codex_session_without_model_requests_gets_a_trust_note(self):
         self._write_session("codex-no-usage-session", "codex", 100)
         status, out, _ = self._run(session="codex-no-usage")
         self.assertEqual(status, 0)
         self.assertIn(
-            "Model requests: none recorded. PostModelRequest runs only on Codex 0.164.0 "
-            "or later, and only after it is trusted in /hooks",
+            "Model requests: none recorded. PostModelRequest requires Codex 0.164.0 "
+            "or later and must be trusted",
             out,
         )
+        self.assertEqual(out.count("Settings > Hooks in the Codex app or /hooks in the CLI"), 1)
 
         self._write_session(
             "codex-usage-session",
@@ -237,7 +245,9 @@ class LiveSetupVerifyTests(unittest.TestCase):
         self.assertIn("Live capture verification failed:", err)
         self.assertIn("No recorded OpenAI Codex session", err)
         self.assertIn("configuration is installed", err)
-        self.assertIn("trust the agent-trace commands in /hooks", err)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err)
+        self.assertIn("Review the agent-strace commands", err)
+        self.assertIn("agent-strace setup --cli codex --verify --live", err)
         self.assertIn("--session SESSION_ID", err)
 
     def test_stale_setup_fails_before_recorded_evidence_is_accepted(self):

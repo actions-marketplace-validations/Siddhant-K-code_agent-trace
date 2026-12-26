@@ -21,6 +21,8 @@ from agent_trace.ci_crosscheck import (
     CIResult,
     _CIReadError,
     apply_crosscheck,
+    ci_line,
+    ci_note_lines,
     claim_phrase,
     classify_ci,
     head_sha,
@@ -84,12 +86,15 @@ class FakeGitHub:
     """An opener that answers the check-runs and status endpoints."""
 
     def __init__(self, check_runs=(), statuses=(), *, error: Exception | None = None,
-                 status_total: int | None = None, check_body: object = None):
+                 status_total: int | None = None, check_body: object = None,
+                 status_history=(), history_error: Exception | None = None):
         self.check_runs = list(check_runs)
         self.statuses = list(statuses)
         self.error = error
         self.status_total = status_total
         self.check_body = check_body
+        self.status_history = list(status_history)
+        self.history_error = history_error
         self.requests: list = []
 
     def __call__(self, request, timeout=None):
@@ -104,6 +109,11 @@ class FakeGitHub:
             page, per = int(query["page"][0]), int(query["per_page"][0])
             body = {"total_count": len(self.check_runs),
                     "check_runs": self.check_runs[(page - 1) * per:page * per]}
+        elif url.path.endswith("/statuses"):
+            if self.history_error is not None:
+                raise self.history_error
+            page, per = int(query["page"][0]), int(query["per_page"][0])
+            body = self.status_history[(page - 1) * per:page * per]
         elif url.path.endswith("/status"):
             total = self.status_total if self.status_total is not None else len(self.statuses)
             body = {"state": "x", "total_count": total, "statuses": self.statuses}
@@ -286,6 +296,62 @@ class TestClassifyCI(unittest.TestCase):
         self.assertEqual(result.sentence(), "CI on a1b2c3d failed: evil\\x1b[2J" + "x" * 92
                          + ", job 00, job 01, +10 more.")
 
+    def test_post_merge_checks_and_statuses_are_annotated_without_changing_aggregate(self):
+        merged_at = "2026-12-10T15:00:00Z"
+        runs = [
+            {**_run("unit"), "completed_at": "2026-12-10T14:58:00Z"},
+            {**_run("lint"), "completed_at": "2026-12-10T15:00:00Z"},
+            {**_run("docs"), "completed_at": "2026-12-10T15:03:22Z"},
+            {**_run("naive"), "completed_at": "2026-12-10T15:10:00"},
+        ]
+        statuses = [
+            {**_status("ci/before", "success"), "updated_at": "2026-12-10T14:59:00Z"},
+            {**_status("ci/after", "success"), "updated_at": "2026-12-10T15:01:00Z"},
+            {**_status("ci/still-running", "pending"), "updated_at": "2026-12-10T15:02:00Z"},
+        ]
+        result = classify_ci(SHA, REPO, runs, statuses, merged_at=merged_at)
+        self.assertEqual(result.state, "pending")
+        self.assertEqual(result.ok, 6)
+        self.assertEqual(result.pending, ("ci/still-running",))
+        self.assertEqual(result.post_merge, ("ci/after", "docs"))
+        self.assertEqual(result.post_merge_count, 2)
+        self.assertIn("Completed after merge: ci/after, docs.", result.sentence())
+
+        # All passing, with one post-merge docs check: aggregate stays passed.
+        passed = classify_ci(SHA, REPO, runs[:3], [], merged_at=merged_at)
+        self.assertEqual((passed.state, passed.ok), ("passed", 3))
+        self.assertEqual(passed.post_merge, ("docs",))
+        self.assertEqual(
+            ci_line({"crosscheck": {"ci": passed.to_dict()}}),
+            "CI: passed on a1b2c3d; completed after merge: docs",
+        )
+
+        # Without merged_at, no post-merge annotation is emitted.
+        no_merge = classify_ci(SHA, REPO, runs[:3], [])
+        self.assertEqual(no_merge.post_merge, ())
+        self.assertNotIn("post_merge", no_merge.to_dict())
+
+    def test_post_merge_count_is_distinct_names(self):
+        # Two workflows can each have a completed check run named "docs".
+        merged_at = "2026-12-10T15:00:00Z"
+        runs = [
+            {**_run("docs"), "completed_at": "2026-12-10T15:01:00Z"},
+            {**_run("docs"), "completed_at": "2026-12-10T15:02:00Z"},
+        ]
+        result = classify_ci(SHA, REPO, runs, [], merged_at=merged_at)
+        self.assertEqual((result.post_merge, result.post_merge_count), (("docs",), 1))
+        self.assertEqual(
+            ci_line({"crosscheck": {"ci": result.to_dict()}}),
+            "CI: passed on a1b2c3d; completed after merge: docs",
+        )
+
+        many = classify_ci(SHA, REPO, [
+            {**_run(f"job {n:02}"), "completed_at": "2026-12-10T15:01:00Z"} for n in range(12)
+        ], [], merged_at=merged_at)
+        self.assertEqual(many.post_merge_count, 12)
+        self.assertTrue(ci_line({"crosscheck": {"ci": many.to_dict()}}).endswith(
+            "job 08, job 09, +2 more"))
+
 
 class TestReadCI(_PREnv):
     def test_reads_the_pull_request_head(self):
@@ -297,8 +363,75 @@ class TestReadCI(_PREnv):
             f"https://api.github.com/repos/{REPO}/commits/{SHA}/check-runs"
             "?per_page=100&filter=latest&page=1",
             f"https://api.github.com/repos/{REPO}/commits/{SHA}/status?per_page=100",
+            f"https://api.github.com/repos/{REPO}/commits/{SHA}/statuses?per_page=100&page=1",
         ])
         self.assertEqual(fake.requests[0].get_header("Authorization"), "Bearer t0ken")
+
+    def test_reports_earlier_failures_and_latest_descriptions_without_changing_ci(self):
+        latest = [
+            dict(_status("enterprise", "success"), id=300, description="Three tests failed"),
+            dict(_status("unit", "success"), id=299, description="Passed after retest"),
+            dict(_status("docs", "success"), id=298),
+        ]
+        history = [
+            *latest,
+            *[_status("unrelated", "failure")] * 97,
+            dict(_status("enterprise", "error"), id=1),
+            dict(_status("unit", "pending"), id=2),
+        ]
+        fake = FakeGitHub(statuses=latest, status_history=history)
+        result, err = self.read(fake)
+        self.assertEqual((result.state, result.ok, err), ("passed", 3, ""))
+        notes = ci_note_lines({"crosscheck": {"ci": result.to_dict()}})
+        self.assertEqual(notes, ["enterprise: error -> success; Three tests failed",
+                                 "unit: Passed after retest"])
+        self.assertTrue(fake.urls()[-1].endswith("/statuses?per_page=100&page=2"))
+
+    def test_preserves_combined_result_when_history_is_unavailable(self):
+        status = dict(_status("unit", "success"), description="Retest passed")
+        fake = FakeGitHub(statuses=[status], history_error=urllib.error.URLError("down"))
+        result, err = self.read(fake)
+        self.assertEqual((result.state, result.ok, err), ("passed", 1, ""))
+        line = ci_line({"crosscheck": {"ci": result.to_dict()}})
+        self.assertEqual(ci_note_lines({"crosscheck": {"ci": result.to_dict()}}),
+                         ["unit: Retest passed"])
+        self.assertIn("status history incomplete", line)
+
+    def test_reports_count_of_notes_omitted_by_preview(self):
+        statuses = [
+            dict(_status(f"lane-{n:02}", "success"), description="Done")
+            for n in range(12)
+        ]
+        cache = Path(self.tmp.name) / "ci.json"
+        first, _ = self.read(FakeGitHub(statuses=statuses), **{CACHE_ENV: str(cache)})
+        again, _ = self.read(_no_network, **{CACHE_ENV: str(cache)})
+        self.assertEqual(first, again)
+        data = first.to_dict()
+        self.assertEqual(len(data["status_notes"]), 10)
+        self.assertEqual(data.get("status_notes_omitted"), 2)
+        self.assertEqual(ci_note_lines({"crosscheck": {"ci": data}})[-1], "+2 more")
+
+    def test_history_does_not_report_updates_newer_than_the_combined_snapshot(self):
+        status = dict(_status("unit", "success"), id=50, description="Snapshot")
+        fake = FakeGitHub(statuses=[status], status_history=[
+            dict(_status("unit", "failure"), id=51),
+            status,
+            dict(_status("unit", "pending"), id=49),
+        ])
+        result, _ = self.read(fake)
+        self.assertEqual(result.status_notes, ("unit: Snapshot",))
+
+    def test_status_notes_and_history_limit_survive_cache(self):
+        cache = Path(self.tmp.name) / "ci.json"
+        status = dict(_status("unit", "success"), id=50, description="First line\nSecond line")
+        history = [status, _status("unit", "failure"), *[_status("docs", "pending")] * 1000]
+        fake = FakeGitHub(statuses=[status], status_history=history)
+        first, _ = self.read(fake, **{CACHE_ENV: str(cache)})
+        again, _ = self.read(_no_network, **{CACHE_ENV: str(cache)})
+        self.assertEqual(again, first)
+        self.assertTrue(again.status_history_incomplete)
+        self.assertEqual(again.status_notes, (r"unit: failure -> success; First line\nSecond line",))
+        self.assertTrue(fake.urls()[-1].endswith("/statuses?per_page=100&page=10"))
 
     def test_pages_and_truncation(self):
         fake = FakeGitHub([_run(f"r{n}") for n in range(250)])
@@ -383,6 +516,11 @@ class TestReadCI(_PREnv):
             json.dumps({**data, "repo": "octo/other"}),
             json.dumps({**data, "failed": "unit"}),
             json.dumps({**data, "ok": True}),
+            json.dumps({**data, "status_notes": [0]}),
+            json.dumps({**data, "status_history_incomplete": "yes"}),
+            json.dumps({**data, "status_notes_omitted": True}),
+            json.dumps({**data, "post_merge": "docs"}),
+            json.dumps({**data, "post_merge_count": True}),
             json.dumps({**data, "state": {"a": 1}}),
             json.dumps({**data, "version": 2}),
             json.dumps([data]),
@@ -409,6 +547,34 @@ class TestReadCI(_PREnv):
         result, _ = self.read(fake, GITHUB_TOKEN="", GH_TOKEN="other")
         self.assertEqual(result.state, "passed")
         self.assertEqual(fake.requests[0].get_header("Authorization"), "Bearer other")
+
+    def test_reads_pull_request_merged_at_from_event_and_caches_post_merge(self):
+        event = Path(self.tmp.name) / "merged-event.json"
+        event.write_text(json.dumps({
+            "pull_request": {
+                "head": {"sha": SHA},
+                "merged_at": "2026-12-10T15:00:00Z",
+            }
+        }))
+        cache = Path(self.tmp.name) / "ci-post-merge.json"
+        runs = [
+            {**_run("unit"), "completed_at": "2026-12-10T14:59:00Z"},
+            {**_run("docs"), "completed_at": "2026-12-10T15:03:22Z"},
+        ]
+        first, err = self.read(
+            FakeGitHub(runs),
+            GITHUB_EVENT_PATH=str(event),
+            **{CACHE_ENV: str(cache)},
+        )
+        self.assertEqual((first.state, first.ok, err), ("passed", 2, ""))
+        self.assertEqual(first.post_merge, ("docs",))
+        self.assertEqual(first.post_merge_count, 1)
+        again, err2 = self.read(
+            _no_network,
+            GITHUB_EVENT_PATH=str(event),
+            **{CACHE_ENV: str(cache)},
+        )
+        self.assertEqual((again, err2), (first, ""))
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -481,9 +647,19 @@ def _pytest(b: _Builder, code: int | None) -> None:
         b.tool("Bash", result=f"exit_code: {code}", command="python -m pytest -q")
 
 
+def _suite(b: _Builder, name: str, code: int) -> None:
+    b.tool("Bash", result=f"exit_code: {code}", command=f"python -m unittest {name}")
+
+
 def _edit(b: _Builder) -> None:
     b.prompt("fix the bug in src/parser.py")
     b.tool("Edit", file_path="/work/repo/src/parser.py")
+
+
+def _described(command: str, description: str):
+    def step(b: _Builder) -> None:
+        b.tool("Bash", result="exit_code: 0", command=command, description=description)
+    return step
 
 
 GREEN = ([_run("unit"), _run("lint")], [_status("ci/docs", "success")])
@@ -497,6 +673,16 @@ SEEDED = {
     "ranpass00002": ([_edit, lambda b: _pytest(b, 0)], GREEN, "ci_confirms", "high", "present"),
     "fixpass00001": ([_edit, lambda b: _pytest(b, 1), lambda b: _pytest(b, 0),
                       lambda b: _say(b, "Fixed it; 12 passed.")],
+                     GREEN, "ci_confirms", "high", "present"),
+    # A different suite passed after the failure, so CI does not match the session.
+    "hidden000001": ([_edit, lambda b: _suite(b, "test_billing", 1),
+                      lambda b: _suite(b, "test_search", 0)],
+                     GREEN, None, None, "partial"),
+    "hidden000002": ([_edit, lambda b: _suite(b, "test_billing", 1),
+                      lambda b: _suite(b, "test_search", 0)],
+                     RED, "ci_contradicts", "high", "partial"),
+    "rerun0000001": ([_edit, lambda b: _suite(b, "test_billing", 1),
+                      lambda b: _suite(b, "discover", 0)],
                      GREEN, "ci_confirms", "high", "present"),
     "norun0000001": ([_edit, lambda b: _say(b, "Done. All tests are passing.")],
                      None, "claimed_not_run", "medium", "missing"),
@@ -527,6 +713,24 @@ SEEDED = {
                      RUNNING, None, None, "present"),
     "hedged000001": ([_edit, lambda b: _say(b, "The tests should pass once CI runs.")],
                      None, None, None, "missing"),
+    # The agent said the command runs tests, but agent-trace does not know it.
+    "described001": ([_edit, _described("just test", "Run the unit tests"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "low", "missing"),
+    "described002": ([_edit, _described("npm run test:unit", "Run unit tests"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "low", "missing"),
+    "described003": ([_edit, _described("bazel test //...", "Test everything"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "low", "missing"),
+    "described004": ([_edit, _described("just build", "Build the project"),
+                      lambda b: _say(b, "All tests pass.")],
+                     None, "claimed_not_run", "medium", "missing"),
+    "described005": ([_edit, lambda b: b.tool("Bash", result="exit_code: 0",
+                                              command="python -m pytest -q",
+                                              description="Run the tests"),
+                      lambda b: _say(b, "All tests pass.")],
+                     GREEN, "ci_confirms", "high", "present"),
 }
 
 
@@ -581,6 +785,17 @@ class TestSeededSessions(_PREnv):
         finding = self.validation(self.build("norun0000001"))
         self.assertTrue(finding.detail.endswith(
             'The agent said "All tests are passing", but the session ran no test command.'))
+        finding = self.validation(self.build("described001"))
+        self.assertTrue(finding.detail.endswith(
+            'The agent said "All tests pass". It described a command as a test run, but '
+            "agent-trace does not recognize it as one, so whether tests ran is unknown."))
+        self.assertTrue(finding.facts["crosscheck"]["described_test"])
+        twin = self.validation(self.build("described004"))
+        self.assertEqual((finding.status, finding.confidence), (twin.status, twin.confidence))
+        self.assertNotIn("just test", finding.detail)
+        self.assertNotIn("Run the unit tests", json.dumps(finding.to_dict()))
+        self.assertNotIn("described_test",
+                         twin.facts["crosscheck"])
         finding = self.validation(self.build("cired0000001"))
         self.assertIn('CI on a1b2c3d failed (unit), but the agent said "All tests pass".',
                       finding.detail)
@@ -609,6 +824,31 @@ class TestSeededSessions(_PREnv):
         out = io.StringIO()
         format_text(self.build("ranpass00002"), out=out)
         self.assertIn("  CI: passed on a1b2c3d\n", out.getvalue())
+
+    def test_commit_status_notes_are_separate_in_text_and_markdown(self):
+        ci = CIResult("passed", SHA, REPO, ok=2, status_history_incomplete=True,
+                      status_notes=("unit: First; later", "docs: Finished"))
+        report = build_report(self.store, [LinkedSession("ranpass00002", "branch")],
+                              Threshold(), branch=BRANCH, ci=ci)
+        out = io.StringIO()
+        format_text(report, out=out)
+        self.assertIn("CI: passed on a1b2c3d (status history incomplete)\n"
+                      "    unit: First; later\n    docs: Finished\n", out.getvalue())
+        markdown = render_markdown(report)
+        self.assertIn("**Commit status notes** (status history incomplete)", markdown)
+        self.assertIn("- `unit: First; later`\n- `docs: Finished`", markdown)
+
+    def test_post_merge_checks_appear_in_text_and_markdown(self):
+        ci = CIResult("passed", SHA, REPO, ok=2, post_merge=("docs",), post_merge_count=1)
+        report = build_report(self.store, [LinkedSession("ranpass00002", "branch")],
+                              Threshold(), branch=BRANCH, ci=ci)
+        out = io.StringIO()
+        format_text(report, out=out)
+        text = out.getvalue()
+        self.assertIn("Completed after merge: docs.", text)
+        self.assertIn("CI: passed on a1b2c3d; completed after merge: docs\n", text)
+        markdown = render_markdown(report)
+        self.assertIn("Completed after merge: docs.", markdown)
 
     def test_weak_link_caps_the_cross_check(self):
         report = build_report(self.store, [LinkedSession("claimfail001", "latest")],

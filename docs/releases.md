@@ -58,15 +58,21 @@ checked during release validation.
 ### Release order
 
 1. Update all core version sources and release notes in one pull request.
-2. Run the Python suite.
+2. Run the Python suite. When `action.yml` or `scripts/pr-evidence.sh`
+   changed since the last release, check that the latest `Action attest` run
+   on `main` passed: it signs a change record with `review-attest` and
+   verifies it.
 3. Run `python scripts/check_capture_matrix_freshness.py`. A stale capture
    matrix entry does not block the release: re-verify it first, or release
    knowing that the entry describes an older provider release. See
    [capture matrix freshness](capture-matrix.md#freshness).
 4. Merge the release pull request to `main`.
 5. The `Release` workflow checks core parity, creates `vX.Y.Z`, and creates the
-   GitHub release at the triggering commit. Core changelog generation ignores
-   extension tags.
+   GitHub release at the triggering commit. Its notes are GitHub's generated
+   notes from the previous core tag, so extension tags are ignored. They list
+   each pull request with its author and thank first-time contributors in a
+   New Contributors section. Add a short summary above them by editing the
+   release.
 6. The same workflow dispatches `Publish to PyPI` at the exact core tag. This
    explicit dispatch is required because a release created by `GITHUB_TOKEN`
    does not start a `release: published` workflow.

@@ -27,7 +27,7 @@ from agent_trace.hooks import (
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.pairing import KeyedPairer
 from agent_trace.proxy import MCPProxy, _classify_message, _trace_message
-from agent_trace.read_context import format_read_summary
+from agent_trace.read_context import format_read_summary, pop_content_digests, restore_content_digests
 from agent_trace.redact import redact_data
 from agent_trace.replay import format_event
 from agent_trace.review_surface import build_session_review
@@ -152,9 +152,10 @@ class TestReadContextHooks(_HookTestBase):
         events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
         self.assertEqual(len(events), 1)
         data = events[0].data
-        # Raw result prefix still preserved and truncated at 1000 chars.
+        # Raw result head and tail are preserved within the 1000-char budget.
         self.assertTrue(data["result"].endswith("... (truncated)"))
-        self.assertEqual(len(data["result"]), 1000 + len("... (truncated)"))
+        self.assertIn("characters cut", data["result"])
+        self.assertEqual(len(data["result"]), 1000)
         # Read metadata reflects the full pre-truncation content and provider range.
         read = data["read"]
         self.assertEqual(read["path"], "src/app.py")
@@ -191,7 +192,14 @@ class TestReadContextHooks(_HookTestBase):
 
     def test_secret_file_paths_omit_sha256_but_keep_range_and_bytes(self) -> None:
         sid = self._start_session("sess-secret-path")
-        for secret_path in (".env", "/repo/.env.local", "/home/user/.ssh/id_rsa", "/etc/ssl/cert.pem"):
+        for secret_path in (
+            ".env",
+            "/repo/.env.local",
+            "/home/user/.ssh/id_rsa",
+            "/etc/ssl/cert.pem",
+            "/home/user/.aws/credentials",
+            "/home/user/.ssh/config",
+        ):
             handle_post_tool(
                 {
                     "session_id": "sess-secret-path",
@@ -202,7 +210,7 @@ class TestReadContextHooks(_HookTestBase):
             )
 
         events = [e for e in self.store.load_events(sid) if e.event_type == EventType.TOOL_RESULT]
-        self.assertEqual(len(events), 4)
+        self.assertEqual(len(events), 6)
         for ev in events:
             read = ev.data["read"]
             self.assertNotIn("sha256", read)
@@ -649,6 +657,46 @@ class TestReadSummaryDisplay(unittest.TestCase):
                 "Read context: `read src/app.py L120-180 sha256:ab12cd34`",
                 render_markdown(report),
             )
+
+
+
+class TestContentDigests(unittest.TestCase):
+    """The hex-token redactor never sees the digests a hook computed."""
+
+    READ = "a" * 64
+    OUTPUT = "b" * 64
+
+    def test_read_and_output_digests_survive_redaction(self):
+        data = {"tool_name": "Read", "result": "x", "read": {"path": "a.py", "sha256": self.READ},
+                "output_chars": 4000, "output_sha256": self.OUTPUT}
+        clean, saved = pop_content_digests(EventType.TOOL_RESULT, data)
+        self.assertNotIn("sha256", clean["read"])
+        self.assertNotIn("output_sha256", clean)
+        self.assertEqual(data["read"]["sha256"], self.READ)  # the input is not changed
+        restored = restore_content_digests(redact_data(clean), saved)
+        self.assertEqual(restored["read"]["sha256"], self.READ)
+        self.assertEqual(restored["output_sha256"], self.OUTPUT)
+        self.assertEqual(restored["output_chars"], 4000)
+
+    def test_an_error_keeps_its_output_digest(self):
+        data = {"tool_name": "Bash", "error": "x", "output_sha256": self.OUTPUT}
+        clean, saved = pop_content_digests(EventType.ERROR, data)
+        self.assertEqual(restore_content_digests(redact_data(clean), saved)["output_sha256"], self.OUTPUT)
+        # An error has no read metadata to keep.
+        data = {"error": "x", "read": {"sha256": self.READ}}
+        self.assertEqual(pop_content_digests(EventType.ERROR, data), (data, None))
+
+    def test_other_values_and_events_are_redacted_as_usual(self):
+        for event_type, data in (
+            (EventType.TOOL_CALL, {"output_sha256": self.OUTPUT}),
+            (EventType.TOOL_RESULT, {"output_sha256": "B" * 64}),
+            (EventType.TOOL_RESULT, {"output_sha256": "b" * 63}),
+            (EventType.TOOL_RESULT, {"output_sha256": ["b" * 64]}),
+            (EventType.TOOL_RESULT, {"nested": {"output_sha256": self.OUTPUT}}),
+        ):
+            with self.subTest(event_type=event_type, data=str(data)[:40]):
+                self.assertEqual(pop_content_digests(event_type, data), (data, None))
+        self.assertEqual(restore_content_digests(["x"], (None, self.OUTPUT)), ["x"])
 
 
 if __name__ == "__main__":

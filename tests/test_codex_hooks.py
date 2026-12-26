@@ -18,6 +18,7 @@ from agent_trace.health import assess_session, load_capture_matrix
 from agent_trace.hooks import (
     _PROVIDER_ENV,
     _read_active_session,
+    _read_pending_calls,
     handle_post_tool,
     handle_pre_tool,
     handle_session_start,
@@ -214,6 +215,12 @@ class TestCodexSetup(unittest.TestCase):
         self.assertIn("Wrote OpenAI Codex hooks config", err_text)
         self.assertIn(str(Path(self.tmpdir) / "hooks.json"), err_text)
         self.assertIn("Codex hook checklist", err_text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err_text)
+        self.assertIn("Review the agent-strace commands and enable only the hooks you trust", err_text)
+        self.assertIn("codex exec skips untrusted hooks without a warning", err_text)
+        self.assertIn("Run a harmless prompt in a new session", err_text)
+        self.assertIn("agent-strace setup --cli codex --verify --live", err_text)
+        self.assertIn("the reported session is the one you just finished", err_text)
         self.assertIn(str(Path(self.tmpdir) / "hooks" / "hooks.json"), err_text)
         self.assertIn("[features].hooks = false", err_text)
         self.assertIn("SessionStart", config["hooks"])
@@ -239,7 +246,7 @@ class TestCodexSetup(unittest.TestCase):
             text = err.getvalue()
             hooks_path = Path(home) / "hooks.json"
             self.assertTrue(hooks_path.exists())
-            self.assertIn(f"Put the JSON at {hooks_path}", text)
+            self.assertIn(f"Codex reads {hooks_path}", text)
             self.assertIn(str(Path(home) / "hooks" / "hooks.json"), text)
             self.assertIn(str(Path(home) / "config.toml"), text)
             self.assertNotIn("~/.codex", text)
@@ -283,6 +290,8 @@ class TestCodexSetup(unittest.TestCase):
 
         self.assertTrue(hooks_path.exists())
         self.assertFalse(backup_path.exists())
+        self.assertNotIn("run cp ", err.getvalue())
+        self.assertNotIn(str(backup_path), err.getvalue())
         self.assertIn(
             f"No existing OpenAI Codex hooks config to back up at {hooks_path}",
             err.getvalue(),
@@ -311,6 +320,7 @@ class TestCodexSetup(unittest.TestCase):
             cmd_setup(args)
 
         self.assertEqual(backup_path.read_bytes(), original_bytes)
+        self.assertIn(f"cp {backup_path} {hooks_path}", err.getvalue())
         self.assertIn(
             f"Preserved existing OpenAI Codex hooks backup (not overwritten): {backup_path}",
             err.getvalue(),
@@ -334,15 +344,15 @@ class TestCodexSetup(unittest.TestCase):
         hooks_path.write_text(json.dumps(previous))
 
         text = self._setup_stderr()
-        self.assertIn(
-            "untrusted until reviewed in /hooks: PostModelRequest. "
-            "Until then codex exec skips them without a warning.",
-            text,
-        )
+        self.assertIn("New or changed hooks to review: PostModelRequest.", text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", text)
+        self.assertIn("codex exec skips untrusted hooks without a warning", text)
 
         text = self._setup_stderr()
-        self.assertNotIn("untrusted until reviewed", text)
+        self.assertNotIn("New or changed hooks to review", text)
         self.assertIn("agent-trace hooks are unchanged since the previous hooks.json", text)
+        self.assertIn("Hooks you already trusted stay trusted", text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", text)
 
     def test_setup_names_every_hook_whose_command_changed(self):
         hooks_path = Path(self.tmpdir) / "hooks.json"
@@ -351,21 +361,21 @@ class TestCodexSetup(unittest.TestCase):
         )))
         text = self._setup_stderr()
         self.assertIn(
-            "untrusted until reviewed in /hooks: SessionStart, UserPromptSubmit, PreToolUse, "
+            "New or changed hooks to review: SessionStart, UserPromptSubmit, PreToolUse, "
             "PostToolUse, Stop, SubagentStart, SubagentStop, SessionEnd, PostModelRequest.",
             text,
         )
 
     def test_setup_without_a_previous_config_lists_no_changed_hooks(self):
         text = self._setup_stderr()
-        self.assertNotIn("untrusted until reviewed", text)
+        self.assertNotIn("New or changed hooks to review", text)
         self.assertNotIn("unchanged since the previous hooks.json", text)
         self.assertIn("codex exec skips untrusted hooks", text)
 
     def test_setup_over_an_unreadable_config_names_every_hook(self):
         (Path(self.tmpdir) / "hooks.json").write_text("{garbage")
         text = self._setup_stderr()
-        self.assertIn("untrusted until reviewed in /hooks: SessionStart,", text)
+        self.assertIn("New or changed hooks to review: SessionStart,", text)
         self.assertIn("PostModelRequest.", text)
 
     def test_setup_cli_all_outputs_claude_and_codex_sections(self):
@@ -479,7 +489,7 @@ class TestCodexHomeResolution(unittest.TestCase):
             f"may have written {self.legacy_dir / 'hooks.json'}, which Codex does not load",
             err,
         )
-        self.assertIn(f"Put the JSON at {self.default_dir / 'hooks.json'}", err)
+        self.assertIn(f"Codex reads {self.default_dir / 'hooks.json'}", err)
 
     def test_setup_prefers_codex_home_when_both_are_set(self):
         status, _, err = self._run({
@@ -556,7 +566,8 @@ class TestCodexHomeResolution(unittest.TestCase):
         })
 
         self.assertEqual(status, 0)
-        self.assertIn(f"hooks:      {self.codex_home / 'hooks.json'} (", out)
+        self.assertIn(f"hooks:      {self.codex_home / 'hooks.json'}\n", out)
+        self.assertIn("Configured: 9/9 events", out)
         self.assertIn(f"config:     {self.codex_home / 'config.toml'} (", out)
         self.assertEqual(err.count("Note: ignoring CODEX_CONFIG_DIR"), 1)
 
@@ -591,7 +602,7 @@ class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
         for name in (*_PROVIDER_ENV.values(), "AGENT_TRACE_REDACT"):
             os.environ.pop(name, None)
 
-    def dispatch(self, event, *, expect_stderr="", **payload):
+    def dispatch(self, event, *, expect_stderr="", user_scope=False, **payload):
         payload = {
             "session_id": self.PARENT,
             "cwd": self.CWD,
@@ -602,7 +613,8 @@ class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
         with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), patch.object(
             sys, "stderr", err
         ):
-            hook_main(["--provider", "codex", event])
+            scope = ["--scope", "user"] if user_scope else []
+            hook_main(["--provider", "codex", *scope, event])
         self.assertEqual(err.getvalue(), expect_stderr, event)
 
     def start(self, source="startup"):
@@ -817,6 +829,53 @@ class TestCodexSessionEndAndSubagentHooks(unittest.TestCase):
         for call in self.events(EventType.TOOL_CALL):
             self.assertNotIn("agent_id", call.data)
             self.assertNotIn("agent_type", call.data)
+
+    def test_review_only_pre_tool_does_not_create_an_implicit_session(self):
+        self.tool("PreToolUse", tool_use_id="review", review_only=True, subagent=False)
+        self.assertFalse(self.root.exists())
+
+    def test_user_scope_preview_leaves_no_deduplication_state(self):
+        with patch("agent_trace.hooks.user_scope_skip_reason", return_value=None):
+            self.tool("PreToolUse", tool_use_id="review", review_only=True, user_scope=True)
+        self.assertFalse(self.root.exists())
+
+    def test_project_preview_cannot_suppress_a_real_user_scope_call(self):
+        with patch("agent_trace.hooks.user_scope_skip_reason", return_value=None):
+            self.dispatch("SessionStart", source="startup", user_scope=True)
+            self.tool("PreToolUse", tool_use_id="call", review_only=True)
+            self.tool("PreToolUse", tool_use_id="call", review_only=False, user_scope=True)
+            self.tool("PostToolUse", tool_use_id="call", tool_response="ok", user_scope=True)
+        (call,) = self.events(EventType.TOOL_CALL)
+        (result,) = self.events(EventType.TOOL_RESULT)
+        self.assertEqual(result.parent_id, call.event_id)
+
+    def test_only_a_codex_boolean_review_marker_skips_capture(self):
+        handle_pre_tool({"session_id": "codex", "review_only": True}, provider="codex")
+        self.assertFalse(self.root.exists())
+        for provider, marker in (("codex", "true"), ("claude", True)):
+            with self.subTest(provider=provider):
+                handle_pre_tool({
+                    "session_id": provider,
+                    "tool_name": "Bash",
+                    "review_only": marker,
+                }, provider=provider)
+                (call,) = self.store().load_events(provider)
+                self.assertEqual(call.event_type, EventType.TOOL_CALL)
+
+    def test_review_only_pre_tool_leaves_no_call_or_pending_result(self):
+        self.start()
+        self.tool("PreToolUse", tool_use_id="call", review_only=True)
+        self.assertEqual(self.events(EventType.TOOL_CALL), [])
+        self.assertEqual(self.store().load_meta(self.PARENT[:16]).tool_calls, 0)
+        self.assertEqual(_read_pending_calls("codex"), {})
+
+        self.tool("PreToolUse", tool_use_id="call", review_only=False)
+        self.tool("PostToolUse", tool_use_id="call", tool_response="synthetic")
+        (call,) = self.events(EventType.TOOL_CALL)
+        (result,) = self.events(EventType.TOOL_RESULT)
+        self.assertEqual(result.parent_id, call.event_id)
+        self.assertEqual(self.store().load_meta(self.PARENT[:16]).tool_calls, 1)
+        self.assertEqual(_read_pending_calls("codex"), {})
 
     def test_interleaved_calls_pair_by_tool_use_id(self):
         self.start()

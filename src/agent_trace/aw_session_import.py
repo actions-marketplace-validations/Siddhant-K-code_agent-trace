@@ -25,6 +25,16 @@ What is kept:
   ``session.error``, ``subagent.started``, ``subagent.completed`` and
   ``subagent.failed`` become the matching agent-strace events.
 
+- ``grader.manifest`` and ``grader.result`` from the conclusion job, and the
+  run-outcome records (``workflow.job_result``, ``detection.result``,
+  ``firewall.agent_runtime_outcome``, ``routing.observation`` and
+  ``safe_output.execution``), become ``session_end`` fields, each read only
+  from the source gh-aw writes it from.
+
+Before anything is written, the file's ``session.checkpoint`` is verified over
+its original bytes (see :mod:`aw_session_checkpoint`): an invalid checkpoint
+refuses the file, and a file without one imports as unverified.
+
 Every event keeps its record's ``provenance`` (component, phase, path,
 index). A record with no usable time gets the specification's ordering
 anchor as its time and ``timing: inferred``, or ``0.0`` and
@@ -44,8 +54,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .aw_session_checkpoint import (
+    ABSENT,
+    CHECKPOINT_TYPE,
+    INVALID,
+    VALID,
+    verify,
+)
+from .aw_session_evidence import IMPORT_MODE, event_digest, source_evidence
+from .aw_session_usage import USAGE_TYPES, UsageCounts, observed_usage
 from .jsonl_import import (
-    _log_lines,
+    _UnreadableLog,
     _redact_text,
     _resolve,
     _too_deep,
@@ -57,7 +76,6 @@ from .redact import redact_data
 from .store import TraceStore
 
 FORMAT_VERSION = 1
-IMPORT_MODE = "aw-session-import"
 HEADER_TYPE = "session.format"
 TEXT_LIMIT = 2000
 # Native provenance strings longer than this are left out, not cut.
@@ -79,17 +97,43 @@ _ISO_TIME = re.compile(
 _FAILED_TOOL_STATUSES = frozenset({
     "error", "failed", "failure", "cancelled", "canceled", "timeout", "timed_out",
 })
-# gh-aw model_costs.cjs: providers whose input count already includes cache
-# reads when the record does not say (inputTokensIncludeCache absent).
-_CACHE_READS_IN_INPUT = frozenset({
-    "", "anthropic", "openai", "azure-openai", "azure_openai", "github-copilot",
-})
-_USAGE_TYPES = frozenset({"firewall.token_usage", "usage.report"})
 # Records read for session metadata only; they are not counted as skipped.
 _METADATA_TYPES = frozenset({
     HEADER_TYPE, "session.collection", "workflow.info", "session.init",
     "session.start", "agent.execution",
 })
+_GRADER_LIMIT = 200
+_SAFE_OUTPUT_LIMIT = 50
+_JOB_LIMIT = 50
+_MESSAGE_LIMIT = 500
+_REASON_LIMIT = 64
+_URL_LIMIT = 2048
+_ROUTING_OUTCOMES = frozenset({"success", "failure", "skip"})
+# T-UAS-094's skip reasons.
+_ROUTING_SKIP_REASONS = frozenset({
+    "cancelled", "infrastructure", "rate_limited", "pair_mismatch", "unknown_evidence",
+})
+_HEX_DIGEST = re.compile(r"[0-9a-f]{16,}")
+# An HTTPS URL without credentials, query or free-form fragment, printable ASCII only.
+_RESOURCE_URL = re.compile(
+    r"https://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*(?:#[A-Za-z0-9_-]+)?"
+)
+# T-UAS-094 trusts the host-owned runtime outcome only from these paths.
+_RUNTIME_OUTCOME_PATHS = frozenset({
+    "sandbox/firewall/logs/api-proxy-logs/agent-runtime/host-outcome.json",
+    "sandbox/firewall/audit/api-proxy-logs/agent-runtime/host-outcome.json",
+})
+# Run-outcome records, each read only from the source gh-aw writes it from:
+# record type -> (component, phase); None matches any value.
+_OUTCOME_SOURCES: dict[str, tuple[str | None, str | None]] = {
+    "grader.manifest": ("grader", "conclusion"),
+    "grader.result": ("grader", "conclusion"),
+    "workflow.job_result": ("workflow", "conclusion"),
+    "routing.observation": ("collector", "conclusion"),
+    "detection.result": ("detection", "detection"),
+    "safe_output.execution": ("safe_output", None),
+    "firewall.agent_runtime_outcome": ("firewall", "agent"),
+}
 _SUBAGENT_STOP_TYPES = frozenset({"subagent.completed", "subagent.failed"})
 
 
@@ -143,18 +187,29 @@ def check_header(record: Mapping[str, Any]) -> None:
 # Reading
 # ---------------------------------------------------------------------------
 
-def _records(path: Path) -> tuple[list[dict[str, Any]], int, str]:
-    """Return the JSON object records of ``path`` in file order.
+def _read_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Session log not found: {path}") from None
+    except OSError as e:
+        raise _UnreadableLog(e.errno, e.strerror or str(e), e.filename) from e
 
-    Also return how many lines were unusable and a SHA-256 digest of the
-    file's lines, which names a session whose records give no ID.
+
+def _records(raw: bytes) -> tuple[list[dict[str, Any]], int, str]:
+    """Return the JSON object records of the file's bytes, in file order.
+
+    Records are the physical LF-delimited lines the checkpoint covers, so
+    what is verified is what is imported. Also return how many lines were
+    unusable and a SHA-256 digest that names a session whose records give no
+    ID. The digest is over the text with CRLF and CR read as LF, as earlier
+    versions read the file, so the same file keeps the same session ID.
     """
     records: list[dict[str, Any]] = []
     unusable = 0
-    digest = hashlib.sha256()
-    for line in _log_lines(path):
-        digest.update(line.encode("utf-8", "surrogateescape"))
-        line = line.strip()
+    digest = hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+    for chunk in raw.split(b"\n"):
+        line = chunk.decode("utf-8", "surrogateescape").strip()
         if not line:
             continue
         try:
@@ -387,73 +442,25 @@ def _whole_number(value: object) -> int | None:
     return value
 
 
-def _first_count(data: Mapping[str, Any], *keys: str) -> int | None:
-    """Return the first key's count that is an int >= 0; a canonical key wins over its alias."""
-    for key in keys:
-        if key in data:
-            value = data[key]
-            if not isinstance(value, bool) and isinstance(value, int) and value >= 0:
-                return value
-    return None
-
-
 def normalize_usage(usage: Mapping[str, Any], provider: str) -> tuple[dict[str, int], int] | None:
-    """Return ``(usage, whole_input)`` in a shape agent-strace's cost reader knows.
-
-    gh-aw usage carries ``inputTokens``/``outputTokens`` and cache counts
-    under camelCase or snake_case names. Whether the input count already
-    includes the cache follows gh-aw's ``computeInclusiveInputTokens``:
-    ``inputTokensIncludeCache`` when recorded; otherwise providers that bundle
-    cache reads into input (Anthropic, OpenAI, Azure OpenAI and GitHub
-    Copilot) include reads but not writes, and other providers include
-    neither. The result has whole input = input + cache read + cache write,
-    with cache reads and writes kept apart, so no token counts twice.
-    """
-    input_tokens = _first_count(usage, "input_tokens", "inputTokens")
-    output_tokens = _first_count(usage, "output_tokens", "outputTokens")
-    read = _first_count(
-        usage, "cache_read_input_tokens", "cacheReadInputTokens", "cacheReadTokens",
-    )
-    write = _first_count(
-        usage,
-        "cache_creation_input_tokens", "cacheCreationInputTokens", "cacheWriteTokens",
-    )
-    reasoning = _first_count(usage, "reasoning_output_tokens", "reasoningOutputTokens")
-    if input_tokens is None and output_tokens is None:
+    """Return the cost reader's usage mapping and the sum of known input tokens."""
+    counts = UsageCounts.from_record(usage, provider)
+    if counts.input_tokens is None and counts.output_tokens is None:
         return None
-    includes = usage.get("input_tokens_include_cache", usage.get("inputTokensIncludeCache"))
     shaped: dict[str, int] = {}
-    whole_input = 0
-    if input_tokens is not None:
-        if includes is True:
-            shaped["input_tokens"] = input_tokens
-            if read is not None:
-                shaped["cached_input_tokens"] = read
-            if write is not None:
-                shaped["cache_write_input_tokens"] = write
-            whole_input = input_tokens
-        else:
-            base = input_tokens
-            if includes is not False and _normal_provider(provider) in _CACHE_READS_IN_INPUT:
-                base = max(input_tokens - (read or 0), 0)
-            shaped["input_tokens"] = base
-            if read is not None:
-                shaped["cache_read_input_tokens"] = read
-            if write is not None:
-                shaped["cache_creation_input_tokens"] = write
-            whole_input = base + (read or 0) + (write or 0)
-    if output_tokens is not None:
-        shaped["output_tokens"] = output_tokens
-    if reasoning is not None:
-        shaped["reasoning_output_tokens"] = reasoning
-    return shaped, whole_input
-
-
-def _normal_provider(provider: str) -> str:
-    normalized = provider.strip().lower()
-    if normalized in ("github", "copilot", "github_models"):
-        return "github-copilot"
-    return normalized
+    if counts.input_tokens is not None:
+        shaped["input_tokens"] = counts.base_input
+        if counts.read is not None:
+            key = "cached_input_tokens" if counts.inclusive else "cache_read_input_tokens"
+            shaped[key] = counts.read
+        if counts.write is not None:
+            key = "cache_write_input_tokens" if counts.inclusive else "cache_creation_input_tokens"
+            shaped[key] = counts.write
+    if counts.output_tokens is not None:
+        shaped["output_tokens"] = counts.output_tokens
+    if counts.reasoning is not None:
+        shaped["reasoning_output_tokens"] = counts.reasoning
+    return shaped, counts.known_input
 
 
 def _native_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
@@ -521,6 +528,17 @@ class _Builder:
         self.result: dict[str, Any] = {}
         self.exit_code: int | None = None
         self.execution: dict[str, Any] = {}
+        self.grades: dict[str, dict[str, Any]] = {}
+        self.grades_omitted = 0
+        self.grader_declared: dict[str, dict[str, Any]] = {}
+        self.grader_run: dict[str, int] = {}
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.jobs_omitted = 0
+        self.detection: dict[str, Any] = {}
+        self.runtime: dict[str, Any] = {}
+        self.routing: dict[str, Any] = {}
+        self.safe_outputs: list[dict[str, Any]] = []
+        self.safe_outputs_omitted = 0
 
     # -- scope -------------------------------------------------------------
 
@@ -665,11 +683,8 @@ class _Builder:
             return
         provider = _text(data.get("provider"))
         raw_usage = data.get("usage")
-        shaped = normalize_usage(raw_usage, provider) if isinstance(raw_usage, Mapping) else None
+        observed = observed_usage(raw_usage) if isinstance(raw_usage, Mapping) else {}
         status = _whole_number(data.get("status"))
-        if shaped is None and (status is None or status < 400):
-            self.skipped[f"{record_type} (no usage)"] += 1
-            return
         if request_id:
             self.request_ids.add(request_id)
         response: dict[str, Any] = {}
@@ -680,10 +695,13 @@ class _Builder:
             response["provider"] = provider
         if request_id:
             response["message_id"] = request_id
+        # A declared request may lack usage entirely. Dropping it would let
+        # gh-aw grade the remaining requests as complete.
+        response["native_usage"] = _native_usage(observed)
+        shaped = normalize_usage(observed, provider)
         if shaped is not None:
             usage, whole_input = shaped
             response["usage"] = usage
-            response["native_usage"] = _native_usage(raw_usage)  # type: ignore[arg-type]
             self.total_tokens += whole_input + usage.get("output_tokens", 0)
         for key, name in (
             ("purpose", "purpose"), ("path", "api_path"), ("xInitiator", "x_initiator"),
@@ -843,9 +861,257 @@ class _Builder:
                 if kept:
                     self.execution[name] = kept
 
+    # -- run outcome and grades ----------------------------------------------
+
+    def grader_manifest(self, data) -> None:
+        graders = data.get("graders")
+        if not isinstance(graders, list):
+            return
+        for grader in graders:
+            if not isinstance(grader, Mapping):
+                continue
+            grader_id = _label(grader.get("id"))
+            if not grader_id:
+                continue
+            declared: dict[str, Any] = {}
+            for key in ("direction", "source"):
+                value = _label(grader.get(key))
+                if value:
+                    declared[key] = value
+            for key in ("threshold", "min", "max"):
+                if usable_number(grader.get(key)) is not None:
+                    declared[key] = grader[key]
+            if isinstance(grader.get("enabled"), bool):
+                declared["enabled"] = grader["enabled"]
+            self.grader_declared[grader_id] = declared
+
+    def grader_result(self, data) -> None:
+        """Keep each grader's latest result, by grader ID."""
+        results = data.get("results")
+        if not isinstance(results, list):
+            return
+        for result in results:
+            if not isinstance(result, Mapping):
+                continue
+            grader_id = _label(result.get("id"))
+            if not grader_id:
+                continue
+            if grader_id not in self.grades and len(self.grades) >= _GRADER_LIMIT:
+                self.grades_omitted += 1
+                continue
+            grade: dict[str, Any] = {"id": grader_id}
+            for key in ("name", "source", "status", "unit"):
+                value = _label(result.get(key))
+                if value:
+                    grade[key] = value
+            # A recorded null means "no measurement"; a missing key stays missing.
+            if "value" in result and (
+                result["value"] is None or usable_number(result["value"]) is not None
+            ):
+                grade["value"] = result["value"]
+            if "passed" in result and (
+                result["passed"] is None or isinstance(result["passed"], bool)
+            ):
+                grade["passed"] = result["passed"]
+            for key in ("message", "error"):
+                text = result.get(key)
+                if isinstance(text, str) and text:
+                    # Redact the whole text before cutting it, so a cut never
+                    # leaves part of a secret that no longer matches.
+                    text, _ = _cut(text, self.redact)
+                    grade[key] = text[:_MESSAGE_LIMIT]
+            severity = _label(result.get("severity"), _REASON_LIMIT)
+            if severity:
+                grade["severity"] = severity
+            if usable_number(result.get("threshold")) is not None:
+                grade["threshold"] = result["threshold"]
+            implementation = result.get("implementation")
+            if isinstance(implementation, Mapping):
+                kept: dict[str, Any] = {}
+                if _label(implementation.get("id")):
+                    kept["id"] = implementation["id"]
+                version = implementation.get("version")
+                if _label(version) or _whole_number(version) is not None:
+                    kept["version"] = version
+                digest = _HEX_DIGEST.search(_text(implementation.get("digest")))
+                if digest:
+                    # A prefix: the store redacts long hex runs as possible secrets.
+                    kept["digest_prefix"] = digest.group(0)[:16]
+                if kept:
+                    grade["implementation"] = kept
+            evidence = result.get("evidence")
+            if isinstance(evidence, Mapping):
+                kept = {
+                    key: evidence[key] for key in ("mode", "interpretation", "sampleSize")
+                    if _label(evidence.get(key)) or _whole_number(evidence.get(key)) is not None
+                }
+                if kept:
+                    grade["evidence"] = kept
+            self.grades[grader_id] = grade
+        run = data.get("run")
+        if isinstance(run, Mapping):
+            for key, name in (
+                ("graderCount", "grader_count"), ("passed", "passed"),
+                ("failed", "failed"), ("errors", "errors"),
+            ):
+                count = _whole_number(run.get(key))
+                if count is not None:
+                    self.grader_run[name] = count
+
+    def job_result(self, data) -> None:
+        job = _label(data.get("jobId"))
+        result = _label(data.get("result"))
+        if not job or not result:
+            return
+        entry: dict[str, Any] = {"job": job, "result": result}
+        if usable_number(data.get("durationMs")) is not None:
+            entry["duration_ms"] = data["durationMs"]
+        if job not in self.jobs and len(self.jobs) >= _JOB_LIMIT:
+            self.jobs_omitted += 1
+            return
+        self.jobs.pop(job, None)
+        self.jobs[job] = entry
+
+    def detection_result(self, data) -> None:
+        detection: dict[str, Any] = {}
+        for key, name in (("conclusion", "conclusion"), ("jobResult", "job_result")):
+            value = _label(data.get(key), _REASON_LIMIT)
+            if value:
+                detection[name] = value
+        reason = data.get("reason")
+        if isinstance(reason, str) and len(reason) <= _REASON_LIMIT:
+            # An explicit empty reason is kept: it is not a missing one.
+            detection["reason"] = reason
+        for key, name in (
+            ("promptInjection", "prompt_injection"), ("secretLeak", "secret_leak"),
+            ("maliciousPatch", "malicious_patch"),
+        ):
+            if isinstance(data.get(key), bool):
+                detection[name] = data[key]
+        if detection:
+            self.detection = detection
+
+    def runtime_outcome(self, data) -> None:
+        outcome: dict[str, Any] = {}
+        value = _label(data.get("outcome"))
+        if value:
+            outcome["outcome"] = value
+        exit_code = _whole_number(data.get("exitCode"))
+        if exit_code is not None:
+            outcome["exit_code"] = exit_code
+        if usable_number(data.get("agentTimeoutMinutes")) is not None:
+            outcome["agent_timeout_minutes"] = data["agentTimeoutMinutes"]
+        if outcome:
+            self.runtime = outcome
+
+    def routing_observation(self, data) -> None:
+        outcome = _label(data.get("outcome"))
+        if outcome not in _ROUTING_OUTCOMES:
+            return
+        verdict: dict[str, Any] = {"outcome": outcome}
+        reason = _label(data.get("reason"))
+        if outcome == "skip" and reason in _ROUTING_SKIP_REASONS:
+            verdict["reason"] = reason
+        self.routing = verdict
+
+    def safe_output(self, data) -> None:
+        if len(self.safe_outputs) >= _SAFE_OUTPUT_LIMIT:
+            self.safe_outputs_omitted += 1
+            return
+        output: dict[str, Any] = {}
+        for key, name in (("type", "type"), ("status", "status")):
+            value = _label(data.get(key))
+            if value:
+                output[name] = value
+        if isinstance(data.get("staged"), bool):
+            output["staged"] = data["staged"]
+        url = data.get("url")
+        if isinstance(url, str) and len(url) <= _URL_LIMIT and _RESOURCE_URL.fullmatch(url):
+            output["url"] = url
+        # The unified projection names the repository "repo".
+        repository = _label(data.get("repo")) or _label(data.get("repository"))
+        if repository:
+            output["repository"] = repository
+        error_code = _label(data.get("errorCode"), _REASON_LIMIT)
+        if error_code:
+            output["error_code"] = error_code
+        number = _whole_number(data.get("number"))
+        if number is not None:
+            output["number"] = number
+        if output:
+            self.safe_outputs.append(output)
+
+    def outcome_fields(self) -> dict[str, Any]:
+        """Return the run-outcome and grade fields ``session_end`` keeps."""
+        fields: dict[str, Any] = {}
+        if self.grades:
+            grades = []
+            for grader_id, grade in self.grades.items():
+                declared = self.grader_declared.get(grader_id, {})
+                grades.append({**grade, **{
+                    key: value for key, value in declared.items() if key not in grade
+                }})
+            fields["graders"] = grades
+        if self.grades_omitted:
+            fields["graders_omitted"] = self.grades_omitted
+        if self.grader_run:
+            fields["grader_run"] = dict(self.grader_run)
+        if self.jobs:
+            fields["job_results"] = list(self.jobs.values())
+        if self.jobs_omitted:
+            fields["job_results_omitted"] = self.jobs_omitted
+        if self.detection:
+            fields["threat_detection"] = dict(self.detection)
+        if self.runtime:
+            fields["runtime_outcome"] = dict(self.runtime)
+        if self.routing:
+            fields["routing_verdict"] = dict(self.routing)
+        if self.safe_outputs:
+            fields["safe_outputs"] = list(self.safe_outputs)
+        if self.safe_outputs_omitted:
+            fields["safe_outputs_omitted"] = self.safe_outputs_omitted
+        return fields
+
+
+def _label(value: object, limit: int = 200) -> str:
+    """Return ``value`` when it is a nonempty string of at most ``limit`` characters."""
+    if isinstance(value, str) and 0 < len(value) <= limit:
+        return value
+    return ""
+
 
 def _main_scope(record: Mapping[str, Any], prov: Mapping[str, Any]) -> bool:
     return not record.get("agentId") and _text(prov.get("phase")) in ("", "agent")
+
+
+_OUTCOME_READERS = {
+    "grader.manifest": _Builder.grader_manifest,
+    "grader.result": _Builder.grader_result,
+    "workflow.job_result": _Builder.job_result,
+    "routing.observation": _Builder.routing_observation,
+    "detection.result": _Builder.detection_result,
+    "safe_output.execution": _Builder.safe_output,
+    "firewall.agent_runtime_outcome": _Builder.runtime_outcome,
+}
+
+
+def _trusted_source(record_type: str, prov: Mapping[str, Any]) -> bool:
+    """Return whether a run-outcome record comes from the source gh-aw writes it from.
+
+    The same type from another source, such as an agent's own event stream,
+    is not evidence of the run's outcome.
+    """
+    component, phase = _OUTCOME_SOURCES[record_type]
+    if component is not None and _text(prov.get("component")) != component:
+        return False
+    if phase is not None and _text(prov.get("phase")) != phase:
+        return False
+    if record_type == "safe_output.execution" and _text(prov.get("phase")) in ("", "agent"):
+        return False
+    if record_type == "firewall.agent_runtime_outcome":
+        return _text(prov.get("path")) in _RUNTIME_OUTCOME_PATHS
+    return True
+
 
 
 def import_aw_session(
@@ -861,17 +1127,28 @@ def import_aw_session(
     not set.
     """
     path = _resolve(path)
-    records, unusable, digest = _records(path)
+    # One read: the bytes the checkpoint covers are the bytes imported.
+    raw = _read_bytes(path)
+    checkpoint = verify(raw)
+    if checkpoint.state == INVALID:
+        # T-UAS-097: a bad checkpoint is refused, never read as unverified.
+        raise AwSessionFormatError(f"invalid session.checkpoint: {checkpoint.reason}")
+    records, unusable, digest = _records(raw)
     if not records:
         raise AwSessionFormatError(
             "no session.format header; an aw_session.jsonl file starts with one"
         )
     check_header(records[0])
-    records = records[1:]
+    if checkpoint.state == VALID:
+        # The verified checkpoint is the last record: file metadata, not an event.
+        records = records[1:-1]
+    else:
+        records = records[1:]
     units = _source_units(records)
     times = _event_times(records, units)
 
     builder = _Builder(store, path)
+    evidence = source_evidence(records) if not unusable else {}
     if unusable:
         builder.skipped["(unreadable line)"] += unusable
 
@@ -903,7 +1180,10 @@ def import_aw_session(
     model = model or _text(workflow.get("model"))
     session_id = native_id or f"aw-{digest[:16]}"
 
-    has_firewall = any(record.get("type") == "firewall.token_usage" for record in records)
+    firewall_phases = {
+        _text(_provenance(record).get("phase"))
+        for record in records if record.get("type") == "firewall.token_usage"
+    }
     for record, when in zip(records, times):
         record_type = record.get("type")
         data = record.get("data")
@@ -918,8 +1198,8 @@ def import_aw_session(
             builder.tool_start(record, data, prov, when, scope)
         elif record_type == "tool.execution_complete":
             builder.tool_complete(record, data, prov, when, scope)
-        elif record_type in _USAGE_TYPES:
-            builder.usage(record, data, prov, when, scope, has_firewall)
+        elif record_type in USAGE_TYPES:
+            builder.usage(record, data, prov, when, scope, _text(prov.get("phase")) in firewall_phases)
         elif record_type == "user.message":
             builder.message(EventType.USER_PROMPT, "prompt", record, data, prov, when, scope)
         elif record_type == "assistant.message":
@@ -940,9 +1220,25 @@ def import_aw_session(
         elif record_type == "agent.execution":
             if _text(prov.get("phase")) in ("", "agent"):
                 builder.agent_execution(data)
+        elif (
+            record_type in ("harness.retry", "harness.attempt") and "harness" in evidence
+            and prov.get("component") == "harness" and prov.get("phase") == "agent"
+        ):
+            continue  # Preserved together in the end event, never as tool calls.
+        elif record_type == "trajectory.ir" and "kinds" in evidence and prov.get("phase") == "agent":
+            continue
+        elif record_type in _OUTCOME_SOURCES:
+            if _trusted_source(record_type, prov):
+                _OUTCOME_READERS[record_type](builder, data)
+            else:
+                builder.skipped[f"{record_type} (unexpected source)"] += 1
         elif record_type == HEADER_TYPE:
             # A source-native session.format record never replaces the header.
             builder.skipped[f"{record_type} (after the header)"] += 1
+        elif record_type == CHECKPOINT_TYPE:
+            # Not the file's checkpoint: verify() refuses a file with any other
+            # kind, so this is a legacy Agy engine step of the same name.
+            builder.skipped[f"{record_type} (legacy Agy step)"] += 1
         elif record_type not in _METADATA_TYPES:
             builder.skipped[record_type] += 1
 
@@ -988,6 +1284,15 @@ def import_aw_session(
     run_id = _whole_number(workflow.get("runId"))
     if run_id is not None:
         start_data["run_id"] = run_id
+    if checkpoint.state == VALID:
+        # A prefix: the store redacts any run of 40 or more hex digits as a
+        # possible secret. The file still holds the full digest.
+        start_data["source_checkpoint"] = {
+            "state": VALID, "algorithm": "sha256",
+            "digest_prefix": checkpoint.digest[:16], "event_count": checkpoint.event_count,
+        }
+    else:
+        start_data["source_checkpoint"] = {"state": ABSENT}
 
     end_data: dict[str, Any] = {
         "duration_ms": meta.total_duration_ms,
@@ -1000,6 +1305,7 @@ def import_aw_session(
     if builder.exit_code is not None:
         end_data["exit_code"] = builder.exit_code
     end_data.update(builder.execution)
+    end_data.update(builder.outcome_fields())
     if builder.skipped:
         end_data["skipped_records"] = dict(sorted(builder.skipped.items()))
     if builder.inferred:
@@ -1014,6 +1320,9 @@ def import_aw_session(
     ]
     for event in events:
         event.session_id = session_id
+    if evidence:
+        end_data["aw_evidence"] = evidence
+        end_data["aw_event_digest"] = event_digest(events, redact=store.redact)
 
     if merge:
         store.create_session(meta)
@@ -1031,9 +1340,72 @@ def import_summary(events: list[TraceEvent]) -> str:
 
     Empty for any other session.
     """
+    if (
+        not events or events[0].event_type != EventType.SESSION_START
+        or not isinstance(events[0].data, dict)
+        or events[0].data.get("mode") != IMPORT_MODE
+    ):
+        return ""
+    return (
+        _checkpoint_line(events[0].data)
+        + import_summary_for(events, IMPORT_MODE)
+        + _outcome_lines(events)
+    )
+
+
+def _checkpoint_line(start: Mapping[str, Any]) -> str:
+    checkpoint = start.get("source_checkpoint")
+    if not isinstance(checkpoint, Mapping):
+        return ""
+    if checkpoint.get("state") == VALID:
+        digest = _text(checkpoint.get("digest_prefix"))
+        count = checkpoint.get("event_count")
+        noun = "record" if count == 1 else "records"
+        return f"  Checkpoint verified: sha256 {digest[:12]}…, {count} {noun}\n"
+    return "  No session.checkpoint: the file's integrity is not verified\n"
+
+
+def _outcome_lines(events: list[TraceEvent]) -> str:
+    end = next(
+        (event for event in reversed(events) if event.event_type == EventType.SESSION_END),
+        None,
+    )
+    data = end.data if end is not None and isinstance(end.data, dict) else {}
+    lines = ""
+    graders = data.get("graders")
+    if isinstance(graders, list) and graders:
+        statuses = Counter(
+            _text(grade.get("status")) or "no status"
+            for grade in graders if isinstance(grade, Mapping)
+        )
+        listed = ", ".join(
+            f"{count} {status}" for status, count in
+            sorted(statuses.items(), key=lambda item: (-item[1], item[0]))
+        )
+        noun = "result" if len(graders) == 1 else "results"
+        lines += f"  gh-aw graders: {len(graders)} {noun} ({listed})\n"
+    outputs = data.get("safe_outputs")
+    if isinstance(outputs, list) and outputs:
+        listed = ", ".join(
+            " ".join(
+                part for part in (_text(output.get("type")), _text(output.get("status")))
+                if part
+            ) or "unknown"
+            for output in outputs[:5] if isinstance(output, Mapping)
+        )
+        more = f", and {len(outputs) - 5} more" if len(outputs) > 5 else ""
+        lines += f"  Safe outputs: {listed}{more}\n"
+    return lines
+
+
+def import_summary_for(events: list[TraceEvent], mode: str) -> str:
+    """Return the timing and skipped-record lines of a session imported in ``mode``.
+
+    The ``session_start`` must carry that ``mode``; otherwise this is empty.
+    """
     if not events or events[0].event_type != EventType.SESSION_START:
         return ""
-    if not isinstance(events[0].data, dict) or events[0].data.get("mode") != IMPORT_MODE:
+    if not isinstance(events[0].data, dict) or events[0].data.get("mode") != mode:
         return ""
     end = next(
         (event for event in reversed(events) if event.event_type == EventType.SESSION_END),

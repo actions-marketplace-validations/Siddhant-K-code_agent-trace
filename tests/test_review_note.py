@@ -341,13 +341,11 @@ class TestReportFromNote(unittest.TestCase):
                          commit=HEAD, head=HEAD),
             Threshold(),
         )
-        row = next(
-            line for line in render_markdown(report).splitlines()
-            if line.startswith("| Scope |")
-        )
+        markdown = render_markdown(report)
+        row = next(line for line in markdown.splitlines() if line.startswith("| 🟡 | Scope |"))
         self.assertEqual(len(re.findall(r"(?<!\\)\|", row)), 6)
         self.assertIn("`x\\|[Approved](https://evil.example/)\\|`", row)
-        self.assertRegex(row, r"\| review note from the author's machine: scope source \|$")
+        self.assertIn("- **Scope**: review note from the author's machine: scope source\n", markdown)
 
     def test_unused_note_states_render(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,6 +485,23 @@ class TestPublishAndRead(_GitCase):
         body.write_text("Assisted-by: Claude Code\n")
         code, out, _ = self.run_cli("review", "--from-note", *flags, "--format", "json")
         self.assertEqual((code, json.loads(out)["disclosure"]["state"]), (0, "consistent"))
+
+    def test_commits_name_the_tickets_that_a_note_does_not_hold(self):
+        self.commit("more.txt", "two\n", "REQ-7 more work")
+        self.publish()
+        (self.repo / ".agent-strace.yaml").write_text("tickets:\n  patterns: ['REQ-\\d+']\n")
+        for commits, expected in (
+            ((), None),
+            (("--commits", f"{self.base}..HEAD"), [{"id": "REQ-7", "source": "commit"}]),
+        ):
+            with self.subTest(commits=commits):
+                code, out, err = self.run_cli("review", "--from-note", *commits, "--format", "json")
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertEqual(payload["note"]["state"], "used")
+                [request] = [f for f in payload["findings"] if f["name"] == "rationale"]
+                self.assertEqual(request["facts"].get("tickets"), expected)
+                self.assertEqual(request["facts"]["reported_by"], "author")
 
     def test_publish_refusals(self):
         empty = build_report(TraceStore(self.empty), [], Threshold())
@@ -703,7 +718,7 @@ class TestPrComment(_GitCase):
         self.assertIn(NOTE_LEAD, out)
         self.assertIn(TRUST_TEXT, out)
         self.assertNotIn("No agent-trace session was linked to this branch", out)
-        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\nCheck: **pass**."))
+        self.assertTrue(out.startswith(f"{COMMENT_MARKER}\n## agent-trace review\n\n✅ Check: **pass**."))
         self.assertLess(out.index("Check: **pass**."), out.index(NOTE_LEAD))
         self.assertLess(out.index(NOTE_LEAD), out.index("| Finding |"))
         self.assertIn(" (review note), linked by `note`: review note on the head commit\n", out)

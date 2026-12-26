@@ -9,8 +9,8 @@
       "config_location": "~/.claude/settings.json",
       "rollback": "The setup command only prints Claude hook JSON; it does not change ~/.claude/settings.json. If you manually merged the generated hook entries there, remove only agent-trace's commands while retaining other hooks.",
       "verification_status": "verified",
-      "tested_version": "2.1.325",
-      "last_verified": "2026-11-19",
+      "tested_version": "2.1.353",
+      "last_verified": "2026-12-19",
       "fixture_test_reference": "tests/test_capture_matrix_fixtures.py",
       "coverage": {
         "session_start": "captured",
@@ -26,9 +26,9 @@
       "privacy": "Events pass through agent-trace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
       "known_gaps": [
         "PostToolUseFailure sends no tool_response and no separate exit code: the failure text is in a top-level error field, and for a Bash command it starts with the exit code (\"Exit code 1\") followed by the command's error output. agent-strace records that text, cut to 500 characters, as the error event's text. is_interrupt is not recorded, so an error event does not say whether the user interrupted the call; no call was interrupted in the recording.",
-        "SessionStart carries no model name and no hook reports the session's token usage, so session_start has an empty model and sessions record no tokens.",
+        "SessionStart carries no model name. Stop supplies the response model in 2.1.353. The context window size describes capacity and the Agent result describes a child. Neither gives the session's token usage.",
         "SubagentStart and SubagentStop fire in the parent session but setup does not register them, so no subagent_start or subagent_stop events are recorded. A subagent's tool calls arrive under the parent session_id and are recorded in the parent trace with its agent_id and agent_type, between the parent's Agent tool_call and tool_result.",
-        "A tool denied at the permission prompt (in claude -p, any call without an --allowedTools grant) fires PreToolUse and PermissionRequest but no post hook, so its tool_call has no result or error. PermissionRequest is not registered.",
+        "The denied Write in claude -p fired PreToolUse and PermissionRequest but no post hook, so its tool_call has no result or error. PermissionRequest is not registered.",
         "File and command activity is visible only in tool arguments and results: Bash calls carry tool_input.command, Read, Edit and Write carry tool_input.file_path, and no file_write events are recorded."
       ]
     },
@@ -40,8 +40,8 @@
       "config_location": "$CODEX_HOME/hooks.json (default ~/.codex/hooks.json)",
       "rollback": "Setup preserves the original bytes once at hooks.json.agent-strace.bak next to $CODEX_HOME/hooks.json (default ~/.codex/hooks.json) before overwriting an existing file. Restore them with cp ~/.codex/hooks.json.agent-strace.bak ~/.codex/hooks.json, replacing ~/.codex with \"$CODEX_HOME\" when it is set. If no file existed before setup, remove the generated hooks.json from that directory instead.",
       "verification_status": "verified",
-      "tested_version": "0.167.0-alpha.3.2",
-      "last_verified": "2026-11-09",
+      "tested_version": "0.179.0",
+      "last_verified": "2026-12-19",
       "fixture_test_reference": "tests/test_capture_matrix_fixtures.py",
       "results_without_requests": [
         "llm_response"
@@ -60,11 +60,11 @@
       "privacy": "Events pass through agent-trace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
       "known_gaps": [
         "The setup command replaces hooks.json rather than merging; repeated runs retain the first hooks.json.agent-strace.bak snapshot.",
-        "Codex runs command hooks only after they are reviewed and trusted in /hooks; codex exec skips untrusted hooks without a warning. Hooks added by a later setup run must be trusted again.",
-        "SessionEnd always reports reason \"other\", so the session_end event does not say why the session ended.",
+        "Review new or changed hooks in Settings > Hooks in the Codex app or /hooks in the CLI. codex exec skips untrusted hooks without a warning.",
+        "SessionEnd reported reason \"other\" in every verified run, so it did not explain why the session ended.",
         "Subagents are not separate sessions: their hooks arrive under the parent session_id with an agent_id. SubagentStart and SubagentStop are recorded as subagent_start and subagent_stop events in the parent trace, and the subagent's tool events carry its agent_id and agent_type, but no event links a subagent to the spawn_agent call that started it.",
-        "A failed shell command arrives as a normal PostToolUse with the error text in tool_response and no exit code, so it is recorded as a tool_result rather than an error.",
-        "Token usage comes only from PostModelRequest, which Codex 0.164.0 and later fire after every model request, including a subagent's. Each is recorded as an llm_response event with the model, status, error and token_usage; a subagent's also carry its agent_id and agent_type. In token_usage, input_tokens includes cached_input_tokens, output_tokens includes reasoning_output_tokens, and total_tokens is their sum. PreModelRequest is not registered, so no llm_request event is recorded: llm_response events have no parent_id and no request duration. A failed or cancelled request is an llm_response with that status and no token usage, not an error event. Older Codex releases record no token usage.",
+        "A failed shell command can arrive as a normal PostToolUse with no exit code and even an empty tool_response. The recorded tool_result alone cannot prove success.",
+        "Token usage comes only from PostModelRequest, which Codex 0.164.0 and later fire after every model request, including a subagent's. Each is recorded as an llm_response event with the model, status, error and token_usage; a subagent's also carry its agent_id and agent_type. In token_usage, input_tokens includes cached_input_tokens, output_tokens includes reasoning_output_tokens, and total_tokens is their sum. PreModelRequest is not registered, so no llm_request event is recorded: llm_response events have no parent_id and no request duration. A failed or cancelled request is an llm_response with that status and no token usage, not an error event. Tool results can precede the corresponding model response. Older Codex releases record no token usage.",
         "File and command detail depends on PreToolUse/PostToolUse payloads; shell calls arrive as tool_name Bash with tool_input.command."
       ]
     },
@@ -74,10 +74,10 @@
       "capture_method": "cli_hooks",
       "setup_command": "agent-strace setup --cli copilot",
       "config_location": "~/.copilot/hooks/agent-strace.json",
-      "rollback": "Setup writes a dedicated file and leaves other Copilot hook files unchanged. Remove it with rm ~/.copilot/hooks/agent-strace.json, using $COPILOT_HOME/hooks/agent-strace.json when COPILOT_HOME is set. If you installed the agent-strace Copilot CLI plugin instead, run copilot plugin uninstall agent-strace.",
+      "rollback": "Setup writes a dedicated file and leaves other Copilot hook files unchanged. Remove it with rm ~/.copilot/hooks/agent-strace.json, using \"$COPILOT_HOME/hooks/agent-strace.json\" when COPILOT_HOME is nonblank. If you installed the agent-strace Copilot CLI plugin instead, run copilot plugin uninstall agent-strace.",
       "verification_status": "verified",
-      "tested_version": "1.0.107",
-      "last_verified": "2026-11-09",
+      "tested_version": "1.0.129",
+      "last_verified": "2026-12-19",
       "fixture_test_reference": "tests/test_capture_matrix_fixtures.py",
       "events_before_start": [
         "user_prompt"
@@ -95,13 +95,13 @@
       },
       "privacy": "Events pass through agent-trace's normal redaction path; hook visibility is limited to fields emitted by the provider.",
       "known_gaps": [
-        "A main session's trace may begin with its first user_prompt event. 1.0.94-3 fired userPromptSubmitted before sessionStart and 1.0.103-0 did so in some runs. 1.0.107 fired sessionStart first, but userPromptSubmitted followed within milliseconds without waiting for the sessionStart hook to finish, so in 4 of 5 recorded non-interactive runs the user_prompt event was written first.",
-        "Subagents started with the task tool record prompt, tool and stop events under their own session id with no session_start and no session_end. The parent's subagentStop hook (and subagentStart in 1.0.107 and some 1.0.103-0 runs) names the child, so the parent records subagent_start and subagent_stop events and the child's meta.json is linked to the parent. Subagent hooks carry no tool call id, so the link to the parent's task tool_call is set only when exactly one task call is pending. Sessions captured before these hooks were registered stay unlinked; re-run agent-strace setup --cli copilot or update the plugin to register them.",
+        "A main session's trace may begin with user_prompt. In the 1.0.129 runs, sessionStart fired first but the two hooks raced and the prompt was written first in one of five non-interactive sessions.",
+        "The verified explore subagents started with the task tool record prompt, tool and stop events under their own session id with no session_start and no session_end. The parent's subagentStop hook (and subagentStart in 1.0.129, 1.0.107 and some 1.0.103-0 runs) names the child, so the parent records subagent_start and subagent_stop events and the child's meta.json is linked to the parent. The built-in general-purpose agent does not emit those lifecycle hooks. Subagent hooks carry no tool call id, so the link to the parent's task tool_call is set only when exactly one task call is pending. Sessions captured before these hooks were registered stay unlinked; re-run agent-strace setup --cli copilot or update the plugin to register them.",
         "agentStop carries a stop reason and transcript path but no response text, so stop events have empty text. agent-strace import --enrich --with-text, or AGENT_STRACE_ENRICH=text at session end, adds the response text from the session's events.jsonl.",
         "Hook payloads carry no model name or token usage. agent-strace import --enrich, or AGENT_STRACE_ENRICH=1 at session end, adds both from the session's events.jsonl.",
         "From 1.0.107, tool hooks carry toolCallId; it is recorded as tool_use_id and pairs each result or error with its call. Earlier versions send no call id, so results are paired with calls by tool name.",
         "A shell command that exits non-zero is reported through postToolUse with resultType success, so it is recorded as a tool_result; the exit code appears only in the result text.",
-        "A tool denied at the permission prompt leaves its tool_call without a result or error; the permissionRequest and notification hooks that report it are not registered. permissionRequest also fires for tools granted with --allow-tool. agent-strace import --enrich adds the outcome from the session's events.jsonl.",
+        "A denied tool can leave a tool_call with no result or error. Both granted and denied calls can fire permissionRequest. An explicit --deny-tool in 1.0.129 did not fire notification. Setup registers neither hook. agent-strace import --enrich can add the outcome from events.jsonl.",
         "userPromptTransformed (the prompt as sent to the model, with a prepended current_datetime block), preCompact and errorOccurred hooks are not registered.",
         "File and command activity is visible only in tool arguments and results; no file_write events are recorded.",
         "Stores written before agent-strace 0.97.0 have no meta.json for subagent sessions; run agent-strace backfill-meta --apply to make them visible."
@@ -193,19 +193,23 @@
         "Tool results and failed tool calls (tool.execute.after)",
         "The last assistant reply and the run outcome when a run ends (session.execution.succeeded, failed or interrupted)",
         "Session end when a run ends, or when the session is deleted or archived",
-        "Subagent start and stop in the parent's trace, with the child session linked to its parent"
+        "Subagent start and stop in the parent's trace, with the child session linked to its parent",
+        "Each model step's model, token counts (input, cache reads and writes, output and reasoning) and the cost OpenCode recorded, as one llm_response (session.step.started, session.step.ended and session.step.failed)"
       ],
       "not_captured_signals": [
-        "Model name, token usage and reasoning",
+        "Reasoning text, and the session's model at session start: each model step records its own model",
         "Sessions outside a git repository, unless AGENT_STRACE_OPENCODE_SCOPE=all",
         "Tool calls that a provider runs itself, such as the subagent tool under the claude-agent provider, which do not pass through OpenCode's tool hooks",
+        "Token usage OpenCode records outside model steps, such as title generation and compaction (session.usage.recorded)",
         "Events from an OpenCode version whose plugin API differs from 2.4"
       ],
       "privacy": "Events stay on the machine in .agent-traces/ of the session's repository. Secret redaction follows the setup flags: --redact or --no-redact are written into the plugin; otherwise the hook's default applies.",
       "known_gaps": [
         "Checked by hand with OpenCode 2.4.3 (opencode run: prompts, tools, a resumed session and a background subagent), but no recording has been added as a fixture. Tests replay the hook payloads the plugin sends.",
         "OpenCode sessions have no end. Each run (the agent's work on one prompt or one background subagent result) is recorded as a start and end pair, so a session that is still running shows as active and a later run resumes it.",
-        "A subagent session is linked to its parent only when the parent session is recorded too."
+        "A subagent session is linked to its parent only when the parent session is recorded too.",
+        "Model steps follow the event schema and token fields of OpenCode 2.5.1, checked against its API description and a 2.5.1 session's messages; no recording of the step events has been added as a fixture.",
+        "A session that records model steps is priced from them alone, as for Codex. An OpenCode session resumes across runs, so in a session whose earlier runs were recorded before the plugin sent model steps, those runs add no tokens."
       ]
     },
     {
@@ -232,13 +236,62 @@
       },
       "privacy": "Entire redacts secrets before it writes a checkpoint. agent-strace reads only metadata.json, transcript.jsonl and prompt.txt, never full.jsonl, removes the project root and home directories from every string, and runs its own secret redaction before any text is cut.",
       "known_gaps": [
-        "Read from a checkpoint after the session, not captured by agent-strace hooks while it ran. A checkpoint is the session author's own record and carries no signature.",
+        "Read from a checkpoint after the session, not captured by agent-strace hooks while it ran. A checkpoint is the session author's own record. Entire signs its commit when the author's git signs commits; a good signature shows who wrote the record, not that it is true, so its state is reported and not graded.",
         "Only the checkpoint metadata, the compact transcript (transcript.jsonl) and prompt.txt are read. full.jsonl, the agent's native transcript, is never read, so reasoning, system prompts and anything else the compact format leaves out are absent.",
         "Long tool results keep only their start and end, and long prompts and assistant text only their start. Text is cut after secret redaction.",
         "Approval decisions, permission modes and subagent transcripts are not read.",
         "Turn timestamps can be missing or shared by several events; an event without one takes the time of the event before it.",
         "Exit codes are recorded only when the agent's compact transcript carries them; failed tool calls are tool results marked as errors, not error events.",
         "Session start and end events are written by agent-strace from the checkpoint; a checkpoint records neither."
+      ]
+    },
+    {
+      "id": "claude-code-action",
+      "name": "Claude Code GitHub Action",
+      "capture_method": "action_output_import",
+      "setup_command": "agent-strace import --claude-action FILE",
+      "config_location": "$RUNNER_TEMP/claude-execution-output.json (the Action's execution_file output)",
+      "rollback": "Nothing to roll back: agent-strace reads the file the Action wrote and changes nothing in the workflow, the Action or Claude Code's settings. Delete the session's directory in the trace store to remove an import.",
+      "verification_status": "unverified",
+      "tested_version": null,
+      "last_verified": null,
+      "fixture_test_reference": null,
+      "coverage_status": "partial",
+      "captured_signals": [
+        "Session ID, working directory, model, Claude Code version, permission mode, tools and MCP server status (system/init)",
+        "Tool calls with tool name and arguments (tool_use blocks of assistant messages)",
+        "Tool results, including failed ones (tool_result blocks of user messages)",
+        "Assistant text and token usage, counted once per model response",
+        "Subagent messages, in their own context stream",
+        "API errors on assistant messages",
+        "Run outcome, turn count, reported cost, permission denials and errors (result)"
+      ],
+      "not_captured_signals": [
+        "The prompt and the GitHub context the Action builds, which are not in the file",
+        "Reasoning and system prompts",
+        "A per-event time for anything but assistant messages",
+        "Any run whose job was cancelled or timed out, or ran with RUNNER_TEMP unset, since the Action writes no file then",
+        "Steps of the job outside Claude Code"
+      ],
+      "coverage": {
+        "session_start": "provider_defined",
+        "session_end": "provider_defined",
+        "prompt": "unavailable",
+        "response": "captured",
+        "tool": "captured",
+        "file": "provider_defined",
+        "command": "provider_defined",
+        "error": "provider_defined",
+        "stop": "unavailable"
+      },
+      "privacy": "The file holds full tool output whatever show_full_output is set to. agent-strace runs its secret redaction on import, before any text is cut, unless the trace store turns redaction off.",
+      "known_gaps": [
+        "Read from the Action's output after the run, not captured by agent-strace hooks while it ran. The file is the workflow's own record and carries no signature.",
+        "Only assistant messages may carry a timestamp, and the Agent SDK says it is for display only. Other events take the latest time before them and are marked inferred.",
+        "The file is missing when the job is cancelled or times out, or when RUNNER_TEMP is unset. When the Agent SDK fails mid-run, the file has no result message and the session ends with status error.",
+        "The prompt is not in the file, so review cannot find the stated rationale in it.",
+        "On pull requests, the run's .claude/ settings come from the base branch.",
+        "Not yet checked in a live run: whether the job also leaves Claude Code's native transcript under ~/.claude/projects/, and agent-strace hooks passed through the Action's settings input."
       ]
     }
   ]

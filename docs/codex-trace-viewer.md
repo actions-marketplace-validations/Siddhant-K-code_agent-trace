@@ -8,7 +8,7 @@ replays them in the terminal or a self-contained HTML viewer.
 The [capture matrix](capture-matrix.md#openai-codex) is the source of truth for
 the Codex version and date last exercised with a real provider run. A
 `verified` entry applies to that tested release and fixture, not every Codex
-release. The current matrix verifies `codex-cli 0.167.0-alpha.3.2`.
+release. The current matrix verifies `codex-cli 0.179.0`.
 
 `agent-strace setup --cli codex --verify` performs a static installation check.
 It validates the hooks file, the Codex hooks feature setting, and the local
@@ -19,19 +19,25 @@ recorded session. It does not start Codex or make a model request.
 
 ## Install and check hooks
 
+Save any custom hooks before setup replaces `hooks.json`. If you use the
+[Codex plugin](codex-plugin.md), skip the install command and start with `--verify`.
+
 ```bash
 agent-strace setup --cli codex
 agent-strace setup --cli codex --verify
+```
+
+[Review and enable the hooks](setup.md#trust-the-hooks-and-verify-capture) in
+**Settings > Hooks** in the app or `/hooks` in the terminal. `codex exec`
+silently skips untrusted hooks. Finish a new local session, then run this
+command from the same directory.
+
+```bash
 agent-strace setup --cli codex --verify --live
 ```
 
-Codex must trust each generated command hook in its Hooks UI. Headless
-`codex exec` can skip untrusted hooks without a warning. Re-run setup after
-upgrading from an older agent-trace configuration so newer session-end,
-subagent and model-request hooks are present, then trust the hooks setup names
-as new or changed. With the Codex plugin,
-[update the plugin](codex-plugin.md#update) instead, then trust its hooks
-again. Live verification reports observed event types,
+[Check for missing hooks after upgrades](setup.md#upgrading-codex-hooks).
+Live verification reports observed event types,
 boundaries, redaction, evidence health, and packaged capture-matrix gaps. It
 returns non-zero when matching reviewable evidence is unavailable.
 

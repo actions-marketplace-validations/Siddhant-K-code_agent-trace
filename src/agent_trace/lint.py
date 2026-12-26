@@ -2,7 +2,8 @@
 
 Analyses a session's event stream and flags known bad patterns — tool loops,
 reasoning spirals, budget proximity, context saturation, redundant reads,
-error-retry loops, and no-output sessions.
+error-retry loops, no-output sessions, test runs whose exit code a pipe masks,
+and pass claims made on such an exit code without reading the output.
 
 Each rule is a pure function:
     rule(events: list[TraceEvent], config: dict) -> list[LintResult]
@@ -29,6 +30,7 @@ from .event_data import (
 )
 from .explain import PHASE_DATA_EVENT_TYPES
 from .inert import inert
+from .masked_exit import DEFAULT_RUNNERS, rule_masked_exit_code, rule_unread_pass_claim
 from .models import EventType, TraceEvent, usable_number, usable_time
 from .session_outcome import final_session_end_index
 from .store import RefusedSessionError, TraceStore
@@ -94,7 +96,8 @@ DEFAULT_CONFIG: dict = {
     "tool-loop": {
         "enabled": True,
         "level": LintLevel.WARN,
-        "threshold": 5,        # same tool N+ times consecutively
+        "threshold": 5,        # same call N+ times consecutively
+        "match": "arguments",  # "name" ignores the arguments
     },
     "reasoning-spiral": {
         "enabled": True,
@@ -131,6 +134,17 @@ DEFAULT_CONFIG: dict = {
         "enabled": True,
         "level": LintLevel.WARN,
     },
+    "masked-exit-code": {
+        "enabled": True,
+        "level": LintLevel.WARN,
+        # Commands that start a test run; a list of strings replaces them.
+        "runners": DEFAULT_RUNNERS,
+    },
+    "unread-pass-claim": {
+        "enabled": True,
+        "level": LintLevel.WARN,
+        "runners": DEFAULT_RUNNERS,
+    },
 }
 
 _WRITE_TOOLS = {"write", "edit", "create", "str_replace", "str_replace_based_edit_tool",
@@ -141,66 +155,69 @@ _WRITE_TOOLS = {"write", "edit", "create", "str_replace", "str_replace_based_edi
 # Rules
 # ---------------------------------------------------------------------------
 
-def _rule_tool_loop(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
-    """Same tool called N+ times consecutively."""
-    threshold = cfg.get("threshold", 5)
-    level = cfg.get("level", LintLevel.WARN)
-    results: list[LintResult] = []
+# Events that a recorder writes for a call that has started. They sit between
+# two calls in a row, so they do not end a tool-loop run.
+_TOOL_OUTCOME_EVENT_TYPES = frozenset({EventType.TOOL_RESULT, EventType.ERROR})
 
-    run_tool: str | None = None
-    run_start = 0
-    run_len = 0
+
+def tool_runs(
+    events: list[TraceEvent], match_arguments: bool = True,
+) -> list[tuple[str, int, int, int]]:
+    """Return the runs of consecutive calls of one tool, in order of their first call.
+
+    Each is ``(tool, first index, last index, number of calls)``. The calls of
+    a run have the same arguments, unless *match_arguments* is false. Subagents
+    record in the parent session, and parallel ones interleave, so every
+    ``agent_id`` has its own run. The results and errors of the calls do not
+    end a run. Any other event of the same agent does.
+    """
+    runs: list[tuple[str, int, int, int]] = []
+    current: dict[str, tuple[str, int, int, int]] = {}
+    current_arguments: dict[str, str] = {}
 
     for i, ev in enumerate(events):
-        if ev.event_type != EventType.TOOL_CALL:
-            if run_len >= threshold:
-                results.append(LintResult(
-                    rule="tool-loop",
-                    level=level,
-                    message=(
-                        f"{run_tool!r} called {run_len} times consecutively "
-                        f"(events {run_start + 1}–{run_start + run_len}). Possible loop."
-                    ),
-                    line_start=run_start + 1,
-                    line_end=run_start + run_len,
-                ))
-            run_tool = None
-            run_len = 0
+        if ev.event_type in _TOOL_OUTCOME_EVENT_TYPES:
             continue
+        # Only the data of tool calls is checked to be an object.
+        agent = str_field(ev.data, "agent_id", "") if isinstance(ev.data, dict) else ""
+        run = current.pop(agent, None)
+        if ev.event_type == EventType.TOOL_CALL:
+            tool = str_field(ev.data, "tool_name", "")
+            arguments = ""
+            if match_arguments:
+                arguments = json.dumps(ev.data.get("arguments"), sort_keys=True, default=str)
+            same_arguments = current_arguments.get(agent) == arguments
+            current_arguments[agent] = arguments
+            if run and run[0] == tool and same_arguments:
+                current[agent] = (tool, run[1], i, run[3] + 1)
+                continue
+            current[agent] = (tool, i, i, 1)
+        if run:
+            runs.append(run)
 
-        tool = str_field(ev.data, "tool_name", "")
-        if tool == run_tool:
-            run_len += 1
-        else:
-            if run_len >= threshold:
-                results.append(LintResult(
-                    rule="tool-loop",
-                    level=level,
-                    message=(
-                        f"{run_tool!r} called {run_len} times consecutively "
-                        f"(events {run_start + 1}–{run_start + run_len}). Possible loop."
-                    ),
-                    line_start=run_start + 1,
-                    line_end=run_start + run_len,
-                ))
-            run_tool = tool
-            run_start = i
-            run_len = 1
+    return sorted(runs + list(current.values()), key=lambda run: run[1])
 
-    # flush trailing run
-    if run_len >= threshold:
-        results.append(LintResult(
+
+def _rule_tool_loop(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
+    """Same tool called N+ times consecutively by one agent, with the same arguments."""
+    threshold = cfg.get("threshold", 5)
+    match_arguments = cfg.get("match", "arguments") != "name"
+    same = " with the same arguments" if match_arguments else ""
+    level = cfg.get("level", LintLevel.WARN)
+    return [
+        LintResult(
             rule="tool-loop",
             level=level,
             message=(
-                f"{run_tool!r} called {run_len} times consecutively "
-                f"(events {run_start + 1}–{run_start + run_len}). Possible loop."
+                f"{tool!r} called {count} times consecutively{same} "
+                f"(events {first + 1}–{last + 1}). Possible loop."
             ),
-            line_start=run_start + 1,
-            line_end=run_start + run_len,
-        ))
-
-    return results
+            line_start=first + 1,
+            line_end=last + 1,
+        )
+        for tool, first, last, count in tool_runs(events, match_arguments)
+        if count >= threshold
+    ]
 
 
 def _rule_reasoning_spiral(events: list[TraceEvent], cfg: dict) -> list[LintResult]:
@@ -494,6 +511,8 @@ _RULES: dict[str, Callable[[list[TraceEvent], dict], list[LintResult]]] = {
     "redundant-read": _rule_redundant_read,
     "error-retry-loop": _rule_error_retry_loop,
     "no-output": _rule_no_output,
+    "masked-exit-code": rule_masked_exit_code,
+    "unread-pass-claim": rule_unread_pass_claim,
 }
 
 # Event types whose data each rule reads keys from; None means every event.
@@ -514,6 +533,13 @@ _RULE_DATA_EVENT_TYPES: dict[str, frozenset[EventType] | None] = {
     "redundant-read": frozenset({EventType.TOOL_CALL, EventType.FILE_READ}),
     "error-retry-loop": frozenset({EventType.TOOL_CALL, EventType.TOOL_RESULT}),
     "no-output": frozenset({EventType.TOOL_CALL}),
+    # Shell calls, and the results and errors that correlation links to them.
+    "masked-exit-code": frozenset({EventType.TOOL_CALL, EventType.TOOL_RESULT, EventType.ERROR}),
+    # The same, plus the task notifications in user prompts and the replies.
+    "unread-pass-claim": frozenset({
+        EventType.TOOL_CALL, EventType.TOOL_RESULT, EventType.ERROR,
+        EventType.USER_PROMPT, EventType.ASSISTANT_RESPONSE,
+    }),
 }
 
 

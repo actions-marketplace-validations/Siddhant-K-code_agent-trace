@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from .event_data import object_field, require_object_event_data, str_field
+from .audit import _extract_urls
+from .event_data import edited_paths, is_edit, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType
 from .store import TraceStore
@@ -47,6 +49,27 @@ _COMMON_DIRS = [
 ]
 
 
+# fnmatch reads these characters as wildcards. render_policy_json wraps each
+# one in brackets, so a value copied from a trace matches only itself.
+_GLOB_CHARS_RE = re.compile(r"([*?[])")
+
+
+def _literal(value: str) -> str:
+    """Return *value* as an fnmatch pattern that matches only *value*."""
+    return _GLOB_CHARS_RE.sub(r"[\1]", value)
+
+
+def _collapsed_dirs(paths: list[str]) -> list[str]:
+    """Return the top-level directories that 3 or more of *paths* are inside."""
+    from collections import Counter
+    dir_counts: Counter = Counter()
+    for p in paths:
+        parts = Path(p).parts
+        if len(parts) > 1:
+            dir_counts[parts[0]] += 1
+    return [top_dir for top_dir, count in dir_counts.items() if count >= 3]
+
+
 def _collapse_paths(paths: list[str]) -> list[str]:
     """Collapse a list of file paths into minimal glob patterns.
 
@@ -56,26 +79,23 @@ def _collapse_paths(paths: list[str]) -> list[str]:
     if not paths:
         return []
 
-    from collections import Counter
-    dir_counts: Counter = Counter()
-    for p in paths:
-        parts = Path(p).parts
-        if len(parts) > 1:
-            dir_counts[parts[0]] += 1
-
     collapsed: list[str] = []
     covered: set[str] = set()
 
-    for top_dir, count in dir_counts.items():
-        if count >= 3:
-            collapsed.append(f"{top_dir}/**")
-            covered.update(p for p in paths if Path(p).parts[0] == top_dir)
+    for top_dir in _collapsed_dirs(paths):
+        collapsed.append(f"{top_dir}/**")
+        covered.update(p for p in paths if Path(p).parts[0] == top_dir)
 
     for p in paths:
         if p not in covered:
             collapsed.append(p)
 
     return sorted(set(collapsed))
+
+
+def _command_base(cmd: str) -> str:
+    """Return the first word of *cmd*, which a command pattern keeps."""
+    return cmd.strip().split()[0] if cmd.strip() else cmd
 
 
 def _collapse_commands(cmds: list[str]) -> list[str]:
@@ -89,8 +109,7 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 
     bases: dict[str, list[str]] = {}
     for cmd in cmds:
-        base = cmd.strip().split()[0] if cmd.strip() else cmd
-        bases.setdefault(base, []).append(cmd)
+        bases.setdefault(_command_base(cmd), []).append(cmd)
 
     patterns: list[str] = []
     for base, variants in bases.items():
@@ -105,16 +124,6 @@ def _collapse_commands(cmds: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 # Observation pass
 # ---------------------------------------------------------------------------
-
-def _extract_url_host(cmd: str) -> list[str]:
-    """Extract hostnames from URLs in a shell command."""
-    import re
-    hosts = []
-    for m in re.finditer(r"https?://([^/\s\"']+)", cmd):
-        host = m.group(1).split(":")[0]
-        hosts.append(host)
-    return hosts
-
 
 # observe_session reads the data of every event of these types.
 POLICY_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
@@ -148,16 +157,14 @@ def observe_session(store: TraceStore, session_id: str) -> dict:
             if path and not path.startswith("/proc") and not path.startswith("/sys"):
                 files_read.append(path)
 
-        elif name in ("write", "edit", "create"):
-            path = str(args.get("file_path") or args.get("path") or "").strip()
-            if path:
-                files_written.append(path)
+        elif is_edit(event):
+            files_written.extend(path.strip() for path in edited_paths(event) if path.strip())
 
         elif name == "bash":
             cmd = str(args.get("command", "")).strip()
             if cmd:
                 commands.append(cmd)
-                network_hosts.extend(_extract_url_host(cmd))
+                network_hosts.extend(_extract_urls(cmd))
 
     return {
         "files_read": files_read,
@@ -215,25 +222,74 @@ def suggest_policy(
     )
 
 
+def _policy_paths(patterns: list[str], observed: list[str]) -> list[str]:
+    """Return file *patterns* as the policy stores them.
+
+    A ``dir/**`` that :func:`_collapse_paths` made keeps its ``**``, and a
+    path from a trace becomes a literal. A pattern that is neither is kept.
+    """
+    dirs = {f"{top_dir}/**": top_dir for top_dir in _collapsed_dirs(observed)}
+    seen = set(observed)
+    stored = []
+    for p in patterns:
+        if p in dirs:
+            stored.append(f"{_literal(dirs[p])}/**")
+        elif p in seen:
+            stored.append(_literal(p))
+        else:
+            stored.append(p)
+    return sorted(set(stored))
+
+
+def _policy_commands(patterns: list[str], observed: list[str]) -> list[str]:
+    """Return command *patterns* as the policy stores them.
+
+    The first word of each command from a trace becomes a literal, and the
+    `` *`` that :func:`_collapse_commands` adds stays a wildcard.
+    """
+    bases = {_command_base(cmd) for cmd in observed}
+    stored = []
+    for p in patterns:
+        if p in bases:
+            stored.append(_literal(p))
+        elif p.endswith(" *") and p[:-2] in bases:
+            stored.append(f"{_literal(p[:-2])} *")
+        else:
+            stored.append(p)
+    return sorted(stored)
+
+
 def render_policy_json(suggestion: PolicySuggestion) -> dict:
-    """Convert a PolicySuggestion to the .agent-scope.json dict format."""
+    """Convert a PolicySuggestion to the .agent-scope.json dict format.
+
+    ``audit`` and ``policy backtest`` read each entry with fnmatch, so a
+    ``*``, ``?`` or ``[`` in a path, command or host from a trace is
+    written as ``[*]``, ``[?]`` or ``[[]``. The policy then allows what the
+    sessions touched, such as ``pages/[id].tsx``, and nothing more.
+    """
     policy: dict = {}
 
     files: dict = {}
     if suggestion.file_read_patterns:
-        files["read"] = {"allow": suggestion.file_read_patterns}
+        files["read"] = {
+            "allow": _policy_paths(suggestion.file_read_patterns, suggestion.files_read),
+        }
     if suggestion.file_write_patterns:
-        files["write"] = {"allow": suggestion.file_write_patterns}
+        files["write"] = {
+            "allow": _policy_paths(suggestion.file_write_patterns, suggestion.files_written),
+        }
     if files:
         policy["files"] = files
 
     if suggestion.cmd_patterns:
-        policy["commands"] = {"allow": suggestion.cmd_patterns}
+        policy["commands"] = {
+            "allow": _policy_commands(suggestion.cmd_patterns, suggestion.commands),
+        }
 
     if suggestion.network_hosts:
         policy["network"] = {
             "deny_all": True,
-            "allow": sorted(set(suggestion.network_hosts)),
+            "allow": sorted({_literal(host) for host in suggestion.network_hosts}),
         }
 
     return policy

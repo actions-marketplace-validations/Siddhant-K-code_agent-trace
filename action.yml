@@ -34,7 +34,7 @@ inputs:
     description: Post or update an agent session summary on the pull request. auto posts on pull_request and pull_request_target events when github-token is set, and a failed post is a warning that leaves the result unchanged. true posts on any event and a failed post fails the step. false never posts. With review, a pull request with no session gets a comment only when a review note or Entire checkpoints were read, review-commits or review-otel-logs evidence shows agent involvement, or the review-disclosure check fails.
     default: "auto"
   github-token:
-    description: GitHub token used to post the PR comment, in a merge queue to read the pull request a gh-readonly-queue branch tests, and with cognitive-debt-team to read the reviews of merged pull requests. The default workflow token needs pull-requests write permission to post, and pull-requests read to read reviews.
+    description: GitHub token used to post the PR comment, with publish-pr-artifact to publish the review to the pull request's Artifacts tab, in a merge queue to read the pull request a gh-readonly-queue branch tests, and with cognitive-debt-team to read the reviews of merged pull requests. The default workflow token needs pull-requests write permission to post or publish, and pull-requests read to read reviews.
     default: ${{ github.token }}
   run-eval:
     description: Run agent-strace eval. auto runs it only when the config file exists. true always runs it, false never does.
@@ -52,7 +52,7 @@ inputs:
     description: Lowest confidence that can fail the check (low, medium, high). Empty uses config, then medium.
     default: ""
   review-commits:
-    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by and Generated-by trailers, agent co-authors, Copilot cloud agent authors and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai and the Entire checkpoints the trailers name from the pull request head repository, unless review-fetch-agent-refs is false. The trailers, authors and git-ai notes are reported, not graded, except by review-disclosure; cognitive debt also counts the agent lines the git-ai notes name. Entire checkpoint sessions the check reads are graded like agent-trace sessions.
+    description: Git revision range to read Entire-Checkpoint, Agent-Logs-Url, Claude-Session, Assisted-by, Generated-by and Made-with trailers, agent co-authors, Copilot cloud agent and Google Jules authors, aider name suffixes and git-ai notes from, such as origin/main..HEAD. Needs the history in the checkout (fetch-depth 0). Fetches refs/notes/ai and the Entire checkpoints the trailers name from the pull request head repository, unless review-fetch-agent-refs is false. The trailers, authors and git-ai notes are reported, not graded, except by review-disclosure; cognitive debt also counts the agent lines the git-ai notes name. Entire checkpoint sessions the check reads are graded like agent-trace sessions.
     default: ""
   review-fetch-agent-refs:
     description: Read-only fetch of agent evidence refs (Entire checkpoints and git-ai notes) for the review-commits range from the pull request head repository, so review reads the Entire checkpoints when no agent-trace session is linked. It grades their sessions like agent-trace sessions, so their findings can fail the check per the threshold. A failed fetch never fails the job. auto or true fetch them when review-commits is set; false fetches nothing.
@@ -70,7 +70,7 @@ inputs:
     description: Compare the AI assistance the pull request declares (PR description patterns, commit messages from review-commits) with the agent evidence. off skips it, report adds it to the review, check also fails the check on evidence, not declared or an agent Signed-off-by. Empty uses the review block in .agent-strace.yaml, then off.
     default: ""
   review-strict-links:
-    description: true refuses a session linked only by commit time, the latest session, or files written on another branch or in a repository not known to be this one, so the check reviews only sessions named, matched by branch, or that wrote the pull request's files in this repository. A refused session is listed, not reviewed, and Entire checkpoints or the review note are read in its place. With no session left every finding is inconclusive, which the default threshold passes; to fail such a pull request, add a step that fails when the review-evidence output is not linked. true or false.
+    description: true refuses a session linked only by commit time, the latest session, or files written on another branch or in a repository not known to be this one, so the check reviews only sessions named, matched by branch, or that wrote the pull request's files in this repository. A branch match whose sessions wrote none of the pull request's files is refused too. A refused session is listed, not reviewed, and Entire checkpoints or the review note are read in its place. With no session left every finding is inconclusive, which the default threshold passes; to fail such a pull request, add a step that fails when the review-evidence output is not linked. true or false.
     default: "false"
   review-ci-checks:
     description: true also reads the GitHub check runs and commit statuses on the pull request's head commit and checks the session's test runs and "tests passed" claims against them. A red CI after the session's tests passed, after a review note reported a present validation, or after the agent said they passed, makes a present validation finding partial. Give the job checks read and statuses read permissions, and run it after the test jobs with needs; otherwise CI reads as pending. When CI cannot be read the review says so and its result does not change. true or false.
@@ -81,6 +81,12 @@ inputs:
   review-approvals:
     description: true also reads the GitHub pull request's reviews and commits into the change record's approval block, with whether someone other than the author, the commit authors and the session operators approved its head. Give the job pull-requests read permission. Approvals usually come after the pull request opens, so a pull_request run usually records none; run it on merge_group, or on pull_request_review with types submitted. It never changes the check result. true or false.
     default: "false"
+  review-attest:
+    description: true also signs change-record.json with actions/attest, after the check writes it, as a custom attestation of predicate type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1. The subject is the record file; the predicate holds only the record's schema and digest, the change it covers and the gate's result, threshold and failing checks. Verify with gh attestation verify change-record.json --repo OWNER/REPO --predicate-type https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1. Give the job id-token write and attestations write permissions. Attestations work in public repositories on all current GitHub plans, need GitHub Enterprise Cloud for private and internal repositories, and are not supported on GitHub Enterprise Server. On a public repository the attestation is public. Pull requests from forks are skipped with a notice on every event. A failed attestation fails the step, and so the job, and never changes review-result. true or false.
+    default: "false"
+  publish-pr-artifact:
+    description: true also publishes the review Markdown (review.md) to the pull request's Artifacts tab, a GitHub public preview, as the artifact agent-trace review tied to the head commit the run reviewed. It shows the commit, the recorded checks with their last result and the files changed after them, and the review. Next to it, the HTML artifact agent-trace evidence packet is the interactive, privacy-minimized evidence packet of the first linked session, rendered again so it is never a full-content packet. Neither holds a prompt, command string or tool output. When the pull request's head moved on before the run published, it publishes nothing, so a late run never looks like it covers a newer push. Give the job pull-requests write permission. Runs on pull_request, pull_request_target, pull_request_review and pull_request_review_comment events; forks are skipped. A report that is not published is a warning and never changes the check result. The PR comment and the workflow artifacts are unchanged. true or false.
+    default: "false"
   cognitive-debt:
     description: Cognitive debt report for the review session. false skips it, report adds it to the review, check also fails the check unless the result is a pass. Status unknown is never a pass. auto (the default) is false on pull_request, pull_request_target and merge_group and report on any other event; cognitive debt reads GitHub reviews of merged pull requests only, so before merge it cannot see the review. Run it on the default branch after merge, or use cognitive-debt-team on a schedule.
     default: "auto"
@@ -90,6 +96,9 @@ inputs:
   cognitive-debt-window:
     description: Reporting window for cognitive-debt-team, passed to cognitive-debt --since. A duration such as 30d or 12h, or an ISO date. The commits on the checked-out branch since then are read.
     default: "30d"
+  import-claude-action:
+    description: Path to the execution file of a Claude Code GitHub Action run (the execution_file output of anthropics/claude-code-action), imported into trace-dir before the eval, the review and the PR comment, so the review can link the run's session. The file exists only in the job that ran Claude; in another job, download it as an artifact first. A path with no file is a warning, and a file that cannot be imported fails the step. Empty imports nothing.
+    default: ""
 
 outputs:
   passed:
@@ -116,6 +125,15 @@ outputs:
   change-record-path:
     description: "Path to change-record.json on the runner: the agent-strace-change-record/v1 record of the pull request, for change-management evidence. It holds no prompt or command text. Empty if review did not run or ended in error."
     value: ${{ steps.review.outputs.change-record-path }}
+  change-record-attestation-url:
+    description: URL of the change record attestation, with review-attest. Empty if it was not attested.
+    value: ${{ steps.attest.outputs.attestation-url }}
+  change-record-attestation-id:
+    description: ID of the change record attestation, with review-attest. Empty if it was not attested.
+    value: ${{ steps.attest.outputs.attestation-id }}
+  change-record-bundle-path:
+    description: Path to change-record.sigstore.json on the runner, the Sigstore bundle of the change record attestation, with review-attest. It is uploaded with the record in agent-trace-pr-review. Empty if it was not attested.
+    value: ${{ steps.attest-bundle.outputs.change-record-bundle-path }}
   review-evidence:
     description: "linked, weak, or none: how the reviewed sessions were linked to the pull request. Empty if the check did not run."
     value: ${{ steps.review.outputs.evidence }}
@@ -140,6 +158,12 @@ outputs:
   evidence-artifact-url:
     description: URL of the agent-trace-pr-evidence artifact. Empty if the upload did not happen.
     value: ${{ steps.upload-evidence.outputs.artifact-url }}
+  pr-artifact-url:
+    description: URL of the agent-trace review artifact in the pull request's Artifacts tab, with publish-pr-artifact. Empty if it was not published.
+    value: ${{ steps.review.outputs.pr-artifact-url }}
+  pr-artifact-packet-url:
+    description: URL of the agent-trace evidence packet artifact in the pull request's Artifacts tab, with publish-pr-artifact. Empty if it was not published.
+    value: ${{ steps.review.outputs.pr-artifact-packet-url }}
 
 runs:
   using: composite
@@ -169,6 +193,19 @@ runs:
         INSTALL_EXTRAS: ${{ inputs.install-extras }}
         AGENT_STRACE_VERSION: ${{ inputs.agent-strace-version }}
       run: bash "$GITHUB_ACTION_PATH/scripts/install-agent-strace.sh"
+
+    - name: Import Claude Code Action run
+      if: ${{ inputs.import-claude-action != '' && steps.resolve.outputs.team != 'true' }}
+      shell: bash
+      env:
+        AGENT_TRACE_DIR: ${{ inputs.trace-dir }}
+        IMPORT_CLAUDE_ACTION: ${{ inputs.import-claude-action }}
+      run: |
+        if [ -f "$IMPORT_CLAUDE_ACTION" ]; then
+          agent-strace --trace-dir "$AGENT_TRACE_DIR" import --claude-action "$IMPORT_CLAUDE_ACTION"
+        else
+          echo "::warning::The import-claude-action file does not exist, so no Claude Code Action run was imported. The Action writes none when its job is cancelled or times out, and the file stays in the job that ran Claude."
+        fi
 
     - name: Run evals
       id: eval
@@ -284,6 +321,8 @@ runs:
         REVIEW_CI_CHECKS: ${{ inputs.review-ci-checks }}
         REVIEW_COVERAGE: ${{ inputs.review-coverage }}
         REVIEW_APPROVALS: ${{ inputs.review-approvals }}
+        PUBLISH_PR_ARTIFACT: ${{ inputs.publish-pr-artifact }}
+        REVIEW_ATTEST: ${{ inputs.review-attest }}
         REVIEW_POST_COMMENT: ${{ steps.resolve.outputs.post-pr-comment }}
         PR_COMMENT_FAILURE: ${{ steps.resolve.outputs.comment-failure }}
         COGNITIVE_DEBT_MODE: ${{ inputs.cognitive-debt }}
@@ -291,6 +330,26 @@ runs:
         PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         PR_BASE_REPOSITORY: ${{ github.repository }}
       run: bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" check
+
+    # The check step writes the predicate only with review-attest, a change
+    # record, and a pull request that is not from a fork. It runs when the
+    # check fails too, so a failing record is signed as well.
+    - name: Attest change record
+      id: attest
+      if: ${{ !cancelled() && steps.resolve.outputs.review == 'true' && steps.review.outputs.attest-predicate-path != '' }}
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-path: ${{ steps.review.outputs.change-record-path }}
+        predicate-type: https://siddhant-k-code.github.io/agent-trace/attestations/change-record/v1
+        predicate-path: ${{ steps.review.outputs.attest-predicate-path }}
+
+    - name: Keep attestation bundle
+      id: attest-bundle
+      if: ${{ !cancelled() && steps.attest.outcome == 'success' }}
+      shell: bash
+      env:
+        ATTEST_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/pr-evidence.sh" bundle
 
     - name: Upload review report
       if: ${{ always() && steps.resolve.outputs.review == 'true' && (steps.review.outputs.review-json-path != '' || steps.review.outputs.review-markdown-path != '' || steps.review.outputs.review-junit-path != '' || steps.review.outputs.change-record-path != '') }}
@@ -303,6 +362,7 @@ runs:
           ${{ steps.review.outputs.review-markdown-path }}
           ${{ steps.review.outputs.review-junit-path }}
           ${{ steps.review.outputs.change-record-path }}
+          ${{ steps.attest-bundle.outputs.change-record-bundle-path }}
         if-no-files-found: ignore
 
     - name: Team cognitive debt

@@ -56,6 +56,10 @@ FILE_EXPORTS = (
     ("--format", "otlp-genai"),
     ("--format", "temporal"),
     ("--format", "eu-ai-act"),
+    ("--format", "ocsf"),
+    ("--format", "aw-session"),
+    ("--format", "autofa"),
+    ("--format", "atif"),
     ("--anonymize",),
 )
 

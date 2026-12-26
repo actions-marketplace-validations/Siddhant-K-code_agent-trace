@@ -107,6 +107,7 @@ class CodexSetupVerifyTests(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(cmd_setup(_args()), 1)
         self.assertIn("Missing Codex hooks config", err.getvalue())
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err.getvalue())
         self.assertFalse(self.hooks_path.exists())
         self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
 
@@ -158,16 +159,25 @@ class CodexSetupVerifyTests(unittest.TestCase):
         self.assertIn("PostModelRequest: missing", text)
         self.assertIn("agent-strace hook --provider codex post-model-request", text)
         self.assertIn("Run agent-strace setup --cli codex to add the missing hooks", text)
-        self.assertIn("trust it in /hooks, or codex exec skips it without a warning", text)
+        self.assertIn("Save any custom hooks first", text)
+        self.assertIn("including --global if used", text)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", text)
+        self.assertIn("codex exec skips untrusted hooks without a warning", text)
+        self.assertIn("agent-strace setup --cli codex --verify --live", text)
 
-    def test_verified_output_says_hook_trust_is_not_checked(self):
+    def test_no_saved_approvals_does_not_fail_static_setup(self):
         self._write_config()
         output = io.StringIO()
         with patch("agent_trace.setup_verify.shutil.which", return_value="/bin/agent-strace"), self._probe_ok():
             with contextlib.redirect_stdout(output):
                 self.assertEqual(cmd_setup(_args()), 0)
-        self.assertIn("Not checked: hook trust.", output.getvalue())
-        self.assertIn("such as PostModelRequest, need trusting", output.getvalue())
+        self.assertIn("Configured: 9/9 events", output.getvalue())
+        self.assertIn("Trusted: 0/9", output.getvalue())
+        self.assertIn("Needs review: SessionStart", output.getvalue())
+        self.assertIn("Live capture: not checked", output.getvalue())
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", output.getvalue())
+        self.assertIn("agent-strace setup --cli codex --verify --live", output.getvalue())
+        self.assertIn("PostModelRequest", output.getvalue())
 
     def test_wrong_event_matcher_or_hook_type_cannot_appear_verified(self):
         for mutation in ("matcher", "type"):
@@ -727,9 +737,11 @@ class CodexPluginTests(unittest.TestCase):
                 self.assertIn(
                     "Codex static hook setup verified.\n"
                     f"plugin:     {_PLUGIN_KEY} ({self.root})\n"
-                    f"hooks:      {self.plugin_hooks} ({events}/{events} events, redaction: default)\n",
+                    f"hooks:      {self.plugin_hooks}\n",
                     out,
                 )
+                self.assertIn(f"Configured: {events}/{events} events, redaction: default", out)
+                self.assertIn("Trusted: unknown (plugin", out)
                 self.assertIn("Trust the plugin hooks after every plugin install or update.", out)
         self.assertFalse(self.hooks_path.exists())
 
@@ -754,13 +766,18 @@ class CodexPluginTests(unittest.TestCase):
             "Setup verification failed: SessionEnd: missing ",
             err,
         )
+        self.assertIn("Configured: 8/9", err)
+        self.assertIn("Trusted: unknown (plugin", err)
         self.assertIn(
             "Update the plugin to add the missing hooks. For a git marketplace, run "
             "`codex plugin marketplace upgrade agent-trace`. For a local marketplace, update its "
             f"checkout, then run `codex plugin add {_PLUGIN_KEY}`. For an install made with npx "
-            "codex-marketplace, run its add command again. Then trust the new hooks",
+            "codex-marketplace, run its add command again.",
             err,
         )
+        self.assertIn("Review the plugin hooks after every install or update", err)
+        self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err)
+        self.assertIn("agent-strace setup --cli codex --verify --live", err)
         self.assertNotIn("Run agent-strace setup --cli codex", err)
         self.assertFalse(self.hooks_path.exists())
 
@@ -931,7 +948,8 @@ class CodexPluginTests(unittest.TestCase):
         self.assertEqual(plugin.hooks["SessionStart"], agenttrace["SessionStart"] + user["SessionStart"])
         status, out, err = self._run()
         self.assertEqual((status, err), (0, ""))
-        self.assertIn(f"hooks:      {self.plugin_hooks}, {user_hooks} (", out)
+        self.assertIn(f"hooks:      {self.plugin_hooks}, {user_hooks}\n", out)
+        self.assertIn("Configured: 9/9 events", out)
 
     def test_plugin_and_hooks_json_pass_with_a_duplicate_warning(self):
         self._config(_PLUGIN_ON)
@@ -1037,6 +1055,9 @@ class CodexPluginTests(unittest.TestCase):
                         "again.\nCheck the plugin hooks with: agent-strace setup --cli codex --verify\n",
                         err,
                     )
+                    self.assertIn("Review the plugin hooks after every install or update", err)
+                    self.assertIn("Settings > Hooks in the Codex app or /hooks in the CLI", err)
+                    self.assertIn("agent-strace setup --cli codex --verify --live", err)
                     self.assertNotIn("--provider codex", out)
                     self.assertNotIn("Codex hook checklist", err)
         # --cli all still sets up the other CLIs.
@@ -1115,7 +1136,12 @@ class ClaudeSetupVerifyTests(unittest.TestCase):
             ),
         )
         for active in (
-            patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config_dir)}),
+            # setup also looks for Cursor hooks in the home directory (Grok Build runs both).
+            patch.dict(os.environ, {
+                "CLAUDE_CONFIG_DIR": str(self.config_dir),
+                "HOME": str(self.root),
+                "USERPROFILE": str(self.root),
+            }),
             patch("agent_trace.cli._claude_managed_settings_dir", return_value=self.managed),
             patch("agent_trace.cli.Path.cwd", return_value=self.project),
             self.which,

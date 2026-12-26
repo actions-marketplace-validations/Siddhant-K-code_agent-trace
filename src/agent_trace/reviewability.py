@@ -12,12 +12,14 @@ tool output. It reports counts, fixed labels, and display-safe file paths.
 from __future__ import annotations
 
 import argparse
+import bisect
 import html
 import json
 import os
 import posixpath
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence, TextIO
@@ -27,7 +29,9 @@ from .ci_crosscheck import (
     CIResult,
     Claim,
     apply_crosscheck,
+    ci_history_is_incomplete,
     ci_line,
+    ci_note_lines,
     claim_phrase,
     crosscheck_line,
     read_ci,
@@ -41,8 +45,10 @@ from .coverage_report import (
     coverage_cell,
     coverage_lines,
     is_code_path,
+    is_test_path,
     read_coverage,
 )
+from .check_selection import SelectionReader, ran_no_tests, uncovered_failures
 from .cognitive_debt import _remote_identity
 from .disclosure_check import (
     CONFIG_KEYS as DISCLOSURE_KEYS,
@@ -54,30 +60,49 @@ from .disclosure_check import (
     with_pr_body,
 )
 from .entire_checkpoint import ImportedSession, checkpoints_in_range, entire_store
+from .entire_signature import (
+    NOT_GRADED as SIGNATURE_NOT_GRADED,
+    STATES as SIGNATURE_STATES,
+    CheckpointSignature,
+    check_signatures,
+    describe_signature,
+    signature_warnings,
+)
 from .event_data import (
     NonObjectEventDataError,
     UnusableTimestampError,
+    app_generated_prompt,
+    event_paths,
+    is_edit,
     is_redacted,
     require_object_event_data,
     require_usable_timestamps,
+    tool_arguments,
 )
 from .external_evidence import (
+    AGENT_AIDER,
     AGENT_CLAUDE_CODE,
     AGENT_COPILOT_CLOUD,
     AGENT_NAMES,
+    MAX_COMMITS,
     NOT_GRADED,
+    SOURCE_AGENT_AUTHOR,
     SOURCE_AGENT_COAUTHOR,
+    SOURCE_AIDER_NAME,
     SOURCE_CLAUDE_OTEL,
     SOURCE_CLAUDE_SESSION,
     SOURCE_COPILOT,
+    SOURCE_MADE_WITH,
     ExternalEvidence,
     ExternalEvidenceError,
     _git as _git_output,
     external_from_args,
+    read_commits,
     signal_lines,
 )
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
+from .installed_packages import UNKNOWN_HOST, InstallTarget, first_named, install_targets, shell_scripts
 from .models import (
     EventType,
     SessionMeta,
@@ -86,6 +111,9 @@ from .models import (
     usable_object,
     usable_time,
 )
+from .capture_config import capture_config_changes
+from .masked_exit import call_command
+from .own_scripts import own_script_runs
 from .read_context import format_read_summary
 from .pr_comment import (
     PRCommentError,
@@ -108,16 +136,48 @@ from .pr_comment import (
     select_sessions_with_link,
     session_file_activity,
 )
+from .test_independence import Independence
+from .runner_log import RunnerLogs, logged_segment
+from .shell_split import write_targets
 from .session_paths import (
+    absolute_cwd as _absolute_cwd,
     command_text as _command_text,
     is_shell_call as _is_shell_call,
     normalise_path as _normalise_path,
     session_cwd as _session_cwd,
     shell_writes as _shell_writes,
 )
-from .runner_summary import SUMMARY_RUNNERS, summary_outcome
-from .shell_split import is_operator, split_tokens
+from .session_worktrees import (
+    GitStep,
+    RepoTrees,
+    SessionPlace,
+    git_steps,
+    listed_worktrees,
+    real_path,
+    tracked_directories,
+)
+from .assertion_changes import assertion_notice
+from . import test_transitions
+from .runner_summary import NoPass, output_text, retry_notice, summary_evidence
+from .suppression_changes import suppression_evidence
+from .numeric_changes import confirmed_diffs, numeric_changes
+from .session_outcome import retry_evidence, tool_result_status as _result_status
+from .validation_commands import (
+    _VALIDATION_PREFIXES as _VALIDATION_PREFIXES,
+    ShellShape as _ShellShape,
+    segment_label as _segment_label,
+    shell_shape as _shell_shape,
+)
+from .stated_purpose import describes_test, is_intent_marker, session_goal
 from .store import TraceStore, validate_stored_id
+from .tickets import (
+    MAX_CHANGE_TICKETS,
+    MAX_SUBJECT_CHARS,
+    find_tickets,
+    load_patterns,
+    merge_tickets,
+    recorded_tickets,
+)
 
 SCHEMA_VERSION = 1
 
@@ -140,6 +200,10 @@ LINK_LABELS = {
     ),
     "file_overlap_unverified": (
         "session wrote files the PR changes, but its repository and branch are not known"
+    ),
+    "branch_unverified": (
+        "session was on the PR branch, but wrote none of the files the PR changes "
+        "while it was made"
     ),
     "commit_time": "closest session start to the head commit time (no branch match)",
     "latest": "latest session (no branch or commit to match)",
@@ -172,82 +236,10 @@ EVIDENCE_STATES = ("linked", "weak", "none")
 # share writes the HTML-escaped session ID into the packet title. A stored ID
 # may be a legacy one, with spaces, Unicode, or more than 128 characters.
 _PACKET_TITLE_RE = re.compile(rb"<title>agent-trace: ([^<\r\n]{1,2048})</title>")
-_EXIT_CODE_RE = re.compile(r"exit(?:ed with)?[ _]code['\"]?\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
-_SUBSTITUTION_RE = re.compile(r"\$\(|`|<\(|>\(")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PERMISSION_MODE_RE = re.compile(r"^[A-Za-z][A-Za-z_-]{0,31}$")
 _PATH_PREVIEW = 5
+_MAX_NUMERIC = 50
 _SESSION_PREVIEW = 10
-
-# Each entry is (token prefix, label, kind). The label is a fixed string, so
-# the report never repeats a recorded command.
-_VALIDATION_PREFIXES: tuple[tuple[tuple[str, ...], str, str], ...] = (
-    (("pytest",), "pytest", "test"),
-    (("py.test",), "pytest", "test"),
-    (("python", "-m", "pytest"), "pytest", "test"),
-    (("python3", "-m", "pytest"), "pytest", "test"),
-    (("python", "-m", "unittest"), "unittest", "test"),
-    (("python3", "-m", "unittest"), "unittest", "test"),
-    (("tox",), "tox", "test"),
-    (("nox",), "nox", "test"),
-    (("go", "test"), "go test", "test"),
-    (("cargo", "test"), "cargo test", "test"),
-    (("cargo", "nextest"), "cargo nextest", "test"),
-    (("npm", "test"), "npm test", "test"),
-    (("npm", "run", "test"), "npm test", "test"),
-    (("pnpm", "test"), "pnpm test", "test"),
-    (("pnpm", "run", "test"), "pnpm test", "test"),
-    (("yarn", "test"), "yarn test", "test"),
-    (("yarn", "run", "test"), "yarn test", "test"),
-    (("bun", "test"), "bun test", "test"),
-    (("deno", "test"), "deno test", "test"),
-    (("jest",), "jest", "test"),
-    (("vitest",), "vitest", "test"),
-    (("mocha",), "mocha", "test"),
-    (("rspec",), "rspec", "test"),
-    (("phpunit",), "phpunit", "test"),
-    (("mvn", "test"), "mvn test", "test"),
-    (("mvn", "verify"), "mvn verify", "test"),
-    (("gradle", "test"), "gradle test", "test"),
-    (("./gradlew", "test"), "gradle test", "test"),
-    (("dotnet", "test"), "dotnet test", "test"),
-    (("swift", "test"), "swift test", "test"),
-    (("mix", "test"), "mix test", "test"),
-    (("make", "test"), "make test", "test"),
-    (("ruff",), "ruff", "check"),
-    (("flake8",), "flake8", "check"),
-    (("pylint",), "pylint", "check"),
-    (("mypy",), "mypy", "check"),
-    (("pyright",), "pyright", "check"),
-    (("black", "--check"), "black --check", "check"),
-    (("eslint",), "eslint", "check"),
-    (("tsc",), "tsc", "check"),
-    (("prettier", "--check"), "prettier --check", "check"),
-    (("golangci-lint",), "golangci-lint", "check"),
-    (("go", "vet"), "go vet", "check"),
-    (("go", "build"), "go build", "check"),
-    (("cargo", "clippy"), "cargo clippy", "check"),
-    (("cargo", "check"), "cargo check", "check"),
-    (("cargo", "build"), "cargo build", "check"),
-    (("npm", "run", "lint"), "npm run lint", "check"),
-    (("npm", "run", "typecheck"), "npm run typecheck", "check"),
-    (("npm", "run", "build"), "npm run build", "check"),
-    (("pnpm", "lint"), "pnpm lint", "check"),
-    (("pnpm", "run", "lint"), "pnpm lint", "check"),
-    (("pnpm", "build"), "pnpm build", "check"),
-    (("pnpm", "run", "build"), "pnpm build", "check"),
-    (("yarn", "lint"), "yarn lint", "check"),
-    (("yarn", "build"), "yarn build", "check"),
-    (("make", "lint"), "make lint", "check"),
-    (("make", "check"), "make check", "check"),
-    (("shellcheck",), "shellcheck", "check"),
-    (("dotnet", "build"), "dotnet build", "check"),
-)
-_WRAPPERS: tuple[tuple[str, ...], ...] = (
-    ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("hatch", "run"),
-    ("bundle", "exec"), ("npx",), ("bunx",), ("pnpm", "exec"), ("yarn", "exec"),
-)
-
 
 class ReviewConfigError(ValueError):
     """The review threshold in a flag or config file is not valid."""
@@ -263,6 +255,13 @@ class Finding:
     source: str
     detail: str
     facts: dict[str, Any] = field(default_factory=dict)
+    # Session and source call index for the last run of each check. These
+    # positions only apply to the assessed snapshot, never the public JSON.
+    check_calls: Mapping[str, tuple[str, int]] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
+
+    numeric_sources: tuple[tuple[str, float], ...] = field(default=(), repr=False, compare=False)
 
     @property
     def label(self) -> str:
@@ -287,6 +286,7 @@ class Threshold:
     min_confidence: str = "medium"
     findings: tuple[str, ...] = FINDINGS
     source: str = "default"
+    numeric_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def fails(self, finding: Finding) -> bool:
         return (
@@ -317,6 +317,10 @@ class Threshold:
 class LinkedSession:
     session_id: str
     link: str
+    # The PR's changed files that linking found this session wrote, or None
+    # when linking did not read them. Scope uses it for the files no linked
+    # session wrote. Not part of equality or of any output.
+    written: frozenset[str] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -503,6 +507,8 @@ class ReviewReport:
     # --strict-links: sessions linked only weakly are refused, not reviewed.
     strict_links: bool = False
     refused: tuple[LinkedSession, ...] = ()
+    # The signature state of each Entire checkpoint read. Reported, never graded.
+    checkpoint_signatures: tuple[CheckpointSignature, ...] = ()
     # The metadata and events the findings were assessed from, by session ID.
     assessed: Mapping[str, tuple[SessionMeta, list[TraceEvent]]] = field(
         default_factory=dict, repr=False, compare=False,
@@ -572,6 +578,10 @@ class ReviewReport:
             payload["artifacts"] = self.artifacts.to_dict()
         if self.note is not None:
             payload["note"] = self.note.to_dict()
+        if self.checkpoint_signatures:
+            payload["checkpoint_signatures"] = [
+                signature.to_dict() for signature in self.checkpoint_signatures
+            ]
         return payload
 
 
@@ -714,7 +724,14 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
     if not inside:
         return {}
 
+    return _parse_review_yaml_block(block, path)
+
+
+def _parse_review_yaml_block(
+    block: list[tuple[int, str]], path: Path, *, nested: bool = False,
+) -> dict[str, Any]:
     result: dict[str, Any] = {}
+    numeric_lines: list[tuple[int, str]] = []
     key_indent: int | None = None
     open_key: str | None = None
     for number, line in block:
@@ -728,10 +745,14 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
             if not match:
                 raise ReviewConfigError(f"{where}: expected 'key: value' in the review block")
             key, raw = match.group(1), match.group(2)
+            if nested and key != "paths":
+                raise ReviewConfigError(f"{where}: unknown review.numeric setting {key!r}")
             if key in result:
                 raise ReviewConfigError(f"{where}: duplicate review setting {key!r}")
             result[key] = _yaml_scalar(raw, where)
             open_key = key if not raw.strip() else None
+        elif indent > key_indent and open_key == "numeric":
+            numeric_lines.append((number, line))
         elif indent > key_indent and open_key and body.startswith("- "):
             item = _yaml_scalar(body[2:], where)
             if not isinstance(item, str):
@@ -740,6 +761,8 @@ def _parse_review_yaml(text: str, path: Path) -> dict[str, Any]:
             result[open_key] = (current or []) + [item]
         else:
             raise ReviewConfigError(f"{where}: unsupported structure in the review block")
+    if numeric_lines:
+        result["numeric"] = _parse_review_yaml_block(numeric_lines, path, nested=True)
     return result
 
 
@@ -779,11 +802,11 @@ def _review_values(config_path: str | None) -> tuple[dict[str, Any], str]:
             raise ReviewConfigError(f"could not read {path}: {exc}") from exc
         if values:
             source = str(path)
-    unknown = set(values) - {"fail_on", "min_confidence", "findings", *DISCLOSURE_KEYS}
+    unknown = set(values) - {"fail_on", "min_confidence", "findings", "numeric", *DISCLOSURE_KEYS}
     if unknown:
         raise ReviewConfigError(
             f"unknown review setting {sorted(unknown)[0]!r}; use fail_on, min_confidence, "
-            "findings, disclosure, disclosure_patterns, or disclosure_sources"
+            "findings, numeric, disclosure, disclosure_patterns, or disclosure_sources"
         )
     return values, source
 
@@ -812,7 +835,15 @@ def load_threshold(
     if any(flag is not None for flag in (fail_on, min_confidence, findings)):
         source = "flags" if source == "default" else f"{source} + flags"
 
+    numeric = values.get("numeric", {})
+    if not isinstance(numeric, dict) or set(numeric) - {"paths"}:
+        raise ReviewConfigError("review.numeric must be a mapping containing only paths")
+    paths = numeric.get("paths", [])
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
+        raise ReviewConfigError("review.numeric.paths must be a list of nonempty glob strings")
+
     return Threshold(
+        numeric_paths=tuple(paths),
         fail_on=_parse_fail_on(values["fail_on"]) if "fail_on" in values else threshold.fail_on,
         min_confidence=(
             _parse_confidence(values["min_confidence"])
@@ -889,87 +920,8 @@ def _prompt_text(event: TraceEvent) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _strip_prefixes(tokens: Sequence[str]) -> list[str]:
-    tokens = list(tokens)
-    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-        tokens.pop(0)
-    changed = True
-    while changed and tokens:
-        changed = False
-        for wrapper in _WRAPPERS:
-            if tuple(token.lower() for token in tokens[: len(wrapper)]) == wrapper:
-                tokens = tokens[len(wrapper):]
-                changed = True
-                break
-    return tokens
-
-
-@dataclass(frozen=True)
-class _ShellShape:
-    """Quote-aware command segments and the operators between them."""
-
-    segments: tuple[tuple[str, ...], ...]
-    operators: tuple[str, ...]
-    exact: bool
-
-    @property
-    def single(self) -> bool:
-        return self.exact and len(self.segments) == 1 and not self.operators
-
-    @property
-    def and_chain(self) -> bool:
-        return (
-            self.exact
-            and len(self.segments) == len(self.operators) + 1
-            and all(op == "&&" for op in self.operators)
-        )
-
-
-def _shell_shape(command: str) -> _ShellShape:
-    """Split a command into segments for classification.
-
-    Newlines separate commands, and heredoc bodies and comments are skipped,
-    so a test run on the last line of a script is found and file contents are
-    never read as commands. A multi-line command, one that does not tokenize,
-    or one with command substitution is never exact: its exit status is not
-    assigned to any one segment.
-    """
-    text = command.strip()
-    if not text:
-        return _ShellShape((), (), True)
-    tokens, parsed = split_tokens(text)
-    segments: list[tuple[str, ...]] = []
-    operators: list[str] = []
-    current: list[str] = []
-    for token in tokens:
-        if is_operator(token):
-            operators.append(token)
-            if current:
-                segments.append(tuple(current))
-                current = []
-        else:
-            current.append(token)
-    if current:
-        segments.append(tuple(current))
-    exact = (
-        parsed
-        and "\n" not in text
-        and "\r" not in text
-        and not _SUBSTITUTION_RE.search(text)
-    )
-    return _ShellShape(tuple(segments), tuple(operators), exact)
-
-
-def _segment_label(segment: Sequence[str]) -> tuple[str, str] | None:
-    tokens = [token.lower() for token in _strip_prefixes(segment)]
-    if not tokens:
-        return None
-    if "/" in tokens[0] and not tokens[0].startswith("./"):
-        tokens[0] = tokens[0].rsplit("/", 1)[-1]
-    for prefix, label, kind in _VALIDATION_PREFIXES:
-        if tuple(tokens[: len(prefix)]) == prefix:
-            return label, kind
-    return None
+def _app_generated(event: TraceEvent) -> bool:
+    return app_generated_prompt(event)
 
 
 def classify_validation(command: str) -> list[tuple[str, str]]:
@@ -980,47 +932,6 @@ def classify_validation(command: str) -> list[tuple[str, str]]:
         if label and label not in found:
             found.append(label)
     return found
-
-
-def _result_status(event: TraceEvent) -> tuple[str, int | None, str]:
-    """Read one terminal outcome. Return ``(outcome, exit_code, reason)``.
-
-    Only explicit signals count: an exit code, a boolean ``success`` or ``ok``,
-    ``is_error: true``, or an ERROR event. No signal, or signals that disagree,
-    is ``unknown``. Only JSON true counts for ``is_error``. Any other value
-    gives no signal, so ``is_error: false`` is not a pass.
-    """
-    data = event.data
-    codes: set[int] = set()
-    value = data.get("exit_code")
-    if isinstance(value, int) and not isinstance(value, bool):
-        codes.add(value)
-    elif isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
-        codes.add(int(value.strip()))
-    for key in ("result", "error"):
-        text = data.get(key)
-        if isinstance(text, str):
-            codes.update(int(match) for match in _EXIT_CODE_RE.findall(text))
-    passed = any(code == 0 for code in codes)
-    failed = (
-        any(code != 0 for code in codes)
-        or event.event_type == EventType.ERROR
-        or data.get("is_error") is True
-    )
-    for key in ("success", "ok"):
-        flag = data.get(key)
-        if flag is True:
-            passed = True
-        elif flag is False:
-            failed = True
-    if len(codes) > 1 or (passed and failed):
-        return "unknown", None, "conflicting status"
-    code = next(iter(codes)) if codes else None
-    if failed:
-        return "failed", code, ""
-    if passed:
-        return "passed", code, ""
-    return "unknown", None, "no exit status"
 
 
 _CORRELATION_REASONS = {
@@ -1052,7 +963,9 @@ def _call_outcomes(
     for call_index, state in correlation.call_outcomes.items():
         result_index = result_for_call.get(call_index)
         if state in ("recorded_result", "recorded_error") and result_index is not None:
-            outcomes[call_index] = _result_status(events[result_index])
+            outcomes[call_index] = _result_status(
+                events[result_index], read_exit_text=_is_shell_call(events[call_index]),
+            )
             results[call_index] = result_index
         else:
             outcomes[call_index] = (
@@ -1069,13 +982,10 @@ def runner_summaries(command: str, result: TraceEvent | None) -> dict[str, str]:
     mapping as the Validation finding.
     """
     labels = [label for label, _ in filter(None, map(_segment_label, _shell_shape(command).segments))]
-    found: dict[str, str] = {}
-    for label in dict.fromkeys(labels):
-        if label in SUMMARY_RUNNERS and labels.count(label) == 1:
-            outcome = summary_outcome(label, result)
-            if outcome is not None:
-                found[label] = outcome
-    return found
+    return {
+        label: summary for label, summary in summary_evidence(labels, result).items()
+        if isinstance(summary, str)
+    }
 
 
 def _attribute(
@@ -1124,7 +1034,9 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     redacted = 0
     unknown_capture = 0
     for session in roots:
-        events = [e for e in session.events if e.event_type == EventType.USER_PROMPT]
+        events = [
+            e for e in session.events if e.event_type == EventType.USER_PROMPT and not _app_generated(e)
+        ]
         texts = [_prompt_text(e) for e in events]
         prompts += sum(1 for text in texts if text.strip())
         empty += sum(1 for text in texts if not text.strip())
@@ -1164,6 +1076,105 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
+def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
+    """Return the result of the installs in a shell call with *outcome*.
+
+    As in Validation, the exit status is theirs only when the call is one
+    command or an ``&&`` chain that passed. That also holds for the script of
+    a ``bash -c``. ``!`` turns the exit status around, after ``time`` too.
+    """
+    for script in shell_scripts(command):
+        shape = _shell_shape(script)
+        if any(segment[0] == "!" or segment[0] == "time" and "!" in segment for segment in shape.segments):
+            return "unknown"
+        outcome = _attribute(shape, outcome)
+    return outcome[0]
+
+
+def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
+    """Return each package an install command named, with the prompt turn and result."""
+    # A subagent's prompts are written by its parent, not by a person.
+    roots = {session.session_id for session in sessions if not session.is_subagent}
+    calls: list[tuple[str, TraceEvent, int | None, str, list[InstallTarget]]] = []
+    for session in sessions:
+        outcomes: dict[int, tuple[str, int | None, str]] | None = None
+        turn = 0
+        for index, event in enumerate(session.events):
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event):
+                turn += 1
+            if not _is_shell_call(event) or _is_apply_patch(event):
+                continue
+            command = call_command(event)
+            targets = install_targets(command)
+            if not targets:
+                continue
+            if outcomes is None:
+                outcomes = _call_outcomes(session.events)[0]
+            result = _install_result(command, outcomes.get(index, ("unknown", None, "")))
+            calls.append((
+                session.session_id, event, turn if session.session_id in roots and turn else None, result, targets,
+            ))
+    named = first_named(
+        {target for *_, targets in calls for target in targets},
+        (
+            (event.timestamp, _prompt_text(event)) for session in sessions
+            if session.session_id in roots for event in session.events
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event)
+        ),
+    )
+    return [
+        {
+            "name": target.name,
+            "version": target.version,
+            "ecosystem": target.ecosystem,
+            "manager": target.manager,
+            "source": target.source,
+            "host": target.host,
+            "named_in_prompt": target in named and named[target] <= event.timestamp,
+            "turn": turn,
+            "result": result,
+            "session_id": session_id,
+            "event_id": event.event_id,
+        }
+        for session_id, event, turn, result, targets in calls for target in targets
+    ]
+
+
+def _commit_subject(message: str) -> str:
+    """Return the subject as git does: the first paragraph, on one line.
+
+    A long one is cut. Its author chooses the length, and the time limit of the
+    search does not bound the number of IDs found.
+    """
+    subject = re.split(r"\n[ \t]*\n", message.lstrip(), maxsplit=1)[0].replace("\n", " ")
+    if len(subject) > MAX_SUBJECT_CHARS:
+        # Not inside a word: half of an ID can be the ID of another ticket.
+        subject = subject[: MAX_SUBJECT_CHARS + 1].rpartition(" ")[0]
+    return subject
+
+
+def _with_tickets(
+    finding: Finding, tickets: Iterable[Any], external: ExternalEvidence | None
+) -> Finding:
+    """List the tickets of a change as a fact of the Request finding.
+
+    *tickets* holds the ``tickets`` of each linked session. With ``--commits``,
+    the patterns of the config file also search the subject of each commit in
+    the range, oldest first. An ID keeps the first source it was found in.
+    Without any ID the finding stays as it is.
+    """
+    merged = [ticket for listed in tickets for ticket in recorded_tickets(listed)]
+    patterns = load_patterns(".") if external is not None and external.commits else []
+    if patterns:
+        commits = read_commits(external.commits) or []
+        subjects = [_commit_subject(message) for *_, message in commits[:MAX_COMMITS]]
+        merged += find_tickets(patterns, reversed(subjects), "commit")
+    if not merged:
+        return finding
+    listed = merge_tickets([], merged, MAX_CHANGE_TICKETS)
+    return replace(finding, facts={**finding.facts, "tickets": listed})
+
+
 def assess_scope(sessions: Sequence[_Session]) -> Finding:
     if not sessions:
         return _inconclusive("scope", "No session is linked, so no file activity was found.")
@@ -1171,12 +1182,24 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     explicit: set[str] = set()
     read_summaries: list[str] = []
     seen_reads: set[str] = set()
+    own_scripts: list[dict[str, Any]] = []
     for session in sessions:
         cwd = _session_cwd(session.events)
+        own_scripts.extend(
+            {
+                "path": _display_path(run.path),
+                "session_id": session.session_id,
+                "written_event_id": run.written_event_id,
+                "run_event_id": run.run_event_id,
+                "changed_between": run.changed,
+            }
+            for run in own_script_runs(session.events)
+        )
         activity = session_file_activity(session.events)
         reads = activity.read
         prompts = [
-            _prompt_text(e) for e in session.events if e.event_type == EventType.USER_PROMPT
+            _prompt_text(e) for e in session.events
+            if e.event_type == EventType.USER_PROMPT and not _app_generated(e)
         ]
         explicit.update(activity.explicit_written)
         for event in session.events:
@@ -1199,6 +1222,7 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         "file and edit tool events, shell redirection targets, "
         "prompt path mentions, file reads, shell read targets"
     )
+    installed = _installed_packages(sessions)
     shell_only = len(set(written) - explicit)
     if not written:
         facts: dict[str, Any] = {
@@ -1209,6 +1233,8 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
         }
         if read_summaries:
             facts["reads"] = read_summaries
+        if installed:
+            facts["installed_packages"] = installed
         detail = "No file writes captured. The session may not have edited files."
         return Finding("scope", "inconclusive", "low", source, detail, facts)
     ungrounded = sorted(path for path, grounded in written.items() if not grounded)
@@ -1221,6 +1247,10 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     }
     if read_summaries:
         facts["reads"] = read_summaries
+    if own_scripts:
+        facts["executed_own_script"] = own_scripts
+    if installed:
+        facts["installed_packages"] = installed
     # Redirect targets are read from command text, not observed as writes, so
     # they never raise confidence above what explicit write events give.
     confidence = "medium" if explicit else "low"
@@ -1243,6 +1273,44 @@ def assess_scope(sessions: Sequence[_Session]) -> Finding:
     return Finding("scope", status, confidence, source, detail, facts)
 
 
+def _with_numeric(
+    finding: Finding, sessions: Sequence[_Session], paths: tuple[str, ...],
+) -> Finding:
+    facts: list[dict[str, Any]] = []
+    sources: list[tuple[str, float]] = []
+    seen: dict[tuple[str, str, int, int, str], int | None] = {}
+    for session in sessions:
+        cwd = _session_cwd(session.events)
+        outcomes, results = _call_outcomes(session.events)
+        for done, path, diff in confirmed_diffs(
+            session.events, results, outcomes, cwd, _unapplied_patches(session.events),
+        ):
+            relative = posixpath.normpath(path)
+            if _is_absolute(path) or relative in (".", "..") or relative.startswith("../"):
+                continue
+            for fact in numeric_changes(relative, diff, paths):
+                key = (cwd, relative, int(fact["start_line"]), int(fact["end_line"]), str(fact["rule"]))
+                when = usable_time(session.events[done].timestamp)
+                timestamp = when if when is not None else float("inf")
+                if key in seen:
+                    index = seen[key]
+                    if index is not None:
+                        sources[index] = (relative, max(timestamp, sources[index][1]))
+                    continue
+                if len(facts) >= _MAX_NUMERIC:
+                    seen[key] = None
+                    continue
+                seen[key] = len(facts)
+                facts.append({**fact, "file": _display_path(relative)})
+                sources.append((relative, timestamp))
+    if not facts:
+        return finding
+    return replace(
+        finding, facts={**finding.facts, "numeric": facts, "numeric_count": len(seen)},
+        numeric_sources=tuple(sources),
+    )
+
+
 def _ordered(sessions: Sequence[_Session]) -> list[_Session]:
     """Sort sessions by start. A start that is not a usable time sorts as 0."""
     def key(item: _Session) -> tuple[float, str]:
@@ -1262,38 +1330,109 @@ def _is_write(event: TraceEvent) -> bool:
     )
 
 
-def assess_validation(sessions: Sequence[_Session], ci: CIResult | None = None) -> Finding:
+def assess_validation(
+    sessions: Sequence[_Session], ci: CIResult | None = None, *,
+    changed_files: Sequence[str] | None = None, external: ExternalEvidence | None = None,
+) -> Finding:
     """Grade the test and check runs in the sessions.
 
     The latest "tests passed" claim in assistant text is checked against the
     runs, and with *ci* against the CI state of the head commit. See
     :func:`agent_trace.ci_crosscheck.apply_crosscheck`.
     """
-    finding, runs, claim, tool_calls = _validation(sessions)
-    return apply_crosscheck(finding, runs, claim, tool_calls=tool_calls, ci=ci)
+    index = _SuffixIndex(changed_files or ())
+    independence = Independence(index.ending_with)
+    finding, runs, claim, tool_calls = _validation(sessions, independence=independence)
+    finding = apply_crosscheck(
+        finding, runs, claim, tool_calls=tool_calls, ci=ci,
+        described_test=_described_test(sessions),
+    )
+    groups = independence.facts(changed_files, external)
+    if groups:
+        counts = ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in groups.items())
+        finding = replace(finding, facts={**finding.facts, "independence": groups},
+                          detail=f"{finding.detail} Test files: {counts}.")
+    # Runs are ordered by completion, which can differ from call order.
+    return replace(finding, check_calls={
+        run["label"]: (run["session_id"], run["call_index"]) for run in runs
+    })
+
+
+def packet_checks(
+    meta: SessionMeta, events: Sequence[TraceEvent],
+) -> dict[int, list[dict[str, Any]]]:
+    """Project review's fixed check labels and attributed outcomes onto shell calls."""
+    session = _Session(
+        session_id=meta.session_id, link="", meta=meta, events=list(events),
+        provider="", matrix_entry=None,
+    )
+    _, runs, _, _ = _validation([session])
+    checks: dict[int, list[dict[str, Any]]] = {}
+    for run in runs:
+        check = {key: run[key] for key in ("label", "kind", "outcome")}
+        for key in ("retry_test_counts", "assertion_change"):
+            if key in run:
+                check[key] = run[key]
+        if run["outcome_source"] == "runner_summary":
+            check["outcome_source"] = "runner_summary"
+        elif run["reason"] in ("no exit status", "no valid result recorded"):
+            check["outcome_source"] = "no_exit_status"
+        elif run["reason"] == "conflicting status":
+            check["outcome_source"] = "conflict"
+        checks.setdefault(run["call_index"], []).append(check)
+    return checks
+
+
+def _described_test(sessions: Sequence[_Session]) -> bool:
+    """True when the agent described a shell command in the sessions as a test run."""
+    return any(
+        describes_test(event) and not is_intent_marker(event)
+        for session in sessions for event in session.events
+    )
 
 
 def _validation(
-    sessions: Sequence[_Session],
+    sessions: Sequence[_Session], *, independence: Independence | None = None,
 ) -> tuple[Finding, list[dict[str, Any]], Claim | None, int]:
     if not sessions:
         finding = _inconclusive("validation", "No session is linked, so no test runs were found.")
         return finding, [], None, 0
     runs: list[dict[str, Any]] = []
     writes: list[tuple[tuple[float, int, int], str]] = []
+    # (completion key, session_id, fact) for each suppression or skip a
+    # recorded edit adds. Ordered against the runs below; never holds code text.
+    suppressions: list[tuple[tuple[float, int, int], str, dict[str, Any]]] = []
     claim: Claim | None = None
+    transitions = []
     shell_calls = 0
     tool_calls = 0
     for rank, session in enumerate(_ordered(sessions)):
         cwd = _session_cwd(session.events)
         outcomes, results = _call_outcomes(session.events)
+        first_run = len(runs)
+        retries = retry_evidence(session.events, results)
         unapplied = _unapplied_patches(session.events)
+        for edit_index, fact in suppression_evidence(
+            session.events, results, outcomes, cwd, unapplied=unapplied,
+        ):
+            done = results.get(edit_index, edit_index)
+            key = (float(session.events[done].timestamp), rank, done)
+            suppressions.append((key, session.session_id, fact))
+        reports: list[tuple[int, str, bool]] = []
+        first_write = len(writes)
+        other_edits = []
+        named: dict[str, list[tuple[tuple[float, int, int], int]]] = {}
+        logs = RunnerLogs(cwd)
+        selections = SelectionReader(session.session_id, cwd)
+        pending: dict[int, tuple[dict[str, Any], int]] = {}
         for index, event in enumerate(session.events):
             # Order writes and runs by when each finished: the linked result,
             # else the event itself. Copilot CLI starts tool calls in parallel
             # batches, so an edit can start after a test run yet finish first.
             done = results.get(index, index)
             key = (float(session.events[done].timestamp), rank, done)
+            if event.event_type == EventType.SESSION_START:
+                selections.start(event)
             if event.event_type == EventType.TOOL_CALL:
                 tool_calls += 1
             if event.event_type == EventType.ASSISTANT_RESPONSE and isinstance(event.data, dict):
@@ -1305,53 +1444,161 @@ def _validation(
                 # A hooked Codex patch keeps its text in ``command``; it is not a
                 # shell run. A failed or declined patch changed nothing.
                 if index not in unapplied:
-                    writes.extend(
-                        (key, _normalise_path(path, cwd)) for path in _patch_targets(event)
-                    )
+                    paths = _patch_targets(event)
+                    logs.write(index, event, paths)
+                    writes.extend((key, _normalise_path(path, cwd)) for path in paths)
                 continue
             if _is_write(event):
-                writes.append((key, _normalise_path(_path_from_event(event), cwd)))
+                path = _path_from_event(event)
+                logs.write(index, event, event_paths(event) or [path])
+                writes.append((key, _normalise_path(path, cwd)))
+            elif is_edit(event):
+                # Other providers also name targets under filePath or absolute_path.
+                targets = event_paths(event)
+                logs.write(index, event, targets)
+                other_edits.extend((key, _normalise_path(path, cwd)) for path in targets)
             if not _is_shell_call(event):
                 continue
-            writes.extend((key, path) for path in _shell_writes(event, cwd))
-            shell_calls += 1
+            if is_intent_marker(event):
+                # Stating the goal for Entire is not a command the reviewer
+                # needs counted. It stays in tool_calls.
+                continue
             command = _command_text(event)
+            paths = write_targets(command)
+            logs.write(index, event, paths)
+            writes.extend((key, _normalise_path(path, cwd)) for path in paths)
+            shell_calls += 1
+            selected = selections.read(event, command)
             shape = _shell_shape(command)
+            for segment in shape.segments:
+                runner = _segment_label(segment)
+                if runner and runner[0] in test_transitions.RUNNERS:
+                    destinations = test_transitions.report_paths(segment)
+                    eligible = shape.exact and len(shape.segments) == 1 and len(destinations) == 1
+                    reports.extend((index, path, eligible) for path in destinations if path.endswith(".xml"))
             labels = [label for label in map(_segment_label, shape.segments) if label]
             if not labels:
                 continue
             outcome, code, reason = _attribute(shape, outcomes.get(
                 index, ("unknown", None, "no valid result recorded"),
             ))
-            summaries: dict[str, str] = {}
-            if outcome == "unknown" and reason in _MASKED_REASONS:
-                result = session.events[results[index]] if index in results else None
-                summaries = runner_summaries(command, result)
+            summaries: dict[str, str | NoPass] = {}
+            if index in results and (outcome == "passed" or reason in _MASKED_REASONS):
+                summaries = summary_evidence([name for name, _ in labels], session.events[results[index]])
             seen: set[tuple[str, str]] = set()
             for label, kind in labels:
                 if (label, kind) in seen:
                     continue
                 seen.add((label, kind))
-                if label in summaries:
-                    run_outcome, run_code, run_reason = summaries[label], None, ""
+                if label in test_transitions.RUNNERS:
+                    call = index if len(shape.segments) == 1 and shape.exact else -1
+                    named.setdefault(label, []).append((key, call))
+                summary = summaries.get(label)
+                if isinstance(summary, NoPass):
+                    # A successful command can still report zero passing tests.
+                    prefix = "exit 0, " if code == 0 else ""
+                    run_outcome, run_code, run_reason = "unknown", code, prefix + summary.describe()
+                    outcome_source = None
+                elif outcome == "unknown" and summary is not None:
+                    run_outcome, run_code, run_reason = summary, None, ""
                     outcome_source = "runner_summary"
                 else:
                     run_outcome, run_code, run_reason = outcome, code, reason
                     outcome_source = None if outcome == "unknown" else "exit_status"
                 runs.append({
+                    "call_index": index,
                     "label": label,
                     "kind": kind,
                     "outcome": run_outcome,
                     "exit_code": run_code,
                     "outcome_source": outcome_source,
                     "reason": run_reason,
+                    **({"skipped_tests": summary.skipped} if isinstance(summary, NoPass) else {}),
+                    **retries.get(index, {}),
                     "session_id": session.session_id,
                     "key": key,
+                    # Which tests ran. Compared here, never reported.
+                    "selection": None if run_outcome == "failed" and ran_no_tests(
+                        label, run_code, session.events[results[index]] if index in results else None,
+                    ) else selected.get(label),
                 })
+                if (
+                    run_outcome == "unknown" and label not in summaries
+                    and reason in {"no exit status", "no valid result recorded"}
+                    and len(labels) == 1 and len(paths) == 1 and shape.exact
+                ):
+                    segment = logged_segment(command, shape.segments, shape.operators)
+                    if _segment_label(segment) == (label, kind):
+                        pending[index] = runs[-1], len(writes) - 1
+
+        if independence is not None:
+            independence.observe(session.session_id, session.events, results, outcomes, runs[first_run:])
+
+        runners = {i: run["label"] for i, (run, _) in pending.items()}
+        for index, summary in logs.summaries(session.events, runners, results, outcomes).items():
+            run, write = pending[index]
+            # The acknowledgement and log read may arrive long after launch.
+            # Intervening edits matter, but the run's own redirect is not one.
+            key = (float(session.events[index].timestamp), rank, index)
+            writes[write] = key, writes[write][1]
+            run.update(key=key, outcome=summary, outcome_source="runner_summary",
+                       summary_from_log=True, reason="")
+
+        first_edit = min(
+            (key for key, path in writes[first_write:] + other_edits if not is_test_path(path)),
+            default=None,
+        )
+        xml = logs.junit_reports(session.events, reports, results, outcomes)
+
+        def read_tests(label: str, call: int) -> tuple[bool, dict[str, bool]]:
+            if call not in results:
+                return False, {}
+            text = output_text(xml.get(call))
+            if not text or not text.lstrip().startswith(("<?xml", "<testsuite")):
+                text = output_text(session.events[results[call]])
+            is_xml = bool(text and text.lstrip().startswith(("<?xml", "<testsuite")))
+            return is_xml, test_transitions.outcomes(label, text)
+
+        for label, observations in sorted(named.items()):
+            observations.sort()
+            start, first = observations[0]
+            source_xml, baseline = (False, {})
+            if first_edit is None or start < first_edit:
+                source_xml, baseline = read_tests(label, first)
+            final_tests = {}
+            if baseline and len(observations) > 1:
+                final_xml, cases = read_tests(label, observations[-1][1])
+                if final_xml == source_xml:
+                    final_tests = cases
+            intermediate: set[str] = set()
+            if baseline and final_tests:
+                for _, call in observations[1:-1]:
+                    intermediate_xml, cases = read_tests(label, call)
+                    if intermediate_xml == source_xml:
+                        intermediate.update(baseline.keys() & cases.keys())
+            transitions.append(test_transitions.compare(
+                session.session_id, label, baseline, final_tests, intermediate,
+            ))
 
     source = "shell tool calls and linked results inside the session (not CI)"
+    runs.sort(key=lambda item: item["key"])
+    suppressions.sort(key=lambda item: item[0])
+    for key, session_id, fact in suppressions:
+        # A suppression matches check runs and a skip matches test runs.
+        # Name the latest failing run of that kind in the same session before
+        # the edit landed, so a pass bought by silencing it is visible in the facts.
+        kind = "test" if fact["kind"] == "skip" else "check"
+        earlier = [
+            run for run in runs
+            if run["session_id"] == session_id
+            and run["outcome"] == "failed" and run["kind"] == kind and run["key"] < key
+        ]
+        fact["after_run"] = earlier[-1]["label"] if earlier else None
+
     if not runs:
         facts = {"runs": [], "shell_commands": shell_calls, "writes_after_last_run": 0}
+        if suppressions:
+            facts["suppressions"] = [fact for _, _, fact in suppressions]
         if tool_calls:
             detail = (
                 f"No known test or check command among "
@@ -1374,38 +1621,82 @@ def _validation(
     facts = {
         "runs": [
             {key: run[key] for key in (
+                *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "session_id",
-            )}
+                "summary_from_log", "retry_test_counts", "assertion_change",
+            ) if key in run}
             for run in runs
         ],
         "latest": [
             {key: run[key] for key in (
+                *(("skipped_tests",) if "skipped_tests" in run else ()),
                 "label", "kind", "outcome", "exit_code", "outcome_source", "changed_after",
-            )}
+                "summary_from_log", "retry_test_counts", "assertion_change",
+            ) if key in run}
             for run in final
         ],
         "shell_commands": shell_calls,
         "writes_after_last_run": sum(1 for key, _ in writes if key > last_key),
     }
+    if transitions:
+        facts["transitions"] = transitions
+    unresolved = uncovered_failures(runs)
+    if unresolved:
+        facts["unresolved_failures"] = unresolved
+    if suppressions:
+        facts["suppressions"] = [fact for _, _, fact in suppressions]
 
     def describe(run: dict[str, Any]) -> str:
         if run["outcome"] == "unknown":
             return f"{run['label']} outcome unknown ({run['reason']})"
+        if run.get("summary_from_log"):
+            return f"{run['label']} {run['outcome']} (runner summary from a later log read)"
         if run["outcome_source"] == "runner_summary":
             return f"{run['label']} {run['outcome']} (runner summary in output, not exit code)"
         code = "" if run["exit_code"] is None else f", exit {run['exit_code']}"
         return f"{run['label']} {run['outcome']}{code}"
 
-    if any(run["outcome_source"] == "runner_summary" for run in final):
+    if any(run["outcome_source"] == "runner_summary" or "skipped_tests" in run
+           or "retry_test_counts" in run for run in final):
         source += "; runner summary lines in linked output"
+    if any(run.get("summary_from_log") for run in final):
+        source += " including a later log read"
+    if any("assertion_change" in run for run in final):
+        source += "; runner diagnostics and a recorded test edit"
+    if suppressions:
+        source += "; recorded file edits"
 
     detail = "Last run: " + "; ".join(describe(run) for run in final) + "."
+    for run in final:
+        if notice := retry_notice(run.get("retry_test_counts")):
+            detail += f" {run['label']}: {notice}"
+        if notice := assertion_notice(run.get("assertion_change")):
+            detail += f" {run['label']}: {notice}"
+    for label in sorted({failure["label"] for failure in unresolved}):
+        detail += f" An earlier {label} failure was not rerun by a later passing run."
+    detail += test_transitions.counts(transitions)
     stale = [run for run in final if run["changed_after"]]
     if stale:
         detail += " Files changed after the last run of: " + ", ".join(
             f"{run['label']} ({_plural(run['changed_after'], 'file')})" for run in stale
         ) + "."
-    if all(run["outcome"] == "passed" for run in final) and not stale:
+    followed = [fact for _, _, fact in suppressions if fact["after_run"]]
+    if followed:
+        noun = "suppression or skip" if len(followed) == 1 else "suppressions or skips"
+        named = ", ".join(
+            f"{fact['file']}:{fact['line']} ({fact['marker']}) after a failing "
+            f"{fact['after_run']} run"
+            for fact in followed[:_PATH_PREVIEW]
+        )
+        if len(followed) > _PATH_PREVIEW:
+            named += f" +{len(followed) - _PATH_PREVIEW} more"
+        detail += f" {len(followed)} {noun} added after a failing run: {named}."
+    if (
+        all(run["outcome"] == "passed" for run in final)
+        and not stale
+        and not unresolved
+        and not followed
+    ):
         exact = all(run["exit_code"] is not None for run in final)
         finding = Finding(
             "validation", "present", "high" if exact else "medium", source, detail, facts,
@@ -1427,6 +1718,8 @@ def assess_stewardship(sessions: Sequence[_Session], store: TraceStore) -> Findi
         seen_tool = False
         session_turns = 0
         for event in session.events:
+            if _app_generated(event):
+                continue
             if event.event_type == EventType.TOOL_CALL:
                 seen_tool = True
             elif event.event_type == EventType.USER_PROMPT:
@@ -1545,6 +1838,7 @@ def _assess_evidence(
     redaction = sorted({report.redaction.mode for report in reports})
     links = sorted({session.link for session in sessions})
     providers = sorted({report.result.provider or "unknown" for report in reports})
+    app_generated_prompts = sum(_app_generated(event) for session in sessions for event in session.events)
     facts = {
         "sessions": [
             {
@@ -1553,11 +1847,29 @@ def _assess_evidence(
                 "provider": report.result.provider or None,
                 "redaction": report.redaction.mode,
                 "reason_codes": sorted({reason.code for reason in report.result.reasons}),
+                # The capture matrix's fixed text on what this capture misses,
+                # safe to show in a public comment. Other reasons are codes.
+                "limitations": list(dict.fromkeys(
+                    reason.message for reason in report.result.reasons
+                    if reason.code == "provider_blind_spot" and reason.message
+                )),
             }
             for report in reports
         ],
         "link": links,
+        "app_generated_prompts": app_generated_prompts,
     }
+    config_changes = [
+        {
+            "path": _display_path(change.path),
+            "session_id": session.session_id,
+            "event_id": change.event_id,
+        }
+        for session in sessions
+        for change in capture_config_changes(session.events)
+    ]
+    if config_changes:
+        facts["capture_config_changed"] = config_changes
     counts = ", ".join(
         f"{statuses.count(status)} {status}"
         for status in ("healthy", "partial", "unknown", "invalid")
@@ -1568,6 +1880,8 @@ def _assess_evidence(
         f"Redaction: {', '.join(mode.replace('_', ' ') for mode in redaction)}. "
         f"Linked by: {', '.join(link.replace('_', ' ') for link in links)}."
     )
+    if app_generated_prompts:
+        detail += f" Skipped {_plural(app_generated_prompts, 'app-generated prompt')}."
     source = "agent-strace health, capture matrix, session link"
     weak_link = not set(links) <= _STRONG_LINKS
     if "invalid" in statuses:
@@ -1636,13 +1950,65 @@ def _changed_files_spec(commits: str, cwd: str | Path = ".") -> str:
 
 # A PR that changes more files than this reads as unknown changed files.
 _MAX_PR_FILES = 10_000
-# The newest sessions read when a link by time is checked against the PR.
+# The newest sessions read when a link is checked against the PR.
 _MAX_LINK_SCAN = 200
 # Scope lists at most this many changed files that no linked session wrote.
 _MAX_NOT_WRITTEN = 50
+# A write counts for the PR from this long before its earliest commit to this
+# long after its latest one: the work before the first commit, and clock skew.
+_WINDOW_BEFORE = 24 * 3600
+# An hour after the last commit leaves room for a recording clock that runs ahead.
+_WINDOW_AFTER = 60 * 60
 
 
-def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, ...] | None:
+class PRFiles(tuple):
+    """The repository paths a pull request changes, from :func:`pr_changed_files`.
+
+    A tuple of paths. ``window`` is ``(start, end)`` in seconds since the
+    epoch: when a session's write can be part of the PR. It runs from 24
+    hours before the earliest author or committer time of the PR's commits
+    to an hour after the latest committer time, and is None when git
+    cannot read those times.
+    """
+
+    window: tuple[float, float] | None
+
+    def __new__(cls, paths: Iterable[str], window: tuple[float, float] | None = None) -> PRFiles:
+        files = super().__new__(cls, paths)
+        files.window = window
+        files._checkouts = {}
+        return files
+
+
+def _checkout_for(changed_files: Sequence[str], cwd: str | Path) -> _Checkout:
+    """The checkout at *cwd*, read once for the :class:`PRFiles` of one review."""
+    cache = getattr(changed_files, "_checkouts", None)
+    if not isinstance(cache, dict):
+        return _checkout(cwd, tracked=True)
+    key = str(cwd)
+    if key not in cache:
+        cache[key] = _checkout(cwd, tracked=True)
+    return cache[key]
+
+
+def _pr_window(spec: str, cwd: str | Path) -> tuple[float, float] | None:
+    """The time window of the commits in *spec* (``A...B``), as :class:`PRFiles` says."""
+    out = _git_output(["log", "--format=%at %ct", spec.replace("...", "..", 1), "--"], str(cwd))
+    starts: list[int] = []
+    ends: list[int] = []
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            continue
+        author, committer = int(parts[0]), int(parts[1])
+        starts.append(min(author, committer))
+        ends.append(committer)
+    if not starts:
+        return None
+    return float(min(starts) - _WINDOW_BEFORE), float(max(ends) + _WINDOW_AFTER)
+
+
+def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> PRFiles | None:
     """Return the repository paths the pull request adds or changes, or None.
 
     With ``--commits A..B`` (or ``A...B``) this is ``git diff A...B``.
@@ -1652,7 +2018,8 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
     job it is the event's ``base_sha...head_sha``.
     Deleted files are left out. None means the files are unknown: no range
     or base, another range form, a git failure, an empty diff, or more than
-    10,000 files.
+    10,000 files. The result is a :class:`PRFiles` tuple, whose ``window``
+    comes from ``git log A..B``.
     """
     spec = _changed_files_spec(commits, cwd)
     if not spec:
@@ -1661,20 +2028,43 @@ def pr_changed_files(commits: str = "", *, cwd: str | Path = ".") -> tuple[str, 
         ["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", spec, "--"], str(cwd)
     )
     paths = sorted({path for path in (out or "").split("\0") if path})
-    if len(paths) > _MAX_PR_FILES:
+    if len(paths) > _MAX_PR_FILES or not paths:
         return None
-    return tuple(paths) or None
+    return PRFiles(paths, _pr_window(spec, cwd))
+
+
+class _TrackedDirectories:
+    """The directories that hold a tracked file of the checkout at *root*,
+    from the root. ``git ls-files`` runs the first time they are asked for,
+    and only once."""
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self._found: frozenset[str] | None = None
+
+    def __call__(self) -> frozenset[str]:
+        if self._found is None:
+            files = _git_output(["ls-files", "-z"], self.root) or ""
+            self._found = tracked_directories(path for path in files.split("\0") if path)
+        return self._found
 
 
 @dataclass(frozen=True)
 class _Checkout:
-    """The repository the review runs in: its root and its remotes as ``host/owner/repo``."""
+    """The repository the review runs in: its root, its remotes as
+    ``host/owner/repo``, ``(path, branch)`` of each worktree git lists, and
+    a function that returns each directory that holds a tracked file, from
+    the root."""
 
     root: str
     remotes: frozenset[str]
+    worktrees: tuple[tuple[str, str | None], ...] = ()
+    tracked: Callable[[], frozenset[str]] = frozenset
 
 
-def _checkout(cwd: str | Path) -> _Checkout:
+def _checkout(cwd: str | Path, *, tracked: bool = False) -> _Checkout:
+    """Read the checkout at *cwd*; with *tracked*, it can also read the
+    directories its tracked files are in, when they are first needed."""
     root = (_git_output(["rev-parse", "--show-toplevel"], str(cwd)) or "").strip()
     raw = _git_output(["config", "--get-regexp", r"^remote\..*\.url$"], str(cwd)) or ""
     remotes = set()
@@ -1683,14 +2073,20 @@ def _checkout(cwd: str | Path) -> _Checkout:
         identity = _remote_identity(parts[1]) if len(parts) == 2 else ""
         if identity:
             remotes.add(identity)
-    return _Checkout(root, frozenset(remotes))
+    worktrees = tuple(listed_worktrees(str(cwd))) if root else ()
+    if root and tracked:
+        return _Checkout(root, frozenset(remotes), worktrees, _TrackedDirectories(root))
+    return _Checkout(root, frozenset(remotes), worktrees)
 
 
 def _real(path: str) -> str:
-    try:
-        return os.path.realpath(path)
-    except (OSError, ValueError):
-        return ""
+    """Return absolute *path* with symlinks resolved, or "".
+
+    A recorded path may name another host, as a UNC path or one under
+    ``/net`` does: :func:`agent_trace.session_worktrees.real_path` keeps such
+    a path as written instead of looking it up.
+    """
+    return real_path(path)
 
 
 def _inside(path: str, root: str) -> bool:
@@ -1778,6 +2174,74 @@ def _is_absolute(path: str) -> bool:
     return path.startswith("/") or bool(_WINDOWS_ABSOLUTE_RE.match(path))
 
 
+def _written_path(path: str, cwd: str) -> str:
+    """Return a written path with ``.`` and ``..`` resolved, or "" to leave it out."""
+    if not path or _is_absolute(path):
+        return path
+    value = posixpath.normpath(path)
+    if value == ".." or value.startswith("../"):
+        if not _is_absolute(cwd):
+            return ""
+        value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
+    return "" if value == "." else value
+
+
+def _event_time(event: TraceEvent) -> float | None:
+    """The event's time, or None when it is not usable.
+
+    0.0 is not usable either: ``import`` records it for a time it cannot read.
+    """
+    return usable_time(event.timestamp) or None
+
+
+def _event_writes(event: TraceEvent, index: int, cwd: str, unapplied: set[int]) -> list[str]:
+    """The paths one event of a session wrote, as :func:`_timed_writes` says.
+
+    *index* is the event's place in the session, *cwd* the session's working
+    directory and *unapplied* the indexes of its ``apply_patch`` calls that
+    did not apply.
+    """
+    if _is_apply_patch(event):
+        if index in unapplied:
+            return []
+        paths = [_normalise_path(path, cwd) for path in _patch_targets(event)]
+    else:
+        paths = _file_activity([event], cwd)[1] + _shell_writes(event, cwd)
+    return [value for value in (_written_path(path, cwd) for path in paths) if value]
+
+
+def _timed_writes(events: list[TraceEvent]) -> list[tuple[float | None, str]]:
+    """Return each path a session wrote, with the time of the call that wrote it.
+
+    These are the writes of :func:`agent_trace.pr_comment.session_file_activity`,
+    one entry per call, with ``.`` and ``..`` resolved as :func:`_written_paths`
+    says. The time is None when the event's is not usable (see :func:`_event_time`).
+    """
+    cwd = _session_cwd(events)
+    unapplied = _unapplied_patches(events)
+    return [
+        (_event_time(event), path)
+        for index, event in enumerate(events)
+        for path in _event_writes(event, index, cwd, unapplied)
+    ]
+
+
+def _call_directory(event: TraceEvent, default: str) -> str | None:
+    """The directory a shell call ran in, as :class:`agent_trace.runner_log.RunnerLogs` reads it.
+
+    That is the call's own ``workdir`` or ``cwd`` argument when it has one,
+    else *default*, the session's directory. None when the call names a
+    directory that is not absolute.
+    """
+    args = tool_arguments(event)[0]
+    value = args.get("workdir", args.get("cwd"))
+    if value is None or value == "":
+        return default
+    if not isinstance(value, str) or "\x00" in value or not _absolute_cwd(value):
+        return None
+    return value.replace("\\", "/")
+
+
 def _written_paths(events: list[TraceEvent]) -> list[str]:
     """Return the paths a session wrote, with ``.`` and ``..`` resolved.
 
@@ -1786,33 +2250,10 @@ def _written_paths(events: list[TraceEvent]) -> list[str]:
     inside this checkout. It is left out when the working directory is not
     known.
     """
-    cwd = _session_cwd(events)
-    found: list[str] = []
-    for path in session_file_activity(events).written:
-        if _is_absolute(path):
-            found.append(path)
-            continue
-        value = posixpath.normpath(path)
-        if value == ".." or value.startswith("../"):
-            if not _is_absolute(cwd):
-                continue
-            value = posixpath.normpath(f"{cwd.rstrip('/')}/{value}")
-        if value != ".":
-            found.append(value)
-    return list(dict.fromkeys(found))
+    return list(dict.fromkeys(path for _, path in _timed_writes(events)))
 
 
-def _session_writes(store: TraceStore, session_id: str) -> list[str]:
-    """Return the paths a session wrote, or [] when its events cannot be read."""
-    try:
-        events = store.load_events(session_id)
-        require_object_event_data(events, session_id=session_id)
-        return _written_paths(events)
-    except (OSError, ValueError, TypeError):
-        return []
-
-
-def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
+def _repository_match(meta: SessionMeta, checkout: _Checkout, trees: RepoTrees) -> bool | None:
     """True when the session ran in this repository, False when it ran in another.
 
     The session's recorded ``git_repo`` remote or ``working_dir`` decides.
@@ -1820,7 +2261,10 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     another repository, even when the working directory is inside this
     checkout, as in a nested clone or a submodule. A remote that matches
     none of this checkout's remotes but has the same repository name, such
-    as a fork, is not known to be another repository. None means unknown.
+    as a fork, is not known to be another repository. A working directory
+    inside this checkout or another worktree git lists for it is this
+    repository; *trees*, built from *checkout*, says which those are. None
+    means unknown.
     """
     attribution = usable_object(meta.attribution)
     remote = attribution.get("git_repo")
@@ -1831,10 +2275,8 @@ def _repository_match(meta: SessionMeta, checkout: _Checkout) -> bool | None:
     names = {remote_name.rsplit("/", 1)[-1] for remote_name in checkout.remotes}
     if identity and names and identity.rsplit("/", 1)[-1] not in names:
         return False
-    if isinstance(working_dir, str) and working_dir and checkout.root:
-        real_dir, real_root = _real(working_dir), _real(checkout.root)
-        if real_dir and real_root and _inside(real_dir, real_root):
-            return True
+    if isinstance(working_dir, str) and working_dir and checkout.root and trees.is_listed(working_dir):
+        return True
     return None
 
 
@@ -1846,74 +2288,287 @@ def link_by_changed_files(
     branch: str = "",
     cwd: str | Path = ".",
 ) -> list[LinkedSession]:
-    """Check a link made by time alone against the files the PR changes.
+    """Check a link by branch or by time against the files the PR changes.
 
-    Explicit and branch links are kept. When the link is ``commit_time`` or
-    ``latest`` and the changed files are known, the newest 200 sessions are
-    read, and the one that wrote the most of them is linked instead:
+    Explicit links are kept. When the changed files are known, the newest
+    200 sessions are read, with the sessions *linked* names. A write counts
+    for the PR only when it was made in the PR's time window (see
+    :class:`PRFiles`), in this repository, and not on another branch that a
+    recorded git command names (see :class:`_LinkContext`).
 
-    - ``file_overlap`` (strong) when the session's recorded remote or
-      working directory is this repository, or its recorded branch is the
-      PR branch;
+    A ``branch`` link stands when one of its sessions wrote one of the
+    files. Otherwise, as for a ``commit_time`` or ``latest`` link, the
+    session that wrote the most of them is linked instead:
+
+    - ``file_overlap`` (strong) when it wrote them on the PR branch, or when
+      its recorded remote or working directory is this repository, or its
+      recorded branch is the PR branch;
     - ``file_overlap_other_branch`` (weak) when it was recorded on another
       branch;
     - ``file_overlap_unverified`` (weak) otherwise, and for a session that
       recorded any branch when *branch* is an unresolved merge queue branch.
 
     A session recorded in another repository is skipped. A stronger link
-    wins, then more files, then the start closest to the head commit. When
-    no session wrote one of the files, a session linked by time stays
-    linked, still weak, only if it is among the sessions read, its capture
-    shows no file writes, and it was not recorded in another repository.
+    wins, then more files, then the start closest to the head commit. Only a
+    ``file_overlap`` session replaces a ``branch`` link.
+
+    When no session wrote one of the files, or a ``branch`` link has only a
+    weak replacement, ``branch_unverified`` (weak)
+    links each session whose recorded git command put a working tree of
+    this repository on the PR branch in the window, or, when none did, each
+    session of a ``branch`` link. A session
+    linked by time stays linked, still weak, only if it is among the
+    sessions read, its capture shows no file writes, it has an event in the
+    window, and it was not recorded in another repository.
     """
-    if changed_files is None or not linked or any(
-        item.link not in _TIME_LINKS for item in linked
-    ):
+    if changed_files is None or not linked:
+        return list(linked)
+    kinds = {item.link for item in linked}
+    if not kinds <= _TIME_LINKS | {"branch"}:
         return list(linked)
     head_time = head_commit_timestamp(cwd)
-    checkout = _checkout(cwd)
-    # A merge queue branch is never a session's recorded branch, so it says
-    # nothing about where a session was recorded, and cannot vouch for one
-    # recorded on any branch.
-    queue = merge_queue_pull_request(branch) is not None
-    known_branch = "" if branch == "HEAD" or queue else branch
-    index = _SuffixIndex(changed_files)
+    context = _LinkContext(changed_files, branch=branch, cwd=cwd)
+    listed = store.list_sessions()
+    # Every session a branch link names is read, even past the newest 200.
+    named = {item.session_id for item in linked if item.link == "branch"}
+    metas = listed[:_MAX_LINK_SCAN]
+    metas.extend(meta for meta in listed[_MAX_LINK_SCAN:] if meta.session_id in named)
+    sessions = [context.add(meta, _session_events(store, meta.session_id)) for meta in metas]
+    context.resolve()
+    writes = {data.place.session_id: context.pr_writes(data) for data in sessions}
+
+    if kinds == {"branch"} and any(writes[item.session_id].files for item in linked
+                                   if item.session_id in writes):
+        return [
+            replace(item, written=writes[item.session_id].files if item.session_id in writes
+                    else frozenset())
+            for item in linked
+        ]
     best: tuple[tuple[int, int, float, float, str], LinkedSession] | None = None
     # Sessions that may still stand for the PR when none wrote its files:
     # no file writes in their capture, and not recorded in another repository.
     unseen: set[str] = set()
-    for meta in store.list_sessions()[:_MAX_LINK_SCAN]:
-        writes = _session_writes(store, meta.session_id)
-        match = _repository_match(meta, checkout)
-        if match is False:
+    moved: list[str] = []
+    for data in sessions:
+        if data.match is False:
             continue
-        if not writes:
-            unseen.add(meta.session_id)
-        overlap = len(_pr_files_written(writes, changed_files, checkout.root, index))
-        if not overlap:
+        session_id = data.place.session_id
+        found = writes[session_id]
+        if not data.writes:
+            unseen.add(session_id)
+        if found.moved:
+            moved.append(session_id)
+        if not found.files:
             continue
-        recorded = str(usable_object(meta.attribution).get("git_branch", "") or "")
-        recorded = "" if recorded == "HEAD" else recorded
-        if recorded and known_branch and recorded != branch:
-            rank, link = 2, "file_overlap_other_branch"
-        elif queue and recorded:
-            rank, link = 1, "file_overlap_unverified"
-        elif match or (recorded and recorded == known_branch):
-            rank, link = 0, "file_overlap"
-        else:
-            rank, link = 1, "file_overlap_unverified"
-        started = usable_time(meta.started_at)
+        rank, link = context.rank(data, found)
+        started = usable_time(data.meta.started_at)
         distance = (
             abs(started - head_time)
             if started is not None and head_time is not None
             else float("inf")
         )
-        key = (rank, -overlap, distance, -(started or 0.0), meta.session_id)
+        key = (rank, -len(found.files), distance, -(started or 0.0), session_id)
         if best is None or key < best[0]:
-            best = (key, LinkedSession(meta.session_id, link))
-    if best is not None:
+            best = (key, LinkedSession(session_id, link, found.files))
+    # Only a strong candidate replaces sessions recorded on the PR branch.
+    if best is not None and (kinds != {"branch"} or best[0][0] == 0):
         return [best[1]]
-    return [item for item in linked if item.session_id in unseen]
+    if moved:
+        return [LinkedSession(session_id, "branch_unverified", frozenset())
+                for session_id in reversed(moved)]
+    if kinds == {"branch"}:
+        return [LinkedSession(item.session_id, "branch_unverified", frozenset())
+                for item in linked]
+    # A session linked by time with no event in the PR's window cannot stand for it.
+    active = {data.place.session_id for data in sessions if context.active(data)}
+    return [replace(item, written=frozenset()) for item in linked
+            if item.session_id in unseen and item.session_id in active]
+
+
+def _session_events(store: TraceStore, session_id: str) -> list[TraceEvent]:
+    """Return a session's events, or [] when they cannot be read."""
+    try:
+        events = store.load_events(session_id)
+        require_object_event_data(events, session_id=session_id)
+    except (OSError, ValueError, TypeError):
+        return []
+    return events
+
+
+@dataclass(frozen=True)
+class _SessionData:
+    """What linking reads from one session: where it ran, what it wrote, and
+    which of its git steps :class:`RepoTrees` took as this repository's."""
+
+    meta: SessionMeta
+    place: SessionPlace
+    match: bool | None
+    writes: tuple[tuple[float | None, str], ...]
+    steps: tuple[tuple[float, int, GitStep], ...]
+    # The usable event times, in order.
+    times: tuple[float, ...]
+    # When the session ran, from its start and end times, else its first and
+    # last usable event times; None when nothing says.
+    span: tuple[float, float] | None
+
+
+@dataclass(frozen=True)
+class _PRWrites:
+    """The PR's changed files one session wrote in the PR's window.
+
+    ``on_branch`` were written on the PR branch, ``other`` on another branch
+    that only the session's start branch says, and ``unknown`` where the
+    branch is not known. A write on another branch that a recorded git
+    command or ``git worktree list`` names is left out. ``moved`` is True
+    when one of the session's git steps put a working tree of this
+    repository on the PR branch in the window.
+    """
+
+    on_branch: frozenset[str] = frozenset()
+    other: frozenset[str] = frozenset()
+    unknown: frozenset[str] = frozenset()
+    moved: bool = False
+
+    @property
+    def files(self) -> frozenset[str]:
+        return self.on_branch | self.other | self.unknown
+
+
+class _LinkContext:
+    """Reads sessions' writes as writes to the pull request.
+
+    The review checkout, its worktrees and the git steps of the sessions
+    added (see :mod:`agent_trace.session_worktrees`) say which working tree
+    of this repository a write went to, as which repository path, and on
+    which branch. Call :meth:`add` for each session, then :meth:`resolve`,
+    then :meth:`pr_writes`.
+    """
+
+    def __init__(self, changed_files: Sequence[str], *, branch: str, cwd: str | Path) -> None:
+        self.changed = set(changed_files)
+        self.index = _SuffixIndex(changed_files)
+        window = getattr(changed_files, "window", None)
+        self.window: tuple[float, float] | None = window
+        self.checkout = _checkout_for(changed_files, cwd)
+        # A merge queue branch is never a session's recorded branch, so it says
+        # nothing about where a session was recorded, and cannot vouch for one
+        # recorded on any branch.
+        self.queue = merge_queue_pull_request(branch) is not None
+        self.branch = branch
+        self.known_branch = "" if branch == "HEAD" or self.queue else branch
+        self.trees = RepoTrees(
+            self.checkout.root, self.checkout.remotes, self.checkout.worktrees, self.checkout.tracked,
+        )
+
+    def in_window(self, when: float | None, data: _SessionData | None = None) -> bool:
+        """True when *when* is in the PR's window, or the window is not known.
+
+        An unusable *when* (None) is placed by the session's span, from *data*.
+        A session with no span, which has no usable event time, is not placed
+        in time, so its writes count, as they did before the window.
+        """
+        if self.window is None:
+            return True
+        if when is None:
+            span = data.span if data is not None else None
+            return span is None or (span[0] <= self.window[1] and span[1] >= self.window[0])
+        return self.window[0] <= when <= self.window[1]
+
+    def add(self, meta: SessionMeta, events: list[TraceEvent]) -> _SessionData:
+        attribution = usable_object(meta.attribution)
+        start = str(attribution.get("git_branch", "") or "")
+        cwd = _session_cwd(events) or _absolute_cwd(attribution.get("working_dir"))
+        match = _repository_match(meta, self.checkout, self.trees)
+        times = sorted(when for when in map(_event_time, events) if when is not None)
+        # The session's start and end count only when an event has a usable
+        # time. A start stored as 0.0, as an import of a file with no times
+        # stores it, reads back as the time the session is loaded, after all
+        # its events: the first event is the start then. A start before the
+        # last event is kept, since the session's start branch was read at it.
+        stored = usable_time(meta.started_at)
+        started = (times[0] if stored is None or stored > times[-1] else stored) if times else None
+        ended = (usable_time(meta.ended_at) or times[-1]) if times else None
+        span = (started, max(started, ended or started)) if started is not None else None
+        place = SessionPlace(meta.session_id, cwd.replace("\\", "/"), start, match is True,
+                             started)
+        # Each event's writes, then its git steps: one shell command is lexed once.
+        write_cwd = _session_cwd(events)
+        unapplied = _unapplied_patches(events)
+        outcomes, _ = _call_outcomes(events)
+        writes: list[tuple[float | None, str]] = []
+        steps: list[tuple[float, int, GitStep]] = []
+        for index, event in enumerate(events):
+            when = _event_time(event)
+            writes.extend((when, path) for path in _event_writes(event, index, write_cwd, unapplied))
+            if when is None or not _is_shell_call(event) or _is_apply_patch(event):
+                continue
+            directory = _call_directory(event, place.cwd)
+            # A call that failed may not have made its git steps.
+            if directory is None or outcomes.get(index, ("",))[0] == "failed":
+                continue
+            for step in git_steps(_command_text(event), directory, branch=self.known_branch):
+                steps.append((when, self.trees.record(when, step, place), step))
+        return _SessionData(meta, place, match, tuple(writes), tuple(steps), tuple(times), span)
+
+    def resolve(self) -> None:
+        self.trees.resolve()
+
+    def active(self, data: _SessionData) -> bool:
+        """True when the session has an event in the PR's window, or the window is not known.
+
+        A session with no usable event time is placed by its span.
+        """
+        if self.window is None:
+            return True
+        if not data.times:
+            return self.in_window(None, data)
+        first = bisect.bisect_left(data.times, self.window[0])
+        return first < len(data.times) and data.times[first] <= self.window[1]
+
+    def pr_writes(self, data: _SessionData) -> _PRWrites:
+        on_branch: set[str] = set()
+        other: set[str] = set()
+        unknown: set[str] = set()
+        if data.match is not False:
+            for when, path in data.writes:
+                if not self.in_window(when, data):
+                    continue
+                located = self.trees.locate(path, when, data.place)
+                if located is None:
+                    continue
+                if located.suffix:
+                    files = self.index.ending_with(located.path)
+                else:
+                    files = [located.path] if located.path in self.changed else []
+                if not files:
+                    continue
+                written, recorded = self.trees.branch_at(located.tree, when, data.place)
+                if not self.known_branch or not written:
+                    unknown.update(files)
+                elif written == self.known_branch:
+                    on_branch.update(files)
+                elif not recorded:
+                    other.update(files)
+        moved = bool(self.known_branch) and data.match is not False and any(
+            step.branch == self.known_branch and number in self.trees.accepted
+            and self.in_window(when)
+            for when, number, step in data.steps
+        )
+        return _PRWrites(frozenset(on_branch), frozenset(other), frozenset(unknown), moved)
+
+    def rank(self, data: _SessionData, found: _PRWrites) -> tuple[int, str]:
+        """The rank and link of a session that wrote *found*: a lower rank wins."""
+        if found.on_branch:
+            return 0, "file_overlap"
+        recorded = data.place.start_branch
+        recorded = "" if recorded == "HEAD" else recorded
+        if recorded and self.known_branch and recorded != self.branch:
+            return 2, "file_overlap_other_branch"
+        if self.queue and recorded:
+            return 1, "file_overlap_unverified"
+        if data.match or (recorded and recorded == self.known_branch):
+            return 0, "file_overlap"
+        return 1, "file_overlap_unverified"
 
 
 def link_sessions(
@@ -1926,8 +2581,9 @@ def link_sessions(
     """Resolve the sessions to review and how each one was linked.
 
     *changed_files* are the PR's changed paths from :func:`pr_changed_files`.
-    When given, a link by time alone is checked against them. With no
-    *branch*, the current branch is used for both steps.
+    When given, a link by branch or by time is checked against them (see
+    :func:`link_by_changed_files`). With no *branch*, the current branch is
+    used for both steps.
     """
     requested = [value for value in requested if value]
     if requested:
@@ -1954,7 +2610,8 @@ def strict_link_split(
 
     A session named on the command line, matched by branch, or found by
     ``file_overlap`` is kept. One linked by time, recorded on another branch,
-    or not known to be from this repository is refused.
+    on the PR branch without writing its files, or not known to be from this
+    repository is refused.
     """
     kept = [item for item in linked if item.link in _STRONG_LINKS]
     refused = tuple(item for item in linked if item.link not in _STRONG_LINKS)
@@ -1962,19 +2619,33 @@ def strict_link_split(
 
 
 def _with_pr_files(
-    finding: Finding, sessions: Sequence[_Session], changed_files: Sequence[str] | None
+    finding: Finding,
+    sessions: Sequence[_Session],
+    changed_files: Sequence[str] | None,
+    linked: Sequence[LinkedSession] = (),
+    branch: str = "",
 ) -> Finding:
     """List the PR's changed files that no linked session wrote, as facts.
 
     ``pr_files_not_written`` holds the first 50 paths and
     ``pr_files_not_written_count`` the full count. With no linked session,
-    every changed file is listed.
+    every changed file is listed. A write counts as :func:`link_by_changed_files`
+    says: the files linking found, or, for a session linked another way, its
+    writes in the PR's window, read the same way.
     """
     if changed_files is None:
         return finding
-    written = [path for session in sessions for path in _written_paths(session.events)]
-    root = _checkout(".").root if any(_is_absolute(path) for path in written) else ""
-    covered = _pr_files_written(written, changed_files, root)
+    found = {item.session_id: item.written for item in linked if item.written is not None}
+    covered: set[str] = set()
+    for files in found.values():
+        covered.update(files)
+    others = [session for session in sessions if session.session_id not in found]
+    if others:
+        context = _LinkContext(changed_files, branch=branch, cwd=".")
+        read = [context.add(session.meta, session.events) for session in others]
+        context.resolve()
+        for data in read:
+            covered.update(context.pr_writes(data).files)
     missing = [path for path in changed_files if path not in covered]
     facts = dict(finding.facts)
     facts["pr_files"] = len(changed_files)
@@ -2013,9 +2684,13 @@ def build_report(
     sessions = _load_sessions(store, linked, matrix)
     scope = _with_external_scope(assess_scope(sessions), sessions, external)
     findings = (
-        assess_rationale(sessions),
-        _with_pr_files(scope, sessions, changed_files),
-        assess_validation(sessions, ci),
+        _with_tickets(
+            assess_rationale(sessions), [session.meta.tickets for session in sessions], external,
+        ),
+        _with_numeric(
+            _with_pr_files(scope, sessions, changed_files, linked, branch), sessions, threshold.numeric_paths,
+        ),
+        assess_validation(sessions, ci, changed_files=changed_files, external=external),
         assess_stewardship(sessions, store),
         assess_evidence(sessions, store, matrix, external),
     )
@@ -2032,6 +2707,17 @@ def build_report(
     return report
 
 
+def review_session_findings(store: TraceStore, session_id: str) -> tuple[Finding, ...]:
+    """Return the findings ``review SESSION`` grades for one session.
+
+    The session is linked explicitly, as ``review SESSION`` links it, so the
+    findings are the same deterministic rationale, scope, validation,
+    stewardship and evidence health findings.
+    """
+    report = build_report(store, [LinkedSession(session_id, "explicit")], Threshold())
+    return report.findings
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -2041,9 +2727,61 @@ def _scope_paths(finding: Finding) -> list[str]:
     return [str(path) for path in paths]
 
 
+def _numeric_lines(finding: Finding) -> list[str]:
+    entries = finding.facts.get("numeric") or []
+    lines = []
+    for entry in entries[:_PATH_PREVIEW]:
+        location = f"{entry['file']}:{entry['start_line']}-{entry['end_line']}"
+        tested = ""
+        if "covered" in entry:
+            tested = {True: ", file executed", False: ", file not executed", None: ", coverage unknown"}[entry["covered"]]
+        lines.append(f"{location} ({entry['rule']}{tested})")
+    count = max(usable_count(finding.facts.get("numeric_count")), len(entries))
+    if count > _PATH_PREVIEW:
+        lines.append(f"+{count - _PATH_PREVIEW} more")
+    return lines
+
+
 def _scope_reads(finding: Finding) -> list[str]:
     reads = finding.facts.get("reads") or []
     return [str(entry) for entry in reads]
+
+
+_OWN_SCRIPTS = "Written, then run in the session"
+
+
+def _own_scripts(finding: Finding) -> list[str]:
+    runs = finding.facts.get("executed_own_script") or []
+    return list(dict.fromkeys(str(run["path"]) for run in runs))
+
+
+_INSTALLED = "Packages the session installed"
+
+
+def _installed(finding: Finding, code: Callable[[str], str]) -> list[str]:
+    """Return each installed package with its notes. *code* renders a name or host."""
+    packages: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for item in finding.facts.get("installed_packages") or []:
+        packages.setdefault((item["name"], item["ecosystem"], item["host"]), []).append(item)
+    listed = []
+    for (name, _ecosystem, host), items in packages.items():
+        notes = []
+        if host:
+            notes.append("from an unknown source" if host == UNKNOWN_HOST else f"from {code(host)}")
+        if not any(item["named_in_prompt"] for item in items):
+            notes.append("not named in a prompt")
+        if all(item["result"] == "failed" for item in items):
+            notes.append("failed")
+        listed.append(code(name) + (f" ({', '.join(notes)})" if notes else ""))
+    return listed
+
+
+_CONFIG_CHANGED = "Changed files that control capture"
+
+
+def _config_changed(finding: Finding) -> list[str]:
+    changes = finding.facts.get("capture_config_changed") or []
+    return list(dict.fromkeys(str(change["path"]) for change in changes))
 
 
 _NOT_CAPTURED = "Agent lines from external attribution, not written in a linked session"
@@ -2074,12 +2812,14 @@ def _code_cell(value: str) -> str:
     return _safe_code_text(value).replace("|", "\\|")
 
 
-# Sources whose signals always name one agent. Agent co-author signals name
-# theirs in the subject.
+# Sources whose signals always name one agent. Agent co-author and agent author
+# signals name theirs in the subject, and a Made-with signal in its facts when
+# the value is Cursor.
 _SOURCE_AGENTS = {
     SOURCE_COPILOT: AGENT_COPILOT_CLOUD,
     SOURCE_CLAUDE_SESSION: AGENT_CLAUDE_CODE,
     SOURCE_CLAUDE_OTEL: AGENT_CLAUDE_CODE,
+    SOURCE_AIDER_NAME: AGENT_AIDER,
 }
 
 
@@ -2095,10 +2835,12 @@ def external_agents(external: ExternalEvidence | None) -> list[str]:
     for signal in external.signals:
         if not signal.shows_agent:
             continue
-        agent = (
-            signal.subject if signal.source == SOURCE_AGENT_COAUTHOR
-            else _SOURCE_AGENTS.get(signal.source, "")
-        )
+        if signal.source in (SOURCE_AGENT_COAUTHOR, SOURCE_AGENT_AUTHOR):
+            agent = signal.subject
+        elif signal.source == SOURCE_MADE_WITH:
+            agent = signal.facts.get("agent", "")
+        else:
+            agent = _SOURCE_AGENTS.get(signal.source, "")
         names.setdefault(AGENT_NAMES.get(agent) or signal.label, None)
     return list(names)
 
@@ -2107,6 +2849,7 @@ _NO_SESSION_HEADLINE = "No session evidence"
 _NO_SESSION_TEXT = "No recorded agent session is linked to this change."
 _WEAK_TEXT = (
     "Weak link: the session was linked by time, recorded on another branch, "
+    "on the PR branch without writing its files, "
     "or not known to be from this repository. "
     "Every finding's confidence is capped at low."
 )
@@ -2174,6 +2917,36 @@ def _session_lines(sessions: Sequence[LinkedSession]) -> list[str]:
     return lines
 
 
+def _write_goal(report: ReviewReport, session_id: str, w: Callable[[str], object]) -> None:
+    """Write the goal the agent stated for a session. Text output only."""
+    assessed = report.assessed.get(session_id)
+    goal = session_goal(assessed[1]) if assessed else ""
+    if goal:
+        w(f"  Goal (agent-stated, unverified): {inert(goal)}\n")
+
+
+def _signature_lines(signatures: Sequence[CheckpointSignature]) -> list[str]:
+    """Return the Markdown section on the Entire checkpoints' signatures."""
+    code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
+    lines = [f"**Checkpoint signatures.** {SIGNATURE_NOT_GRADED}", ""]
+    lines.extend(
+        f"**Warning:** {_markdown_line(text)}" for text in signature_warnings(signatures, code)
+    )
+    if lines[-1] != "":
+        lines.append("")
+    lines.extend(
+        f"- {_markdown_line(describe_signature(signature, code))}"
+        for signature in signatures[:_SESSION_PREVIEW]
+    )
+    rest = Counter(signature.state for signature in signatures[_SESSION_PREVIEW:])
+    if rest:
+        order = sorted(rest, key=lambda state: (-rest[state], SIGNATURE_STATES.index(state)))
+        counts = ", ".join(f"{rest[state]} {state}" for state in order)
+        lines.append(f"- +{sum(rest.values())} more: {counts}")
+    lines.append("")
+    return lines
+
+
 def format_text(report: ReviewReport, out: TextIO) -> None:
     w = out.write
     headline, detail = _headline(report)
@@ -2184,6 +2957,7 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
     if report.sessions:
         for linked in report.sessions:
             w(f"Session:   {inert(linked.session_id)} ({LINK_LABELS[linked.link]})\n")
+            _write_goal(report, linked.session_id, w)
     else:
         w(f"Session:   none ({LINK_LABELS['none']})\n")
     for linked in report.refused:
@@ -2193,6 +2967,13 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
     w(f"Threshold: {report.threshold.describe().replace('`', '')} ({report.threshold.source})\n\n")
     if detail and not headline:
         w(f"{detail}\n\n")
+    if report.checkpoint_signatures:
+        w("Checkpoint signatures:\n")
+        for signature in report.checkpoint_signatures:
+            w(f"  - {describe_signature(signature)}\n")
+        for warning in signature_warnings(report.checkpoint_signatures):
+            w(f"  WARNING: {warning}\n")
+        w(f"  {SIGNATURE_NOT_GRADED}\n\n")
     if report.note is not None:
         lines = report.note.text_lines()
         w(f"{lines[0]}\n")
@@ -2208,11 +2989,28 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
             shown = paths[:_PATH_PREVIEW]
             more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
             w(f"  Not named or read: {', '.join(inert(path) for path in shown)}{more}\n")
+        if numeric := _numeric_lines(finding):
+            w(f"  Numeric/time-zone changes (warning only): {', '.join(inert(line) for line in numeric)}\n")
         reads = _scope_reads(finding)
         if reads:
             shown = reads[:_PATH_PREVIEW]
             more = f" (+{len(reads) - len(shown)} more)" if len(reads) > len(shown) else ""
             w(f"  Read context: {', '.join(inert(entry) for entry in shown)}{more}\n")
+        paths = _own_scripts(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            w(f"  {_OWN_SCRIPTS}: {', '.join(inert(path) for path in shown)}{more}\n")
+        packages = _installed(finding, inert)
+        if packages:
+            shown = packages[:_PATH_PREVIEW]
+            more = f" (+{len(packages) - len(shown)} more)" if len(packages) > len(shown) else ""
+            w(f"  {_INSTALLED}: {', '.join(shown)}{more}\n")
+        paths = _config_changed(finding)
+        if paths:
+            shown = paths[:_PATH_PREVIEW]
+            more = f" (+{len(paths) - len(shown)} more)" if len(paths) > len(shown) else ""
+            w(f"  {_CONFIG_CHANGED}: {', '.join(inert(path) for path in shown)}{more}\n")
         paths = _not_captured_paths(finding)
         if paths:
             shown = paths[:_PATH_PREVIEW]
@@ -2228,6 +3026,8 @@ def format_text(report: ReviewReport, out: TextIO) -> None:
         for line in (crosscheck_line(finding.facts), ci_line(finding.facts)):
             if line:
                 w(f"  {line}\n")
+        for line in ci_note_lines(finding.facts):
+            w(f"    {line}\n")
         for line in coverage_lines(finding.facts, _PATH_PREVIEW):
             w(f"  {line}\n")
         w(f"  Source: {inert(finding.source)}\n")
@@ -2320,6 +3120,10 @@ def _disclosure_grade(disclosure: DisclosureResult) -> str:
     return 'Passes the check: only "evidence, not declared" and an agent Signed-off-by fail it.'
 
 
+# A finding that fails the threshold is marked ❌ whatever its status.
+_STATUS_MARKS = {"present": "✅", "partial": "🟡", "missing": "🟠", "inconclusive": "⚪"}
+
+
 def _markdown_line(text: str) -> str:
     return text.replace("\n", " ").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -2330,8 +3134,10 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
     The check result comes first, then the evidence headline, the linked
     sessions, and the findings. An empty ``heading`` leaves the heading out.
     """
+    from .review_insights import insight_lines
+
     lines = [heading, ""] if heading else []
-    lines.extend([_verdict_line(report), ""])
+    lines.extend([f"{'✅' if report.passed else '❌'} {_verdict_line(report)}", ""])
     headline, detail = _headline(report)
     if headline:
         lines.extend([f"**{headline}.** {detail}", ""])
@@ -2339,10 +3145,19 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend([detail, ""])
     if report.note is not None and report.note.state != "skipped":
         lines.extend([" ".join(report.note.markdown_lines()), ""])
+    evidence = next((finding for finding in report.findings if finding.name == "evidence"), None)
+    lead, insights = insight_lines(
+        report.assessed,
+        [linked.session_id for linked in report.sessions],
+        (evidence.facts.get("sessions") or []) if evidence is not None else [],
+    )
+    lines.extend(lead)
     if report.sessions:
         lines.extend(["**Linked sessions**", ""])
         lines.extend(_linked_session_lines(report))
         lines.append("")
+    if report.checkpoint_signatures:
+        lines.extend(_signature_lines(report.checkpoint_signatures))
     if report.refused:
         count = len(report.refused)
         lines.extend([
@@ -2353,12 +3168,13 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
         lines.extend(_session_lines(report.refused))
         lines.append("")
     lines.extend([
-        "| Finding | Status | Confidence | Evidence | Source |",
+        "| | Finding | Status | Confidence | Evidence |",
         "|---|---|---|---|---|",
     ])
     for finding in report.findings:
         status = finding.status
-        if report.threshold.fails(finding):
+        fails = report.threshold.fails(finding)
+        if fails:
             status = f"**{status}** (fails)"
         detail = _table_text(finding.detail)
         paths = _scope_paths(finding)
@@ -2366,11 +3182,30 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
             more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
             detail += f" Not named or read: {shown}{more}"
+        if numeric := _numeric_lines(finding):
+            detail += " Numeric/time-zone changes (warning only): " + ", ".join(
+                f"`{_code_cell(line)}`" for line in numeric
+            )
         reads = _scope_reads(finding)
         if reads:
             shown = ", ".join(f"`{_code_cell(entry)}`" for entry in reads[:_PATH_PREVIEW])
             more = f" +{len(reads) - _PATH_PREVIEW} more" if len(reads) > _PATH_PREVIEW else ""
             detail += f" Read context: {shown}{more}"
+        paths = _own_scripts(finding)
+        if paths:
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_OWN_SCRIPTS}: {shown}{more}"
+        packages = _installed(finding, lambda text: f"`{_code_cell(text)}`")
+        if packages:
+            shown = ", ".join(packages[:_PATH_PREVIEW])
+            more = f" +{len(packages) - _PATH_PREVIEW} more" if len(packages) > _PATH_PREVIEW else ""
+            detail += f" {_INSTALLED}: {shown}{more}"
+        paths = _config_changed(finding)
+        if paths:
+            shown = ", ".join(f"`{_code_cell(path)}`" for path in paths[:_PATH_PREVIEW])
+            more = f" +{len(paths) - _PATH_PREVIEW} more" if len(paths) > _PATH_PREVIEW else ""
+            detail += f" {_CONFIG_CHANGED}: {shown}{more}"
         paths = _not_captured_paths(finding)
         if paths:
             # These paths come from files a fork can write; keep them in one table cell.
@@ -2383,10 +3218,21 @@ def render_markdown(report: ReviewReport, *, heading: str = "### Reviewability")
             more = f" +{count - _PATH_PREVIEW} more" if count > _PATH_PREVIEW else ""
             detail += f" {_NOT_WRITTEN} ({count} of {total}): {shown}{more}"
         detail += coverage_cell(finding.facts, lambda path: f"`{_code_cell(path)}`", _PATH_PREVIEW)
-        lines.append(
-            f"| {finding.label} | {status} | {finding.confidence} | {detail} | "
-            f"{_table_text(finding.source)} |"
-        )
+        mark = "❌" if fails else _STATUS_MARKS.get(finding.status, "⚪")
+        lines.append(f"| {mark} | {finding.label} | {status} | {finding.confidence} | {detail} |")
+    lines.extend(["", "<details>", "<summary>Where each finding comes from</summary>", ""])
+    lines.extend(f"- **{finding.label}**: {_table_text(finding.source)}" for finding in report.findings)
+    lines.extend(["", "</details>"])
+    lines.extend(insights)
+    for finding in report.findings:
+        notes = ci_note_lines(finding.facts)
+        incomplete = ci_history_is_incomplete(finding.facts)
+        if notes or incomplete:
+            label = "**Commit status notes**"
+            if incomplete:
+                label += " (status history incomplete)"
+            lines.extend(["", label, ""])
+            lines.extend(f"- `{_safe_code_text(note)}`" for note in notes)
     if report.external is not None:
         code = lambda text: f"`{_safe_code_text(text)}`"  # noqa: E731
         inputs = report.external.inputs(code)
@@ -2462,7 +3308,8 @@ def add_link_arguments(parser: argparse.ArgumentParser) -> None:
         "--strict-links", dest="strict_links", action="store_true",
         help="review only sessions named, matched by branch, or that wrote the PR's files "
              "in this repository; refuse a session linked by time, recorded on another "
-             "branch, or not known to be from this repository",
+             "branch, on the PR branch without writing its files, or not known to be "
+             "from this repository",
     )
 
 
@@ -2507,14 +3354,16 @@ def coverage_from_args(args: argparse.Namespace, *, prog: str) -> CoverageReport
 def _write_times(events: Sequence[TraceEvent]) -> Iterable[tuple[float, str]]:
     """Yield when each write in a session finished and the path it wrote.
 
-    Paths are relative to the session's working directory when inside it,
-    as :func:`_validation` records them.
+    When the result's time is not usable (see :func:`_event_time`), the
+    call's own time is used: the write finished no earlier. A write with
+    neither is left out. Paths are relative to the session's working
+    directory when inside it, as :func:`_validation` records them.
     """
     cwd = _session_cwd(list(events))
     _, results = _call_outcomes(events)
     unapplied = _unapplied_patches(list(events))
     for index, event in enumerate(events):
-        when = usable_time(events[results.get(index, index)].timestamp)
+        when = _event_time(events[results.get(index, index)]) or _event_time(event)
         if when is None:
             continue
         if _is_apply_patch(event):
@@ -2638,13 +3487,33 @@ def with_coverage(
         _written_after(report, coverage, changed, root)
         if coverage.state == "read" and changed else []
     )
+    per_file: dict[str, bool | None] = {}
     facts = compare_coverage(
         coverage, changed, changed_from=changed_from,
         relative=lambda path: _repo_path(path, root) if root else "", newer=newer,
         repo_files=_repo_files(root) if coverage.state == "read" else None,
+        per_file=per_file,
     )
+
+    def with_numeric_coverage(finding: Finding) -> Finding:
+        entries = finding.facts.get("numeric")
+        if not isinstance(entries, list) or len(entries) != len(finding.numeric_sources):
+            return finding
+        # Use the original comparison's results, where all changed paths were
+        # available to resolve ambiguous report paths.
+        index = _SuffixIndex(changed or ())
+        annotated = []
+        for entry, (path, when) in zip(entries, finding.numeric_sources):
+            covered = None
+            matches = _pr_files_written([path], changed or (), root, index)
+            if (len(matches) == 1 and facts["state"] == "compared"
+                    and coverage.mtime is not None and when <= coverage.mtime):
+                covered = per_file.get(next(iter(matches)))
+            annotated.append({**entry, "covered": covered})
+        return replace(finding, facts={**finding.facts, "numeric": annotated})
+
     findings = tuple(
-        apply_coverage(finding, facts) if finding.name == "validation" else finding
+        apply_coverage(finding, facts) if finding.name == "validation" else with_numeric_coverage(finding)
         for finding in report.findings
     )
     return replace(report, findings=findings)
@@ -2742,6 +3611,10 @@ def _entire_report(
         report = build_report(
             store, linked, threshold, branch=branch, artifacts=artifacts, external=external,
             disclosure=disclosure, changed_files=changed_files, ci=ci,
+        )
+        checkpoint_ids = [cid for session in read.sessions for cid in session.checkpoint_ids]
+        report = replace(
+            report, checkpoint_signatures=check_signatures(checkpoint_ids, rev_range),
         )
         if on_report is not None:
             on_report(report, store, {s.meta.session_id: s for s in read.sessions})
@@ -2948,6 +3821,14 @@ def cmd_review(args: argparse.Namespace) -> int:
         sys.stdout.write(render_markdown(report, heading="## agent-trace reviewability"))
     else:
         format_text(report, sys.stdout)
+    if getattr(args, "pr_artifact", False):
+        from .pr_artifact import publish_review
+
+        # After the output, so the review prints in full whatever happens.
+        # One line on stderr says what happened; the exit code stays the
+        # review's, so an unpublished report never changes the result.
+        sys.stdout.flush()
+        publish_review(report, store=store, branch=branch)
     return report.exit_code
 
 
@@ -2985,6 +3866,7 @@ __all__ = [
     "render_markdown",
     "report_by_evidence_order",
     "report_reads_ci",
+    "review_session_findings",
     "runner_summaries",
     "strict_link_split",
     "threshold_from_args",

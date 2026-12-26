@@ -18,8 +18,17 @@ from typing import Any, Sequence, TextIO
 
 from .agent_transcript_import import TRANSCRIPT_START_MODES
 from .backfill import hook_agent_names
+from .claude_action_import import IMPORT_MODE as CLAUDE_ACTION_MODE
+from .claude_action_import import SOURCE as CLAUDE_ACTION_PROVIDER
 from .disclosure import count_redacted_events
 from .entire_checkpoint import ENTIRE_MODE, ENTIRE_PROVIDER
+from .entire_signature import (
+    NOT_GRADED as SIGNATURE_NOT_GRADED,
+    CheckpointSignature,
+    check_signatures,
+    describe_signature,
+    signature_warnings,
+)
 from .evidence_health import (
     EvidenceHealthReasonKind,
     EvidenceHealthResult,
@@ -31,7 +40,16 @@ from .external_evidence import (
     ExternalEvidence,
     ExternalEvidenceError,
     external_from_args,
+    is_checkpoint_id,
     signal_lines,
+)
+from .hook_config import (
+    ADDED,
+    CHANGED,
+    ENTRY_REMOVED,
+    REMOVED,
+    HookConfigReport,
+    hook_config_report,
 )
 from .hooks import (
     IMPLICIT_SESSION_SOURCE,
@@ -40,6 +58,7 @@ from .hooks import (
     REDACTION_ON,
     _PROVIDER_AGENT,
 )
+from .inert import inert
 from .models import EventType, SessionMeta, TraceEvent, usable_text, usable_time
 from .store import (
     AmbiguousSessionPrefixError,
@@ -56,7 +75,7 @@ REDACTION_MIXED = "mixed"
 REDACTION_NOT_RECORDED = "not_recorded"
 _RECORDED_REDACTION_MODES = (REDACTION_ON, REDACTION_OFF)
 # Importer session_start modes that record the redaction mode they applied.
-_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE}
+_RECORDING_IMPORT_MODES = TRANSCRIPT_START_MODES | {ENTIRE_MODE, CLAUDE_ACTION_MODE}
 _REDACTION_LABELS = {
     REDACTION_ON: "on (recorded at session start)",
     REDACTION_OFF: "off (recorded at session start)",
@@ -78,6 +97,13 @@ _SOURCE_LABELS = {
     "hook_events": "hook events",
     "hook_metadata": "hook metadata",
     "checkpoint_import": "Entire checkpoint import",
+    "action_output_import": "Claude Code Action output import",
+}
+_HOOK_CONFIG_LABELS = {
+    CHANGED: "the hook settings changed",
+    ADDED: "hook settings added",
+    REMOVED: "hook settings removed",
+    ENTRY_REMOVED: "the agent-strace entry is gone",
 }
 _FINALIZED_LABELS = {
     True: "yes",
@@ -198,8 +224,10 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
     an importer is never used, because it does not identify a hook surface.
 
     A session with no hook provider whose ``session_start`` was written by the
-    Entire checkpoint reader gets the ``entire`` entry. Its known gaps make
-    the session ``partial`` at best, so the marker can only lower a status.
+    Entire checkpoint reader gets the ``entire`` entry, and one the Claude
+    Code Action reader wrote gets the ``claude-code-action`` entry. Their
+    known gaps make the session ``partial`` at best, so the marker can only
+    lower a status.
     """
     providers = sorted({_AGENT_PROVIDER[name] for name in hook_agent_names(list(events))})
     if len(providers) > 1:
@@ -208,16 +236,18 @@ def detect_provider(meta: SessionMeta, events: Sequence[TraceEvent]) -> Provider
         return ProviderEvidence(providers[0], "hook_events")
     if _implicit_hook_session(meta):
         return ProviderEvidence(_AGENT_PROVIDER[meta.agent_name], "hook_metadata")
-    if any(_is_entire_start(event) for event in events):
+    if any(_is_import_start(event, ENTIRE_MODE) for event in events):
         return ProviderEvidence(ENTIRE_PROVIDER, "checkpoint_import")
+    if any(_is_import_start(event, CLAUDE_ACTION_MODE) for event in events):
+        return ProviderEvidence(CLAUDE_ACTION_PROVIDER, "action_output_import")
     return ProviderEvidence()
 
 
-def _is_entire_start(event: TraceEvent) -> bool:
+def _is_import_start(event: TraceEvent, mode: str) -> bool:
     return (
         event.event_type == EventType.SESSION_START
         and isinstance(event.data, dict)
-        and event.data.get("mode") == ENTIRE_MODE
+        and event.data.get("mode") == mode
     )
 
 
@@ -411,6 +441,10 @@ class HealthReport:
     event_types: dict[str, int]
     redaction: RedactionState
     external: ExternalEvidence | None = None
+    # Set for an Entire session: the signature state of each of its checkpoints.
+    checkpoint_signatures: tuple[CheckpointSignature, ...] | None = None
+    # Set when the session's hooks recorded the hook settings they ran from.
+    hook_config: HookConfigReport | None = None
 
     @property
     def exit_code(self) -> int:
@@ -436,6 +470,12 @@ class HealthReport:
         }
         if self.external is not None:
             payload["external"] = self.external.to_dict()
+        if self.checkpoint_signatures is not None:
+            payload["checkpoint_signatures"] = [
+                signature.to_dict() for signature in self.checkpoint_signatures
+            ]
+        if self.hook_config is not None:
+            payload["hook_config"] = self.hook_config.to_dict()
         return payload
 
 
@@ -486,6 +526,13 @@ def _redaction_text(redaction: RedactionState) -> str:
     return _REDACTION_LABELS[redaction.mode]
 
 
+def _hook_config_text(hook_config: HookConfigReport) -> str:
+    earlier = hook_config.compared_with
+    if hook_config.changes:
+        return f"changed since session {earlier}" if earlier else "changed during this session"
+    return f"unchanged since session {earlier}" if earlier else "no earlier session to compare with"
+
+
 def format_health_text(report: HealthReport, out: TextIO) -> None:
     result = report.result
     w = out.write
@@ -505,6 +552,10 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
     if redaction.metadata_redacted:
         redacted += ", plus session metadata"
     w(f"Redacted:  {redacted}\n")
+    if report.hook_config is not None:
+        w(f"Hooks:     {_hook_config_text(report.hook_config)}\n")
+        for change in report.hook_config.changes:
+            w(f"  - {inert(change.path)}: {_HOOK_CONFIG_LABELS[change.change]}\n")
 
     observed = [r for r in result.reasons if r.kind == EvidenceHealthReasonKind.OBSERVED]
     limitations = [
@@ -535,8 +586,34 @@ def format_health_text(report: HealthReport, out: TextIO) -> None:
         w("Capture matrix: no entry applied\n")
         w(f"Note: {report.note}\n")
     w(f"Matrix version: {report.matrix.version}\n")
+    if report.checkpoint_signatures is not None:
+        format_signature_text(report.checkpoint_signatures, out)
     if report.external is not None:
         format_external_text(report.external, out)
+
+
+def format_signature_text(signatures: Sequence[CheckpointSignature], out: TextIO) -> None:
+    w = out.write
+    w(f"\nCheckpoint signatures ({len(signatures)}):\n")
+    for signature in signatures:
+        w(f"  - {describe_signature(signature)}\n")
+    if not signatures:
+        w("  none: the session names no checkpoint\n")
+    for warning in signature_warnings(signatures):
+        w(f"  WARNING: {warning}\n")
+    w(f"  {SIGNATURE_NOT_GRADED}\n")
+
+
+def entire_checkpoint_ids(events: Sequence[TraceEvent]) -> list[str]:
+    """Return the checkpoint IDs an imported Entire session names, in order."""
+    ids: list[str] = []
+    for event in events:
+        if not _is_import_start(event, ENTIRE_MODE):
+            continue
+        value = event.data.get("checkpoint_ids")
+        if isinstance(value, list):
+            ids.extend(item for item in value if isinstance(item, str) and is_checkpoint_id(item))
+    return list(dict.fromkeys(ids))
 
 
 def format_external_text(external: ExternalEvidence, out: TextIO) -> None:
@@ -600,6 +677,12 @@ def cmd_health(args: argparse.Namespace) -> int:
         return 2
     if external is not None:
         report = replace(report, external=external)
+    if report.provider.provider == ENTIRE_PROVIDER:
+        signatures = check_signatures(
+            entire_checkpoint_ids(events), getattr(args, "commits", None) or "",
+        )
+        report = replace(report, checkpoint_signatures=signatures)
+    report = replace(report, hook_config=hook_config_report(store, meta, events))
     if getattr(args, "format", "text") == "json":
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:

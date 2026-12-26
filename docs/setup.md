@@ -9,7 +9,7 @@ Three ways to capture agent sessions. Pick the one that matches your agent.
 To install capture once per machine for every developer, with metadata-only
 defaults, see [Platform-team install](platform-install.md).
 
-Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex, Copilot CLI and the OpenCode plugin capture, their known gaps and the provider version each entry was verified with. Gemini CLI and Cursor are not in the matrix; Cursor coverage depends on the native events Cursor emits.
+Captures only the lifecycle events each CLI exposes through its hooks, so coverage differs by provider. For example, GitHub Copilot CLI hooks carry no response text, and Claude Code hooks report no token usage. The [capture matrix](capture-matrix.md) lists what Claude Code, Codex, Copilot CLI and the OpenCode plugin capture, their known gaps and the provider version each entry was verified with. Gemini CLI and Cursor (now Grok Build) are not in the matrix; Cursor coverage depends on the native events Grok Build emits.
 
 Claude Code users can install the
 [native agent-trace plugin](claude-code-plugin.md) instead of copying hook
@@ -26,17 +26,18 @@ agent-strace setup --cli claude --verify
 # After one local session, verify that matching events were recorded
 agent-strace setup --cli claude --verify --live
 
-# Install OpenAI Codex user-level hooks
+# Save custom hooks first. Codex setup replaces hooks.json.
 agent-strace setup --cli codex
 # Check installed Codex config and executable
 agent-strace setup --cli codex --verify
-# After one local session, verify that matching events were recorded
+# Review and enable the commands in Settings > Hooks (app) or /hooks (terminal).
+# Finish a new session in this repository, then check capture.
 agent-strace setup --cli codex --verify --live
 
 # Install Gemini CLI extension hooks
 agent-strace setup --cli gemini
 
-# Install Cursor project hooks
+# Install Cursor (now Grok Build) project hooks
 agent-strace setup --cli cursor
 
 # Install GitHub Copilot CLI user-level hooks
@@ -45,8 +46,10 @@ agent-strace setup --cli copilot
 # Configure all supported hook integrations
 agent-strace setup --cli all
 
-# For all projects (global config)
+# Every agent on this machine, recording only inside git repositories
 agent-strace setup --global
+# Turn those global hooks off in this repository
+agent-strace setup --disable-here
 
 # Trusted local traces only: disable secret redaction
 agent-strace setup --no-redact
@@ -84,6 +87,81 @@ agent-strace replay   # replay the latest
 agent-strace explain  # plain-English summary
 ```
 
+### Global setup
+
+`agent-strace setup --global` writes user-level hooks for every agent at once, so each repository you work in is recorded without its own setup. The hooks record only inside git repositories, into that repository's `.agent-traces/`.
+
+**Save any custom Codex hooks first.** Global setup replaces the user-level `hooks.json` file unless the agent-trace Codex plugin is enabled.
+
+```bash
+agent-strace setup --global              # every agent in the table below
+agent-strace setup --global --cli codex  # one agent
+agent-strace setup --verify --global     # what records in this directory, per agent
+agent-strace setup --disable-here        # turn global hooks off in this repository
+agent-strace setup --enable-here         # turn them back on
+```
+
+| Agent | What `--global` writes |
+|---|---|
+| Claude Code | Merges into `$CLAUDE_CONFIG_DIR/settings.json` or `~/.claude/settings.json`. Other keys and hooks stay; agent-strace hooks already there are replaced. The first run that changes the file copies it to `settings.json.agent-strace.bak`. If the agent-trace Claude Code plugin is enabled there, it writes nothing for Claude Code and says how to switch |
+| OpenAI Codex | `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`, as `--cli codex` does, including the plugin check and the backup |
+| Gemini CLI | The user extension, as `--cli gemini` does |
+| Cursor (Grok Build) | Merges into `~/.cursor/hooks.json`, like Claude Code. Cursor reads user hooks only from `~/.cursor`, so `--global` ignores `CURSOR_CONFIG_DIR` |
+| GitHub Copilot CLI | `$COPILOT_HOME/hooks/agent-strace.json` or `~/.copilot/hooks/agent-strace.json`, as `--cli copilot` does, including the plugin check |
+| OpenCode | The user plugin, as `--cli opencode` does |
+
+Setup reads every file it merges before it writes anything, so a file it cannot parse stops the whole run with nothing written. `--cli` picks one agent. Without it, or with `--cli all`, `--global` covers all six agents, OpenCode included. `--redact` and `--no-redact` work as usual.
+
+Each command carries a `--scope user` argument, for example `agent-strace hook --scope user pre-tool`. That argument is what makes a hook global. Hooks without it, such as project hooks, plugin hooks or hooks you pasted yourself, behave exactly as before. `setup --cli codex`, `gemini`, `copilot` and `opencode` write the same user-level files as `--global`, so running one of them again without `--global` turns that agent's hooks back into ordinary user-level hooks that record everywhere.
+
+A global hook does nothing when:
+
+- The agent's working directory is not inside a git repository. Set `AGENT_STRACE_SCOPE=all` in the agent's environment to record there too. The OpenCode plugin uses its own `AGENT_STRACE_OPENCODE_SCOPE=all` for this.
+- The repository or folder is turned off (see below).
+- The repository has its own agent-strace hooks for that agent, in the working directory or any parent up to the repository root: `.claude/settings.json` or `.claude/settings.local.json` (hooks, or the agent-trace plugin enabled), `.codex/hooks.json`, `.gemini/settings.json`, `.cursor/hooks.json`, `.github/hooks/*.json` (including the [Copilot cloud agent](#copilot-cloud-agent) hooks), or an `.opencode/plugins/` file setup wrote. The project copy records and the global copy steps aside.
+
+After `setup --global`, [review and trust new or changed Codex hooks](#trust-the-hooks-and-verify-capture) in **Settings > Hooks** in the app or `/hooks` in the terminal.
+
+A folder counts as inside a git repository when it or a parent holds `.git`. The opt-outs in git config are read with `git`, so without a `git` binary they read as unset. If your home directory is itself a git repository, such as a dotfiles checkout, every folder under it counts as inside one. A project copy counts even when the agent ignores it, for example hooks in a Codex project you have not trusted, so the global copy steps aside there too.
+
+#### Turning global hooks off
+
+`agent-strace setup --disable-here` runs `git config --local agent-trace.enabled false` in the current repository, which covers every worktree of that clone. `agent-strace setup --enable-here` removes it again. Neither writes a file inside the repository.
+
+To turn repositories off across every clone, or whole folders, add rules to `$XDG_CONFIG_HOME/agent-trace/settings.json` or `~/.config/agent-trace/settings.json`:
+
+```json
+{
+  "repos": {
+    "github.com/org/repo": { "enabled": false },
+    "github.com/client-org": { "enabled": false }
+  },
+  "folders": {
+    "~/personal/": { "enabled": false }
+  }
+}
+```
+
+A `repos` key is a remote URL or `host/owner/repo`, or `host/owner` for a whole owner. It is compared with the repository's `origin` after dropping the scheme, user, port and `.git` and ignoring case. For an SSH remote, a host alias from `~/.ssh/config` is resolved with `ssh -G`, so `git@work:org/repo` matches `github.com/org/repo` when `Host work` has `HostName github.com`. A `folders` key is an absolute path or starts with `~`. The longest matching key wins.
+
+The first rule that applies decides:
+
+1. `agent-trace.enabled` in the repository's local or worktree git config (what `--disable-here` and `--enable-here` set).
+2. A matching `repos` rule.
+3. A matching `folders` rule.
+4. `agent-trace.enabled` in your global or system git config.
+5. Otherwise, global hooks record.
+
+If the settings file cannot be read or is not valid, global hooks record nothing until it is fixed, and `setup --verify --global` says why and exits 1.
+
+#### Checking what records
+
+`agent-strace setup --verify --global` reports, for the current directory, whether global hooks are on and which rule decided, then one line per agent: global, project, project shadowing global, user-level hooks that are not global, plugin or managed. It warns when two copies would both record, when the Grok Build desktop app would also run your Claude Code hooks (see [Recording one session twice](#recording-one-session-twice)), and when the repository commits the Copilot cloud agent hooks while you have user-level Copilot CLI hooks. Add `--cli` to check one agent. It reads only; it does not check the agent-strace executable like `--verify --cli claude` does.
+
+#### Two copies of one hook
+
+`--scope user` makes a global command differ from every other agent-strace hook, so an agent that loads a global hook and another copy for itself, such as a plugin installed later or managed hooks, runs both. When a global hook sees an event that a hook without `--scope user` recorded in the same store in the last 5 seconds, it drops its own copy. It matches on the provider, session ID, hook event and the tool call ID, or else the turn ID, tool name and a hash of the prompt or tool input. The store keeps only these hashes and their times, in `.recent-hook-events.json`. Agents start both copies at once, so when a hook without `--scope user` for the same agent has recorded in that store in the last hour, a global hook waits up to half a second for it. A global hook on its own never drops an event, so two identical commands in one turn are both recorded, and two hooks without `--scope user` are never deduplicated. The first events in a new trace store can still be recorded twice, and the Grok Build desktop app's Claude Code and Cursor copies record under different provider names, so they are not matched. Keep one copy to be sure.
+
 ### Live capture verification
 
 `agent-strace setup --cli PROVIDER --verify --live` is the supported path from
@@ -100,9 +178,9 @@ capture-matrix version, and every declared gap from that provider's
 missing or stale setup, no matching session, empty or unreadable evidence, a
 provider mismatch, or `unknown` or `invalid` evidence health.
 
-A pass shows that this installation recorded one reviewable session. It does
-not widen coverage beyond the matrix entry or change that entry's verification
-status.
+A pass means the selected trace contains reviewable evidence. The trace may
+predate this installation. The provider's coverage and verification status
+in the capture matrix stay the same.
 
 The verifier never starts Claude Code, Codex, or a model request. Record a
 small local session yourself, exit it cleanly, then run:
@@ -115,12 +193,10 @@ agent-strace setup --cli codex --verify --live
 agent-strace setup --cli codex --verify --live --session SESSION_ID
 ```
 
-For Claude Code, accept the workspace trust prompt before the representative
-session. For Codex, review and trust every agent-trace command in `/hooks`;
-`codex exec` skips untrusted hooks without a warning. `--verify` does not read
-trust state, so it passes while hooks are untrusted. `--verify --live` notes a
-Codex session that recorded no model requests, the usual sign that
-`PostModelRequest` is untrusted or the Codex release predates it.
+For Claude Code, accept the workspace trust prompt before the session. For
+Codex, [review and enable the hooks](#trust-the-hooks-and-verify-capture) first.
+Check that the selected session is the one you just finished. If the new session
+recorded nothing, the most recent matching trace may be an older one.
 
 ### Claude Code hook verification
 
@@ -179,7 +255,41 @@ root when you start Claude Code in a subdirectory or worktree. A
 
 ### OpenAI Codex hooks
 
-`agent-strace setup --cli codex` writes user-level hooks to `$CODEX_HOME/hooks.json`, or to `~/.codex/hooks.json` when `CODEX_HOME` is unset or empty, and also prints the JSON shown below. This is the directory Codex reads.
+**Save any custom hooks first.** `agent-strace setup --cli codex` replaces the entire `$CODEX_HOME/hooks.json` file (default `~/.codex/hooks.json`). If you use the [Codex plugin](codex-plugin.md), skip this command. Both installation methods require the following trust step.
+
+#### Trust the hooks and verify capture
+
+1. Run `agent-strace setup --cli codex --verify`. Compare **Configured** with **Trusted**. If all nine are configured and only five are trusted, review the four listed hooks. You can skip reinstalling them.
+2. Reload Codex. In the desktop app, open **Settings > Hooks**. In the interactive CLI, run `/hooks`.
+3. For user-level hooks, open **User config**. For the plugin, open its entry. Expand each hook (for example, **Hook 1**) and check **Command**. Enable only the `agent-strace hook` commands you trust. Codex tracks trust separately for each hook. `codex exec` silently skips untrusted commands.
+4. Start a new session in your repository, ask Codex to list the files, then end the session. From the same directory, run `agent-strace setup --cli codex --verify --live`.
+
+Compare `Session` with the first 16 characters of your Codex session ID. You can also run `agent-strace replay SESSION_ID` with the ID from the report to check the prompt.
+
+Look for `Start marker: observed`, `End marker: observed` and `llm_response`. If an event is missing, check your Codex version and the corresponding hook in the Hooks view. Codex 0.143.0 ignores `SessionEnd`, and `PostModelRequest` requires Codex 0.164.0 or later.
+
+In the app, expanding **PreToolUse** shows the command `agent-strace hook --provider codex pre-tool`. Review the other events the same way.
+
+![Codex Settings > Hooks showing User config with Hook 1 expanded under PreToolUse and its AgentTrace command enabled](assets/codex-user-hooks.png)
+
+#### Reading the trust check
+
+For example, after updating a five-hook installation, you might see these lines from `--verify`.
+
+```text
+Configured: 9/9 events, redaction: default
+Trusted: 5/9 confirmed and enabled in user config.
+Needs review: SubagentStart, SubagentStop, SessionEnd, PostModelRequest
+```
+
+- **Configured** counts the expected event commands in the installed file. If you see `Configured: 5/9` and `Trusted: 5/5`, four hooks are missing. Follow the [upgrade steps](#upgrading-codex-hooks) to install them.
+- **Trusted** counts enabled user hooks whose current declarations match saved approvals in `config.toml`. Review new or changed commands in Codex. A disabled hook stays off even if you previously trusted it.
+- **Unknown** means the check could not confirm trust. Check the Hooks view directly for plugin installs, custom fields, unrecognized approval data or a Python 3.10 installation reading `config.toml`.
+- **Live capture** requires a recorded session. Even with all nine approvals, an older Codex version can skip events it doesn't support. Run `--verify --live` to see what the selected session actually recorded.
+
+#### Hook file and backup
+
+Setup also prints the JSON shown below.
 
 If `$CODEX_HOME/config.toml` enables the [agent-trace Codex plugin](codex-plugin.md), setup does not write `hooks.json`. The plugin already registers these hooks, and Codex would record every event twice. Setup names the plugin and prints the `codex plugin remove` command to run if you want manual hooks instead. While the plugin is enabled, setup does not apply `--redact` or `--no-redact` to Codex and says so. To use either flag, remove the plugin first. `--cli all` does the same. See [Duplicate hook avoidance](codex-plugin.md#duplicate-hook-avoidance).
 
@@ -212,21 +322,32 @@ When `CODEX_HOME` is set, use `cp "$CODEX_HOME/hooks.json.agent-strace.bak" "$CO
 
 Codex sends one JSON object to each command hook on stdin. agent-strace records the common Codex fields (`session_id`, `turn_id`, `tool_use_id`, `tool_name`, `tool_input`, `tool_response`, `prompt`, `last_assistant_message`, and for subagent hooks `agent_id` and `agent_type`) into the same `.agent-traces/` session store used by Claude Code. `SessionEnd` records a `session_end` event; its `timeout` of 3 seconds is the most Codex allows for that hook. A Codex subagent is not a separate session: `SubagentStart` and `SubagentStop` are recorded as `subagent_start` and `subagent_stop` events in the parent's trace, and the subagent's tool calls are recorded there too. `PostModelRequest` records one `llm_response` event per model request with the `model`, `status`, `error`, `turn_id` and `token_usage` Codex sends, attributed to the subagent when it made the request. Codex `0.164.0` and later fire it; older releases ignore it. See the [capture matrix](capture-matrix.md#openai-codex) for details and token semantics.
 
-**Upgrading from an earlier agent-strace:** installs made before `SessionEnd`, `SubagentStart`, `SubagentStop` and `PostModelRequest` were added do not have those hooks, so Codex traces have no `session_end`, subagent or `llm_response` events. Re-run `agent-strace setup --cli codex`; it names the hooks that are new or changed since your previous `hooks.json`. Then trust those hooks in `/hooks`. Codex treats them as new hooks, and `codex exec` skips them without a warning until they are trusted; the hooks you trusted before stay trusted. `agent-strace setup --cli codex --verify` reports the hooks as missing until setup is re-run, but it cannot see trust. After one session, `--verify --live` notes a Codex session with no model requests.
+#### Upgrading Codex hooks
+
+Upgrading the CLI leaves your installed hooks in place.
+
+- **User-level hooks.** Run `agent-strace setup --cli codex --verify`. Older installs may lack `SessionEnd`, `SubagentStart`, `SubagentStop` or `PostModelRequest`. If hooks are missing, save any custom hooks and rerun `agent-strace setup --cli codex` with your original flags, including `--global` if used. Restore any custom entries. Setup lists new or changed commands that need trust. Unchanged commands keep their trust.
+- **Plugin.** [Update the plugin](codex-plugin.md#update) and review all its hooks again.
+
+[Trust the hooks and verify capture](#trust-the-hooks-and-verify-capture) in a new session.
+
+#### Troubleshooting
 
 If Codex does not list the hooks after you create the file:
 
 - Use the root `$CODEX_HOME/hooks.json` file (default `~/.codex/hooks.json`) for user-level hooks, or `<repo>/.codex/hooks.json` for project-level hooks. `$CODEX_HOME/hooks/hooks.json` is for plugin-bundled hooks and is not the normal user config path.
 - Run setup with the same `CODEX_HOME` that Codex sees. Setup resolves the directory from its own environment.
 - Check `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) and remove `[features].hooks = false` (or the legacy `[features].codex_hooks = false`) if present. Hooks are enabled by default unless a user, system, or admin config layer disables them.
-- Reload Codex or press refresh in the Hooks view. Non-managed command hooks must be reviewed and trusted before they run. `codex exec` skips untrusted hooks without a warning, so trust them in an interactive session's `/hooks` view before relying on headless runs.
+- Reload Codex or refresh the Hooks view, then [review and enable the hooks](#trust-the-hooks-and-verify-capture).
 
 To diagnose the installed **Codex user-level** configuration without changing
 files, run `agent-strace setup --cli codex --verify`. It checks that
 `hooks.json` in the directory Codex reads (`$CODEX_HOME`, or `~/.codex` when
 `CODEX_HOME` is unset or empty) is valid and
 contains the generated commands expected by this agent-trace version. Unrelated
-user hooks are allowed. It also verifies that `agent-strace` is on `PATH`
+user hooks are allowed. A malformed command in the same file can prevent
+Codex from loading **all** hooks. If verification names an invalid field,
+fix that entry before checking trust. It also verifies that `agent-strace` is on `PATH`
 and that its `--version` output matches this installation, and returns non-zero
 for missing/stale config, hooks disabled in `config.toml`, a set `CODEX_HOME`
 that is not an existing directory, missing executable or version mismatch.
@@ -253,16 +374,11 @@ config layers are **not** checked. On Python 3.10, which has no `tomllib`, a
 minimal built-in reader looks only for these keys and does not validate the
 rest of the file.
 
-**A passing static check does not mean Codex has enabled or trusted these
-hooks, that a provider process ran, or that events were captured.** Its
-output says that hook trust was not checked. When a hook is missing it tells
-you to run `agent-strace setup --cli codex` again and reminds you that Codex
-treats a hook added to `hooks.json` as new. For the plugin, it says how to
-update the plugin instead. Reload
-Codex, review the command hooks in its Hooks UI, run a local test session, then
-use `agent-strace setup --cli codex --verify --live`. Verification invokes only
-the local agent-trace executable with `--version`; it does not execute hooks,
-write config, or start Codex.
+**The [trust check](#reading-the-trust-check) is advisory.** Missing approvals,
+disabled individual hooks and unknown trust leave the static check's exit
+code unchanged. Verification runs only the local `agent-strace --version`
+probe. It never starts Codex, executes a hook, grants trust or writes config.
+[Verify capture](#trust-the-hooks-and-verify-capture) in a new session.
 
 A successful verification prints the installed hooks path (and, for the
 plugin, its name and directory), matching event count,
@@ -308,6 +424,8 @@ Gemini sends one JSON object to each command hook on stdin. agent-strace records
 
 ### Cursor hooks
 
+Cursor is now [Grok Build](https://docs.grok.com/build/). The Grok Build desktop app (the former Cursor app, with its editor and Agents Window) reads `.cursor/hooks.json` and `~/.cursor/hooks.json`, so `setup --cli cursor` covers it. The `grok` terminal UI needs the Claude Code hooks instead; see [Grok Build terminal UI](#grok-build-terminal-ui). The `cursor` CLI value and the `cursor-agent` session label are unchanged, so existing configs and traces keep working.
+
 `agent-strace setup --cli cursor` writes a project-local Cursor hooks file:
 
 ```
@@ -334,6 +452,28 @@ Set `CURSOR_CONFIG_DIR` to write the file somewhere else. The generated config r
 ```
 
 Cursor hook coverage depends on the events Cursor emits. Native hooks capture prompts, shell commands, file edits, stop markers, and agent responses when available. MCP server tool calls are still captured most reliably through the MCP proxy configuration below. `setup --cli cursor` (and `--cli all`) prints this note; other providers do not.
+
+#### Where Cursor traces go
+
+The Grok Build desktop app sends the open folders with every hook, so agent-strace writes to `.agent-traces` in the open folder, whichever hooks file ran it and whichever directory a shell command ran in. In a workspace with several folders, that is the folder holding the project hooks file, or the first folder for `~/.cursor/hooks.json`. `AGENT_TRACE_DIR` still overrides it. Earlier versions wrote what `~/.cursor/hooks.json` recorded to `~/.cursor/.agent-traces`, and a shell command run in a subdirectory to that subdirectory's `.agent-traces`. Read those with `AGENT_TRACE_DIR=~/.cursor/.agent-traces agent-strace list`.
+
+The app runs `~/.cursor/hooks.json` and, in a trusted workspace, `.cursor/hooks.json` side by side, without merging identical entries, so with agent-strace hooks in both, every hook fires twice. When every agent-strace hook in the project file is also in the user file, the project copy does nothing and the session is recorded once. When the project file has hooks of its own, such as the user file without `--redact` and the project file with it, both copies record: the project copy in the workspace, the user copy in `~/.cursor/.agent-traces`. agent-strace compares the two files only when it reads the user file the way the app does: plain JSON without comments, passing the app's checks, with matchers made only of letters, digits, spaces and `_ | . * ^ $ : / -`. Otherwise both copies record. To be sure of one copy, keep the agent-strace hooks in one file.
+
+This was checked against the hook runtime in Cursor 3.15.6, not against a signed-in session.
+
+#### Grok Build terminal UI
+
+The `grok` terminal UI skips the hooks `setup --cli cursor` writes unless you set `cursor_hook_entries = true` under `[features]` in `~/.grok/config.toml` (or `GROK_CURSOR_HOOK_ENTRIES=1`). Even then it skips `afterShellExecution` and `afterFileEdit`, so the trace gets shell commands but no command output or file edits.
+
+`grok` runs Claude Code hooks by default, so record its sessions with those: add the hooks `agent-strace setup --cli claude` prints to `~/.claude/settings.json`. Sessions are recorded as `claude-code`, with Grok's tool names such as `run_terminal_command` and `search_replace`. An interactive session runs your hooks only after you trust the folder; `grok -p` runs them without that. Project hooks, such as `.claude/settings.json`, always need `/hooks-trust` or `--trust`, and never load when `grok` starts in your home directory, `/tmp`, or a filesystem root ([hooks](https://docs.grok.com/build/features/hooks)).
+
+#### Recording one session twice
+
+The Grok Build desktop app also runs Claude Code hooks from `.claude/settings.local.json`, `.claude/settings.json` and `~/.claude/settings.json`, by default ([third-party hooks](https://docs.grok.com/build/agents-window/reference/third-party-hooks)). It runs both hook sets, so with `setup --cli cursor` and `setup --cli claude` hooks installed, each app session is recorded twice, as `cursor-agent` and as `claude-code`. `setup --cli cursor`, `setup --cli claude` (also with `--verify`) and `setup --cli all` warn when they find both.
+
+To keep one copy, turn off Settings > Agents > Third-Party Imports > Include Third-Party Plugins, Skills, and Other Configs in the app. This also turns off its other Claude imports, such as skills and plugins. The `grok` terminal UI records once, as `claude-code`, unless you turn on `cursor_hook_entries`. Claude Code does not read `.cursor/hooks.json`, so its own sessions are recorded once either way.
+
+This section was checked against `grok` 2.0.21 (`grok inspect`, its bundled hooks guide, and simulated hook payloads) and the hook loader in Cursor 3.15.6, not against a signed-in session.
 
 ### GitHub Copilot CLI hooks
 
@@ -394,6 +534,7 @@ agent-strace setup --cli opencode
 The plugin:
 
 - Sends each session's prompts, tool calls, tool results, failed tools and final reply to `agent-strace hook --provider opencode`. Traces go to `.agent-traces/` in the session's directory and are labelled `opencode`.
+- Sends each model step's model, token counts and the cost OpenCode recorded, so `cost`, `review` and the evidence packet can price the session instead of reporting the cost as not captured. See [model steps](capture-matrix.md#opencode).
 - Records each run (the agent's work on one prompt, or on a background subagent's result) as a session start and end pair. An OpenCode session never ends, so this is what lets `health` tell a finished session from a running one. The next run resumes the same trace.
 - Records a subagent's child session on its own and links it to the parent session, so `tree` and `replay --expand-subagents` show it under the parent.
 - Adds the `/trace-review` command and an `agent_trace_review` tool, which run `agent-strace review` on the current branch before a pull request.
@@ -423,7 +564,7 @@ agent-strace import ~/.claude/projects/<project>/<session-id>.jsonl
 
 ## Option 2: MCP proxy (any MCP client)
 
-Wraps any MCP server. Works with Cursor, Windsurf, or any MCP client that uses stdio transport.
+Wraps any MCP server. Works with Cursor (now Grok Build), Windsurf, or any MCP client that uses stdio transport.
 
 ```bash
 # Wrap any MCP server
@@ -487,7 +628,7 @@ Long-lived MCP servers may keep `meta.json` counters stale while Copilot Desktop
 
 ### Cursor
 
-Edit `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (per-project):
+Edit `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (per-project). The Grok Build terminal UI also reads `.cursor/mcp.json`.
 
 ```json
 {
@@ -589,6 +730,6 @@ cd your-sensitive-repo
 agent-strace setup
 ```
 
-Secret redaction is enabled by default for all capture paths. It redacts API keys, tokens, credentials, private keys, basic-auth URLs, and connection strings before they hit disk. Detected patterns include OpenAI (`sk-*`, `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`), GitHub (`ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*`), AWS (`AKIA*` and AWS credential key names), Anthropic (`sk-ant-*`), Slack (`xox*`), Stripe (`sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*`, `sk_org_*`, `whsec_*`), Google API keys (`AIza*`), GitLab (`glpat-*`, `glptt-*`, `gldt-*`, `glrt-*`, `glcbt-*` and the other token prefixes GitLab documents), npm (`npm_*`), Hugging Face (`hf_*`), JWTs, Bearer tokens, and any value under keys like `password`, `secret`, `token`, `api_key`, or `authorization`.
+Secret redaction is enabled by default for all capture paths. It redacts API keys, tokens, credentials, private keys, basic-auth URLs, and connection strings before they hit disk. Detected patterns include OpenAI (`sk-*`, `sk-proj-*`, `sk-svcacct-*`, `sk-admin-*`, `sk-None-*`), GitHub (`ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`, `github_pat_*`), AWS (`AKIA*`, `ASIA*` and AWS credential key names), Anthropic (`sk-ant-*`), Slack (`xoxb-*`, `xoxp-*`, `xoxa-*`, `xoxr-*`, `xoxs-*`, `xapp-*`, `xwfp-*`, `xoxe.xapp-*`, `xoxe-*`), Stripe (`sk_live_*`, `sk_test_*`, `rk_live_*`, `rk_test_*`, `sk_org_*`, `whsec_*`), Google API keys (`AIza*`), GitLab (`glpat-*`, `glptt-*`, `gldt-*`, `glrt-*`, `glcbt-*` and the other token prefixes GitLab documents), npm (`npm_*`), Hugging Face (`hf_*`), PyPI (`pypi-*`), HashiCorp Vault (`hvs.*`, `hvb.*`, `hvr.*`), Docker Hub (`dckr_pat_*`, `dckr_oat_*`), SendGrid (`SG.*.*`), JWTs, Bearer tokens, and any value under keys like `password`, `secret`, `token`, `api_key`, or `authorization`.
 
 See [security.md](security.md) for the full security guide.

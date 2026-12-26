@@ -47,6 +47,7 @@ from .reviewability import (
     Threshold,
     _scope_paths,
     _with_external,
+    _with_tickets,
     build_report,
 )
 from .store import TraceStore, validate_stored_id
@@ -982,6 +983,8 @@ def report_from_note(
             detail,
             facts,
         )
+        if item["name"] == "rationale":
+            finding = _with_tickets(finding, (), external)
         if item["name"] == "evidence":
             finding = _with_external(finding, external)
         if item["name"] == "validation" and ci is not None:
@@ -1176,7 +1179,7 @@ def add_note_arguments(parser: argparse.ArgumentParser, *, publish: bool) -> Non
         parser.add_argument(
             "--publish-note", dest="publish_note", action="store_true",
             help=f"write the findings to a git note on HEAD in {NOTES_REF} "
-                 "(needs a session named or matched by branch)",
+                 "(needs a session named, or matched by branch and that wrote the PR's files)",
         )
     parser.add_argument(
         "--from-note", dest="from_note", action="store_true",

@@ -15,9 +15,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO
 
-from .event_data import object_field, require_object_event_data, str_field
+from .capture_config import CaptureConfigChange, capture_config_changes
+from .event_data import edited_paths, object_field, require_object_event_data, str_field
 from .inert import inert
 from .models import EventType, TraceEvent
+from .own_scripts import OwnScriptRun, own_script_runs
 from .sensitive_paths import (  # noqa: F401  re-exported for callers and tests
     SENSITIVE_PATTERNS,
     _glob_match,
@@ -100,6 +102,10 @@ class AuditReport:
     total_tool_calls: int
     entries: list[AuditEntry]
     policy_loaded: bool
+    # Files the session wrote and later ran. Not a policy violation.
+    executed_own_scripts: list[OwnScriptRun] = field(default_factory=list)
+    # Changes to the files that control capture. Not a policy violation.
+    capture_config_changed: list[CaptureConfigChange] = field(default_factory=list)
 
     @property
     def allowed(self) -> list[AuditEntry]:
@@ -138,21 +144,113 @@ def _cmd_matches(cmd: str, patterns: list[str]) -> bool:
     return False
 
 
-_URL_RE = re.compile(r"https?://([^/\s]+)")
+# One piece of a shell word: single-quoted, double-quoted, escaped or plain text.
+# Then what separates words, and a quote or backslash that has no partner.
+_SHELL_PIECE_RE = re.compile(
+    r"""'([^']*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|\\(.)|([^\s;|&<>()'"\\]+)|([\s;|&<>()]+)|(.)""",
+    re.DOTALL | re.ASCII,
+)
+# Syntax that _shell_words does not follow, with comments and "$(...)".
+_SHELL_UNFOLLOWED_RE = re.compile(r"`|\$[{'\"]|<<")
+
+# curl accepts one to three slashes, and the scheme in any case. The second part
+# leaves out "sed 's/http:/https:/g'", which has no URL.
+_URL_START_RE = re.compile(r"https?://{1,2}|(?<![/|#])https?:/", re.ASCII | re.IGNORECASE)
+_RAW_HOST_RE = re.compile(r"[^/\s]*", re.ASCII)
+_AUTHORITY_RE = re.compile(r"[^/?#\s]*", re.ASCII)
+_UNQUOTED_RE = re.compile(r"[^;|&<>()]*")
+# Text the shell or curl can still turn into something else.
+_UNRESOLVED_RE = re.compile(r"""["'`\\${}*?]""")
+_HOST_PORT_RE = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[^\[\]:]+)(?::[0-9]*)?")
+
+
+def _shell_words(command: str) -> list[str]:
+    """Split ``command`` into words and remove the quotes, as a shell does.
+
+    Return the command itself as the only word if it holds syntax that this
+    function does not follow. Its quotes then stay in the text.
+    """
+    if _SHELL_UNFOLLOWED_RE.search(command):
+        return [command]
+    words: list[str] = []
+    word: list[str] = []
+    for piece in _SHELL_PIECE_RE.finditer(command):
+        single, double, escaped, plain, separator, unclosed = piece.groups()
+        comment = plain and plain.startswith("#") and not word
+        if unclosed or comment or (double and "$(" in double):
+            return [command]
+        if separator:
+            words.append("".join(word))
+            word = []
+        elif double is not None:
+            word.append(re.sub(r"\\(?:\n|([\"\\$`]))", r"\1", double))
+        elif escaped != "\n":  # A backslash before a line break joins the lines.
+            word.append(single or escaped or plain or "")
+    words.append("".join(word))
+    return words
+
+
+def _has_glob(raw: str) -> bool:
+    """Return whether the shell can replace this text of a URL with a file name.
+
+    Any bracket counts, also around an IPv6 address: unquoted, ``[::1]`` matches
+    a file named ``1``. The marker of a redacted password counts too: the
+    password may have held a glob.
+    """
+    return "*" in raw or "?" in raw or "[" in raw
+
+
+def _authority_host(authority: str) -> str | None:
+    """Return the host of ``user:password@host:port``, or None if it is not certain."""
+    if _UNRESOLVED_RE.search(authority):
+        return None
+    match = _HOST_PORT_RE.fullmatch(authority.rpartition("@")[2])
+    return match.group(1) if match else None
 
 
 def _extract_urls(text: str) -> list[str]:
-    # Strip port from host (e.g. "localhost:8080" → "localhost")
-    return [host.split(":")[0] for host in _URL_RE.findall(text)]
+    """Return the host of each http or https URL in a shell command, without a port.
+
+    A URL whose host is not certain gives its raw text without the password, which
+    no allow rule matches by accident. A shell operator ends a URL, but not inside quotes. If
+    that makes a difference, both hosts are returned and both must be allowed.
+    """
+    hosts: list[str] = []
+    for word in _shell_words(text):
+        for start in _URL_START_RE.finditer(word):
+            raw = _RAW_HOST_RE.match(word, start.end()).group()
+            if not raw:
+                continue
+            glob = _has_glob(raw)
+            user, at, host = raw.rpartition("@")
+            if ":" in user and user != "[REDACTED:basic-auth]":
+                # "*" keeps a password with a glob apart from one without.
+                raw = user.partition(":")[0] + ":" + "*" * glob + at + host
+            if glob:
+                hosts.append(raw)
+                continue
+            quoted = _AUTHORITY_RE.match(word, start.end()).group()
+            unquoted = _UNQUOTED_RE.match(quoted).group()
+            hosts.append(_authority_host(unquoted) or raw)
+            rest = quoted[len(unquoted):]
+            if rest and (start.start() == 0 or re.search(r"[@.]", rest) or _UNRESOLVED_RE.search(rest)):
+                hosts.append(_authority_host(quoted) or raw)
+    return hosts
+
+
+def _host_matches(host: str, allowed: str) -> bool:
+    if allowed == "*":
+        return True
+    if _authority_host(host) == host and not _has_glob(host):
+        return host == allowed or fnmatch.fnmatch(host, allowed)
+    # Raw text of an uncertain host: no pattern matches it, and a glob never passes.
+    return host == allowed and not _has_glob(host)
 
 
 def _url_allowed(host: str, policy: Policy) -> bool:
     if not policy.network_deny_all:
         return True
-    return any(
-        fnmatch.fnmatch(host, allowed) or host == allowed
-        for allowed in policy.network_allow
-    )
+    return any(_host_matches(host, allowed) for allowed in policy.network_allow)
 
 
 # ---------------------------------------------------------------------------
@@ -198,9 +296,9 @@ def _audit_event(
             ))
 
     # --- File write / edit ---
-    elif tool_name in ("write", "edit", "create"):
-        path = str(args.get("file_path") or args.get("path") or "")
-        if path:
+    # An edit that names no file falls through to the generic entry.
+    elif paths := edited_paths(event):
+        for path in paths:
             sensitive = _is_sensitive(path)
             if policy and (policy.file_write_allow or policy.file_write_deny):
                 if _glob_match(path, policy.file_write_deny):
@@ -284,7 +382,9 @@ def _audit_event(
 # Public API
 # ---------------------------------------------------------------------------
 
-# audit_session reads the data of every event of these types.
+# The policy check reads the data of every event of these types. own_script_runs
+# and capture_config_changes read other types too, but skip data that is not an
+# object.
 AUDIT_DATA_EVENT_TYPES = frozenset({EventType.TOOL_CALL})
 
 
@@ -312,6 +412,8 @@ def audit_session(
         total_tool_calls=tool_call_count,
         entries=entries,
         policy_loaded=policy is not None,
+        executed_own_scripts=own_script_runs(events),
+        capture_config_changed=capture_config_changes(events),
     )
 
 
@@ -359,7 +461,23 @@ def format_audit(report: AuditReport, out: TextIO = sys.stdout) -> None:
             w(f"  {inert(e.action)}  (event #{e.event_index})\n")
         w("\n")
 
-    if not report.denied and not report.sensitive_accesses:
+    if report.capture_config_changed:
+        w(f"⚙️  Changed files that control capture ({len(report.capture_config_changed)}):\n")
+        for change in report.capture_config_changed:
+            w(f"  {inert(change.path)}  "
+              f"(event #{change.event_index + 1} {inert(change.event_id)})\n")
+        w("\n")
+
+    if report.executed_own_scripts:
+        w(f"📜 Ran a script this session wrote ({len(report.executed_own_scripts)}):\n")
+        for run in report.executed_own_scripts:
+            changed = ", changed in between" if run.changed else ""
+            w(f"  {inert(run.path)}  "
+              f"(written in event #{run.written_index + 1} {inert(run.written_event_id)}, "
+              f"run in event #{run.run_index + 1} {inert(run.run_event_id)}{changed})\n")
+        w("\n")
+
+    if not (report.denied or report.sensitive_accesses or report.capture_config_changed):
         w("No violations found.\n\n")
 
 

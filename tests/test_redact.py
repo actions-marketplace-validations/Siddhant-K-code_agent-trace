@@ -12,14 +12,21 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from agent_trace import redact as redact_module
 from agent_trace.redact import (
     SECRET_PATTERNS,
+    SENSITIVE_KEYS,
     _contains_secret,
     redact_data,
     redact_data_with_status,
     redact_value,
     redaction_marker,
 )
+
+try:  # Python 3.11+
+    from re import _parser as sre_parse
+except ImportError:  # Python 3.10
+    import sre_parse
 
 KEY_MARKER = redaction_marker("private-key")
 SUFFIX = "." * 3 + " (truncated)"
@@ -41,6 +48,14 @@ class TestRedactValue(unittest.TestCase):
     def test_aws_key(self):
         result = redact_value("AKIAIOSFODNN7EXAMPLE")
         self.assertEqual(result, redaction_marker("aws-access-key"))
+
+    def test_aws_temporary_key(self):
+        temp_key = "AS" + "IA" + "IOSFODNN7EXAMPLE"
+        self.assertEqual(redact_value(temp_key), redaction_marker("aws-access-key"))
+        self.assertEqual(
+            redact_value("AWS_ACCESS_KEY_ID=" + temp_key),
+            "AWS_ACCESS_KEY_ID=" + redaction_marker("aws-access-key"),
+        )
 
     def test_bearer_token(self):
         result = redact_value("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test")
@@ -64,6 +79,31 @@ class TestRedactValue(unittest.TestCase):
         result = redact_value("xoxb-fake-test-token-value")
         self.assertEqual(result, redaction_marker("slack-token"))
 
+    def test_slack_app_and_rotating_tokens(self):
+        marker = redaction_marker("slack-token")
+        cases = {
+            "app-level": SLACK_APP_TOKEN,
+            "workflow": SLACK_WORKFLOW_TOKEN,
+            "rotating app-level": "xoxe" + ".xapp-1-" + "Ab12" * 10,
+            "refresh": SLACK_REFRESH_TOKEN,
+            # sk-, key- and token- would match inside this body.
+            "generic prefix in the body": SLACK_WORKFLOW_TOKEN + "-key-" + "A1b2" * 5,
+        }
+        for name, token in cases.items():
+            with self.subTest(name):
+                self.assertEqual(redact_value("TOKEN=" + token + "."), "TOKEN=" + marker + ".")
+                self.assertEqual(redact_value("Bearer " + token), "Bearer " + marker)
+                self.assertEqual(redact_data({"output": [token]}), {"output": [marker]})
+
+    def test_names_with_a_slack_prefix_are_kept(self):
+        for text in (
+            "xapp" + "-frame-python-configuration-file",
+            "xapp" + "-1-6c8f9d7b5-x2x4q",
+            "the prefixes are xapp-, xwfp-, xoxe.xapp- and xoxe-.",
+        ):
+            with self.subTest(text):
+                self.assertEqual(redact_value(text), text)
+
     def test_private_key(self):
         key = "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----"
         result = redact_value(key)
@@ -72,6 +112,18 @@ class TestRedactValue(unittest.TestCase):
     def test_basic_auth_url(self):
         result = redact_value("https://alice:secret@example.com/path")
         self.assertEqual(result, f"https://{redaction_marker('basic-auth')}@example.com/path")
+
+    def test_url_password_without_user_name(self):
+        marker = redaction_marker("basic-auth")
+        for scheme in ("rediss", "valkey", "amqps", "https"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(
+                    redact_value(f"{scheme}://:hunter2@example.com:6380/0"),
+                    f"{scheme}://{marker}@example.com:6380/0",
+                )
+        for url in ("http://:8080/a@b", "https://example.com:8080/", "ssh://git@example.com/x"):
+            with self.subTest(url=url):
+                self.assertEqual(redact_value(url), url)
 
     def test_safe_string_unchanged(self):
         result = redact_value("hello world")
@@ -85,6 +137,158 @@ class TestRedactValue(unittest.TestCase):
         result = redact_value("Authorization: Bearer sk-abc123def456ghi789jkl012mno345pqr678")
         self.assertIn("[REDACTED:", result)
         self.assertNotIn("sk-abc", result)
+
+
+class TestUrlParameters(unittest.TestCase):
+    MARKER = redaction_marker("sensitive")
+
+    def test_sensitive_parameters(self):
+        for text in (
+            "https://api.example.com/v1?api_key={}",
+            "https://api.example.com/v1?user=ann&access_token={}&page=2",
+            "https://example.com/callback#access_token={}&token_type=bearer",
+            "curl 'https://example.com/?token={}' | jq .",
+            '{{"url": "https://example.com/?a=1\\u0026token={}\\u0026b=2"}}',
+            '<a href="https://example.com/?a=1&amp;token={}&amp;b=2">',
+            "postgresql://db/app?user=me&password={}",
+            "jdbc:postgresql://db/app?user=me&password={}&ssl=true",
+            "jdbc:sqlserver://db:1433;user=sa;Password={};encrypt=true",
+            "rediss://db:6379/0?password={}",
+            # After a parameter that is not sensitive.
+            "https://app.example/cb?x=1#access_token={}",
+            "https://example.com/login?next=https://o.example/?token={}",
+            "https://example.com/p?a=1;password={}",
+            "https://a.example/?token={0} https://b.example/?a=1&Client-Secret={0}",
+        ):
+            with self.subTest(text=text):
+                secret = text.format("hunter2")
+                self.assertEqual(redact_value(secret), text.format(self.MARKER))
+                self.assertTrue(_contains_secret(secret))
+                self.assertFalse(_contains_secret(text.format(self.MARKER)))
+
+    def test_the_whole_value_is_redacted(self):
+        self.assertEqual(
+            redact_value("https://example.com/?password=a;b#c=d%26)&e=f"),
+            f"https://example.com/?password={self.MARKER}&e=f",
+        )
+
+    def test_value_in_braces(self):
+        url = "jdbc:sqlserver://h;user=sa;password={};encrypt=true"
+        for value in ("{ab;cd}", "{my pass}", "{a}};b}", "{a{;b}", "{ab={cd;ef}", "{it's \"x\"}", "{" + "a" * 128 + "}", "{" + "}}" * 8 + "}"):
+            with self.subTest(value=value):
+                self.assertEqual(redact_value(url.format(value)), url.format(self.MARKER))
+        # Without the last brace it is a value like any other.
+        self.assertEqual(redact_value(url.format("{ab")), url.format(self.MARKER))
+        self.assertEqual(
+            redact_value("jdbc:sqlserver://h;app={my app};password=x y"),
+            f"jdbc:sqlserver://h;app={{my app}};password={self.MARKER} y",
+        )
+
+    def test_longest_value_in_braces(self):
+        # Its first "}" is 1161 characters after its "{". The space right
+        # after the "{" ends the plain URL characters as early as it can.
+        chunk = "x;" * 64
+        value = "{ " + chunk[1:] + ("{" + chunk) * 8 + "}"
+        url = "jdbc:sqlserver://h;user=sa;password={};encrypt=true"
+        self.assertEqual(value.index("}"), 1161)
+        self.assertEqual(redact_value(url.format(value)), url.format(self.MARKER))
+
+    def test_a_token_with_its_own_pattern_keeps_its_marker(self):
+        token = "ghp" + "_" + "A" * 36
+        self.assertEqual(
+            redact_value(f"https://example.com/?token={token}&a=1"),
+            f"https://example.com/?token={redaction_marker('github-token')}&a=1",
+        )
+        # Only a part of this one matches a pattern.
+        self.assertEqual(
+            redact_value("https://example.com/?token=XY" + "a1" * 20 + "ZZ"),
+            f"https://example.com/?token={self.MARKER}",
+        )
+
+    def test_other_text_is_kept(self):
+        for text in (
+            "https://example.com/?page_token=abc&tokens=3&secretary=ann",
+            "https://example.com/?token=&password",
+            "https://example.com/token=abc/password",
+            "https://example.com/?q=password",
+            "https://example.com/ ?token=abc",
+            "find?token=abc",
+            "jdbc:sqlserver://db:1433;user=sa;encrypt=true",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(redact_value(text), text)
+                self.assertFalse(_contains_secret(text))
+
+
+class TestHeaderOptions(unittest.TestCase):
+    MARKER = redaction_marker("sensitive")
+
+    def assert_redacted(self, command, value):
+        redacted = redact_value(command)
+        self.assertEqual(redacted, command.replace(value, self.MARKER))
+        self.assertTrue(_contains_secret(command))
+        self.assertFalse(_contains_secret(redacted))
+
+    def test_sensitive_headers(self):
+        for command in (
+            'curl -H "x-api-key: hunter2" https://a.example',
+            "curl -H 'X-API-Key: hunter2' https://a.example",
+            'curl -H "x-api-key:hunter2" https://a.example',
+            'curl -H"x-api-key: hunter2" https://a.example',
+            'curl -sSH "x-api-key: hunter2" https://a.example',
+            "curl -H x-api-key:hunter2 https://a.example",
+            'curl --header "x-api-key: hunter2" https://a.example',
+            "wget --header='x-api-key: hunter2' https://a.example",
+            'curl -H "Accept: */*" -H "x-api-key: hunter2" https://a.example',
+            "sh -c 'curl -H x-api-key:hunter2'",
+            'sh -c "curl -H \\"x-api-key: hunter2\\" https://a.example"',
+            '{"cmd": "sh -c \\"curl -H \\\\\\"x-api-key: hunter2\\\\\\" u\\""}',
+            # Cut before the last quote, or at the end of a line.
+            'curl -H "x-api-key: hunter2',
+            'curl -H "x-api-key: hunter2\nnext line',
+            "curl -H x-api-key:hunter2 \\\n  https://a.example",
+        ):
+            with self.subTest(command=command):
+                self.assert_redacted(command, "hunter2")
+
+    def test_the_whole_value_is_redacted(self):
+        for value in ("Basic dXNlcjpwYXNz", "my key", "it's", 'a\\"b', "a$b", "$A$B", "x $KEY y"):
+            with self.subTest(value=value):
+                self.assert_redacted(f'curl -H "Authorization: {value}" u', value)
+
+    def test_each_header_is_redacted(self):
+        self.assertEqual(
+            redact_value("curl -H 'token: a1' -H 'Accept: b2' -H 'secret: c3'"),
+            f"curl -H 'token: {self.MARKER}' -H 'Accept: b2' -H 'secret: {self.MARKER}'",
+        )
+
+    def test_a_token_with_its_own_pattern_keeps_its_marker(self):
+        token = "ghp" + "_" + "A" * 36
+        for header, want in (
+            (f"Authorization: token {token}", f"Authorization: token {redaction_marker('github-token')}"),
+            ("Authorization: Bearer abc.def", f"Authorization: {redaction_marker('bearer-token')}"),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(redact_value(f'curl -H "{header}" u'), f'curl -H "{want}" u')
+
+    def test_other_text_is_kept(self):
+        for text in (
+            'curl -H "x-api-key: $API_KEY" https://a.example',
+            'curl -H "Authorization: Bearer ${TOKEN}" https://a.example',
+            'curl -H "x-api-key: $env:API_KEY" https://a.example',
+            "curl -H 'x-api-key: '\"$API_KEY\"",
+            'curl -H "Content-Type: application/json" https://a.example',
+            'curl -H "x-api-key-id: 12" https://a.example',
+            'curl -H "x-api-key;" https://a.example',
+            'curl -H "x-api-key:" https://a.example',
+            "The x-api-key: header holds the key.",
+            "docker -H tcp://10.0.0.1:2375 ps",
+            "grep -H password: config.yml",
+            "x-H token:abc",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(redact_value(text), text)
+                self.assertFalse(_contains_secret(text))
 
 
 class TestRedactData(unittest.TestCase):
@@ -159,6 +363,41 @@ class TestRedactData(unittest.TestCase):
         result = redact_data(data)
         self.assertEqual(result["AWS_SECRET_ACCESS_KEY"], redaction_marker("sensitive"))
         self.assertEqual(result["AWS_SESSION_TOKEN"], redaction_marker("sensitive"))
+
+    def test_camel_case_key_names(self):
+        for key in (
+            "clientSecret", "ClientSecret", "accessToken", "refreshToken",
+            "authToken", "apiKey", "privateKey", "connectionString",
+            "databaseUrl", "awsSecretAccessKey", "CLIENT-SECRET",
+        ):
+            with self.subTest(key=key):
+                result = redact_data({"input": {key: "hunter2"}})
+                self.assertEqual(result["input"][key], redaction_marker("sensitive"))
+
+    def test_aws_credentials_answer(self):
+        data = {
+            "Expiration": "2026-12-24T12:00:00Z",
+            "accessKeyId": "x", "secretAccessKey": "y", "sessionToken": "z",
+            "secret_access_key": "y", "SessionToken": "z",
+        }
+        result = redact_data(data)
+        self.assertEqual(result.pop("Expiration"), "2026-12-24T12:00:00Z")
+        self.assertEqual(set(result.values()), {redaction_marker("sensitive")})
+
+    def test_api_key_header_and_passphrase(self):
+        for key in ("x-api-key", "X-Api-Key", "X-API-KEY", "passphrase", "Passphrase"):
+            with self.subTest(key=key):
+                result = redact_data({"headers": {key: "hunter2", "Accept": "*/*"}})
+                self.assertEqual(
+                    result["headers"], {key: redaction_marker("sensitive"), "Accept": "*/*"}
+                )
+
+    def test_similar_key_names_are_kept(self):
+        data = {
+            "maxTokens": "4096", "token_count": "12", "tokenType": "bearer",
+            "secretary": "Ann", "keyId": "7", "x-api-key-id": "7", "sessionId": "abc",
+        }
+        self.assertEqual(redact_data(data), data)
 
     def test_tool_call_with_secrets(self):
         """Simulate a real tool call event data with secrets."""
@@ -415,6 +654,16 @@ class TestKeyTail(unittest.TestCase):
                 text = "$ x" + brk + self.tail().replace("\n", brk) + brk + "$ next"
                 self.assertEqual(redact_value(text), "$ x" + brk + KEY_MARKER + brk + "$ next")
 
+    def test_runs_of_blank_lines_in_a_tail(self):
+        # A run of empty lines is skipped in one step, with the same result.
+        first, *rest = self.tail().split("\n")
+        for gap in (2, 3, 100, 5_000):
+            body = first + "\n" * gap + "\n".join(rest)
+            for above in ("$ x", "$ x\r", ""):
+                with self.subTest(gap=gap, above=above):
+                    text = above + "\n" * gap + body
+                    self.assertEqual(redact_value(text), above + "\n" * gap + KEY_MARKER)
+
     def test_tail_in_json_text(self):
         once = json.dumps({"stdout": self.tail()})
         self.assertEqual(redact_value(once), '{"stdout": "' + KEY_MARKER + '"}')
@@ -489,6 +738,9 @@ GOOGLE_KEY = "AI" + "za" + "Sy" + "B-_c" * 8 + "Q"
 GITLAB_BODY = "Ab_-" * 7
 NPM_KEY = "npm" + "_" + "A1b2" * 9
 HF_KEY = "hf" + "_" + "A1b2" * 8
+SLACK_APP_TOKEN = "xapp" + "-1-A0123456789-1234567890123-" + "a1b2" * 16
+SLACK_WORKFLOW_TOKEN = "xwfp" + "-1-" + "Ab12" * 10
+SLACK_REFRESH_TOKEN = "xoxe" + "-1-" + "Ab12" * 30
 
 
 class TestProviderKeys(unittest.TestCase):
@@ -639,6 +891,7 @@ class TestProviderKeys(unittest.TestCase):
             "Llama-2-7b-" + HF_KEY,
             "x-" + NPM_KEY,
             "-" + GOOGLE_KEY,
+            "x-" + SLACK_WORKFLOW_TOKEN,
             "x-risk_" + "live_" + STRIPE_BODY,
             "x-disk_" + "test_" + STRIPE_BODY,
             "risk-admin-panel-configuration-file",
@@ -651,10 +904,41 @@ class TestProviderKeys(unittest.TestCase):
         self.assert_redacted("//registry.npmjs.org/:_authToken=" + NPM_KEY,
                              "//registry.npmjs.org/:_authToken=" + redaction_marker("npm-token"))
 
+    def test_docker_token(self):
+        marker = redaction_marker("docker-token")
+        pat = "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz"
+        oat = "dckr" + "_oat_" + "A1b2" * 8
+        self.assert_redacted("docker login -u me -p " + pat, "docker login -u me -p " + marker)
+        self.assert_redacted("DOCKER_TOKEN=" + oat, "DOCKER_TOKEN=" + marker)
+        self.assert_redacted("-" + pat, "-" + marker)
+
     def test_huggingface_token(self):
         marker = redaction_marker("huggingface-token")
         self.assert_redacted("HF_TOKEN=" + HF_KEY, "HF_TOKEN=" + marker)
         self.assert_redacted("Bearer " + HF_KEY, "Bearer " + marker)
+
+    def test_vault_token(self):
+        marker = redaction_marker("vault-token")
+        for prefix, reps in (("s.", 16), ("b.", 24), ("r.", 4)):
+            with self.subTest(prefix):
+                token = "hv" + prefix + "A1b2_-" * reps
+                self.assert_redacted("VAULT_TOKEN=" + token, "VAULT_TOKEN=" + marker)
+
+    def test_pypi_token(self):
+        marker = redaction_marker("pypi-token")
+        for header in ("AgEIcHlwaS5vcmc", "AgENdGVzdC5weXBpLm9yZw"):
+            token = "pypi" + "-" + header + "A1b2_-" * 15
+            with self.subTest(header):
+                self.assert_redacted("TWINE_PASSWORD=" + token, "TWINE_PASSWORD=" + marker)
+        self.assert_redacted("pypi" + "-AgE" + "A1b2_" * 10, marker)
+        self.assert_redacted("-pypi" + "-AgE" + "A1b2_" * 10, "-" + marker)
+
+    def test_sendgrid_key(self):
+        marker = redaction_marker("sendgrid-key")
+        # Construct test token in pieces to avoid triggering secret scanners.
+        token = "SG" + "." + "A1b2_-C3d4_-E5f6_-G7h8" + "." + "aB1_-" * 8 + "xyz"
+        self.assert_redacted("SENDGRID_API_KEY=" + token, "SENDGRID_API_KEY=" + marker)
+        self.assert_redacted("Bearer " + token, "Bearer " + marker)
 
     def test_prefix_inside_a_longer_identifier_is_kept(self):
         cases = (
@@ -666,7 +950,18 @@ class TestProviderKeys(unittest.TestCase):
             "x" + GOOGLE_KEY,
             "x" + "gl" + "pat-" + "Ab_-" * 5,
             "x" + NPM_KEY,
+            "x" + "dckr" + "_pat_" + "A1b2_-" * 4 + "xyz",
+            "x" + "dckr" + "_oat_" + "A1b2" * 8,
             "a" + HF_KEY,
+            "a" + "AS" + "IA" + "IOSFODNN7EXAMPLE",
+            "a" + "hv" + "s." + "A1b2_-" * 16,
+            "a" + SLACK_WORKFLOW_TOKEN,
+            "a" + "xapp" + "-1-" + "Ab12" * 10,
+            "a" + SLACK_REFRESH_TOKEN,
+            "xpypi" + "-AgE" + "A1b2_" * 10,
+            "pypi-release-notes",
+            "a" + "SG" + "." + "A1b2_-C3d4_-E5f6_-G7h8" + "." + "aB1_-" * 8 + "xyz",
+            "x-" + "SG" + "." + "A1b2_-C3d4_-E5f6_-G7h8" + "." + "aB1_-" * 8 + "xyz",
         )
         for text in cases:
             with self.subTest(text):
@@ -682,7 +977,20 @@ class TestProviderKeys(unittest.TestCase):
             "gitlab 19": "gl" + "pat-" + "Ab_-" * 4 + "Q23",
             "npm 35": NPM_KEY[:-1],
             "npm 37": NPM_KEY + "Z",
+            "docker pat 26": "dckr" + "_pat_" + "A1b2_-" * 4 + "xy",
+            "docker pat 28": "dckr" + "_pat_" + "A1b2_-" * 4 + "xyzZ",
+            "docker oat 31": "dckr" + "_oat_" + "A1b2" * 7 + "A1b",
+            "docker oat 33": "dckr" + "_oat_" + "A1b2" * 8 + "Z",
             "huggingface 29": HF_KEY[:-3],
+            "aws temp 15": "AS" + "IA" + "IOSFODNN7EXAMPL",
+            "vault 23": "hv" + "s." + "A1b2" * 5 + "Q23",
+            "slack app-level 19": "xapp" + "-1-" + "Ab12" * 4 + "Q23",
+            "slack workflow 19": "xwfp" + "-" + "Ab12" * 4 + "Q23",
+            "slack refresh 19": "xoxe" + "-1-" + "Ab12" * 4 + "Q23",
+            "pypi 49": "pypi" + "-AgE" + "A1b2_" * 9 + "A1b2",
+            "sendgrid short id": "SG" + "." + "A" * 21 + "." + "B" * 43,
+            "sendgrid short secret": "SG" + "." + "A" * 22 + "." + "B" * 42,
+            "sendgrid extra char": "SG" + "." + "A" * 22 + "." + "B" * 44,
         }
         for name, text in cases.items():
             with self.subTest(name):
@@ -694,6 +1002,7 @@ class TestProviderKeys(unittest.TestCase):
         cases = {
             "google-api-key": "AI" + "za" + "Sy" + "key-" + "A1b2" * 7 + "Q",
             "gitlab-token": "gl" + "pat-" + "sk-" + "A1b2" * 6,
+            "pypi-token": "pypi" + "-AgE" + "key-" + "A1b2" * 15,
         }
         for kind, token in cases.items():
             with self.subTest(kind):
@@ -731,7 +1040,7 @@ ANY_KEY_LABEL = re.compile(
     r"(?=-----(?:BEGIN|END) (PGP PRIVATE KEY BLOCK|(?:[A-Z0-9]+ ){0,8}PRIVATE KEY)-----)"
 )
 MAIN_JWT = re.compile(r"eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}")
-MAIN_BASIC_AUTH = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@")
+MAIN_BASIC_AUTH = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]*:[^/\s@]+)@")
 MAIN_TOKENS = {
     "anthropic-key": [r"sk-ant-[a-zA-Z0-9\-]{20,}"],
     "openai-key": [r"sk-[a-zA-Z0-9]{20,}"],
@@ -958,6 +1267,11 @@ class TestPatternCost(unittest.TestCase):
             "short npm tokens": ("npm" + "_" + "a" * 35 + "_") * (n // 40),
             "xhf_ words": ("xhf" + "_" + "a" * 29) * (n // 33),
             "hf_ run": ("hf" + "_") * (n // 3),
+            "ASIA run": ("AS" + "IA") * (n // 4),
+            "vault run": ("hv" + "s.") * (n // 4),
+            "pypi- run": ("pypi" + "-") * (n // 5),
+            "sendgrid run": ("SG" + ".") * (n // 3),
+            "short sendgrid keys": ("SG" + "." + "A" * 22 + "." + "B" * 42 + " ") * (n // 70),
             "-sk_live_ run": ("-sk_" + "live_") * (n // 9),
             "-sk_org_ run": ("-sk_" + "org_") * (n // 8),
             "short Stripe org keys": (
@@ -969,7 +1283,34 @@ class TestPatternCost(unittest.TestCase):
             "short GitLab JWTs": (
                 "-gl" + "cbt-eyJ" + "a" * 10 + ".eyJ" + "a" * 10 + "." + "a" * 19 + " "
             ) * (n // 55),
+            "xapp- run": ("xapp" + "-") * (n // 5),
+            "xapp-1- run": (".xapp" + "-1-") * (n // 8),
+            "xwfp- run": ("xwfp" + "-") * (n // 5),
+            "xoxe run": "xoxe" * (n // 4),
+            "xoxe.xapp- run": ("xoxe" + ".xapp-") * (n // 10),
+            "short Slack app tokens": ("xapp" + "-1-" + "a" * 19 + " ") * (n // 27),
             "GitLab JWT headers": ("-gl" + "cbt-eyJ" + "a" * 10 + ".") * (n // 21),
+            "dckr_pat_ run": ("dckr" + "_pat_") * (n // 9),
+            "URL parameters": "://" + "?token&token=" * (n // 13),
+            "URL separators": "://" + "?&#;" * (n // 4),
+            "URL starts": "://?a" * (n // 5),
+            "long URL parameter name": "://?" + "a" * n,
+            "open URL braces": "://h" + ";password={" * (n // 11),
+            "open URL braces with }}": "://h" + ";a={}}" * (n // 6),
+            "open URL braces with text and }}": "://h" + (";a={" + "b" * 40 + "}}") * (n // 46),
+            "open URL braces with {": "://h" + ";a={b{{{" * (n // 8),
+            "open braces of other URL parameters": "://h" + ";a={" * (n // 4),
+            "escaped URL separators": "://" + "\\u0026a" * (n // 7),
+            "header options": '-H "token: ' * (n // 11),
+            "header options with values": '-H "token: a" ' * (n // 14),
+            "header options without a value": '-H "token:' * (n // 10),
+            "header option with a long value": '-H "token: ' + "a" * n,
+            "header option with spaces": '-H "token:' + " " * n,
+            "header option with backslashes": '-H "token: ' + "\\" * n,
+            "option letters": "-" + "aaaaaaaaH" * (n // 9),
+            "option starts": "-aaaaaaaa " * (n // 10),
+            "option spaces": "-H " + " " * n,
+            "short Docker tokens": ("-dckr" + "_pat_" + "a" * 26 + " ") * (n // 37),
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -989,6 +1330,9 @@ class TestPatternCost(unittest.TestCase):
             "spaced words": self.BEGIN + "\n" + "a " * 160_000,
             "blank lines, then END": "\n" * 320_000 + self.END,
             "spaced words, then END": "a " * 160_000 + "\n" + self.END,
+            "header value": '-H "token: ' + "a" * 320_000,
+            "header value with backslashes": '-H "token: ' + "\\" * 320_000,
+            "header value without quotes": "-H token:" + "a" * 320_000,
         }
         for name, text in shapes.items():
             with self.subTest(name):
@@ -999,6 +1343,163 @@ class TestPatternCost(unittest.TestCase):
                 finally:
                     tracemalloc.stop()
                 self.assertLess(peak, 8_000_000)
+
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "redact", "secret-patterns.json")
+
+# The regexes each pattern's code uses besides its own. Add a new one here, so
+# its features are counted.
+HELPER_REGEXES = {
+    "private-key-block": ("_PEM_FIRST_RUN", "_PEM_STEPS", "_PEM_GAPS", "_PEM_LINE_START"),
+    "private-key-tail": ("_PEM_LINE_PREFIX", "_PEM_TAIL_LINE", "_PEM_TAIL_RUN"),
+    "basic-auth": ("_WORD_CHAR", "_INNER_SCHEME_START"),
+    "url-parameter": (
+        "_URL_PARAMETER", "_QUERY_VALUE", "_SEMICOLON_PLAIN", "_SEMICOLON_VALUE", "_MARKER",
+    ),
+    "header-option": ("_NO_HEADER_SECRET",),
+}
+
+
+# Provider prefixes that secret scanners such as GitHub push protection look
+# for, which no case in the fixture may spell out.
+SCANNED_PREFIX = re.compile(
+    r"-----BEGIN|[rs]k_(?:live|test)_|sk_org_|whsec_|AIza"
+    r"|gl(?:pat|ptt|dt|rtr?|rct|cbt|ft|imt|agent|oas|soat|ffct|wt)-"
+    r"|npm_|hf_|dckr_|ASIA|AKIA|hv[sbr]\.|xox|xapp-|xwfp-|pypi-AgE|SG\."
+    r"|sk-(?:ant|proj|svcacct|admin|None)-|(?<![A-Za-z0-9])sk-[A-Za-z0-9]{8}"
+    r"|gh[pousr]_|github_pat_"
+)
+
+
+def regex_features(source):
+    """Return the features of a regex that RE2-style engines lack."""
+    found = set()
+
+    def walk(node):
+        if isinstance(node, sre_parse.SubPattern):
+            for op, av in node.data:
+                if op in (sre_parse.ASSERT, sre_parse.ASSERT_NOT):
+                    found.add("lookahead" if av[0] == 1 else "lookbehind")
+                elif op == sre_parse.GROUPREF:
+                    found.add("backreference")
+                elif op == sre_parse.GROUPREF_EXISTS:
+                    found.add("conditional")
+                walk(av)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                walk(item)
+
+    walk(sre_parse.parse(source))
+    return found
+
+
+class TestSecretPatternFixture(unittest.TestCase):
+    """The shared cases in tests/fixtures/redact/ hold for this code.
+
+    Other implementations of the patterns run the same file, so a change to
+    a pattern must update it. See tests/fixtures/redact/README.md.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(FIXTURE, encoding="utf-8") as f:
+            cls.raw = f.read()
+        cls.fixture = json.loads(cls.raw)
+        cls.patterns = {entry["id"]: entry for entry in cls.fixture["patterns"]}
+        cls.text_patterns = [e for e in cls.fixture["patterns"] if e["applies_to"] == "text"]
+
+    def test_schema(self):
+        fixture = self.fixture
+        self.assertEqual(fixture["schema"], "agent-strace-secret-patterns/v1")
+        self.assertEqual(fixture["marker_format"].format(marker="jwt"), redaction_marker("jwt"))
+        self.assertEqual(len(self.patterns), len(fixture["patterns"]), "pattern ids repeat")
+        features = set(fixture["regex_features"]["values"])
+        for entry in fixture["patterns"]:
+            with self.subTest(entry["id"]):
+                self.assertIn(entry["applies_to"], ("text", "data"))
+                self.assertIn(entry["confidence"], fixture["confidence_levels"])
+                self.assertIn(entry["logic"], fixture["logic"])
+                self.assertLessEqual(set(entry["regex_features"]), features)
+
+    def test_patterns_follow_the_code(self):
+        self.assertEqual(
+            [e["marker"] for e in self.text_patterns], [p.kind for p in SECRET_PATTERNS]
+        )
+        for order, (entry, secret) in enumerate(zip(self.text_patterns, SECRET_PATTERNS)):
+            with self.subTest(entry["id"]):
+                self.assertEqual(entry["order"], order)
+                self.assertEqual(
+                    entry["python_regex"],
+                    secret.pattern.pattern,
+                    "set python_regex to " + json.dumps(secret.pattern.pattern),
+                )
+                if type(secret) is not redact_module.SecretPattern:
+                    logic = "scanner"
+                elif secret.replace is not None:
+                    logic = "per-match"
+                else:
+                    logic = "substitute"
+                self.assertEqual(entry["logic"], logic)
+        self.assertEqual(self.fixture["sensitive_keys"]["names"], sorted(SENSITIVE_KEYS))
+        self.assertEqual(self.patterns["sensitive-key"]["applies_to"], "data")
+
+    def test_regex_features_follow_the_code(self):
+        for entry, secret in zip(self.text_patterns, SECRET_PATTERNS):
+            regexes = [secret.pattern.pattern] + [
+                getattr(redact_module, name).pattern for name in HELPER_REGEXES.get(entry["id"], ())
+            ]
+            found = set().union(*map(regex_features, regexes))
+            with self.subTest(entry["id"]):
+                self.assertEqual(entry["regex_features"], sorted(found))
+
+    def test_every_helper_regex_is_listed(self):
+        listed = {name for names in HELPER_REGEXES.values() for name in names}
+        own = {id(secret.pattern) for secret in SECRET_PATTERNS}
+        for name, value in vars(redact_module).items():
+            if isinstance(value, re.Pattern) and id(value) not in own:
+                with self.subTest(name):
+                    self.assertIn(name, listed, "add it to HELPER_REGEXES")
+
+    def test_text_cases(self):
+        for case in self.fixture["text_cases"]:
+            with self.subTest(case["id"]):
+                self.assertEqual(redact_value(case["input"]), case["output"])
+                self.assertEqual(_contains_secret(case["input"]), case["redacted"])
+
+    def test_data_cases(self):
+        for case in self.fixture["data_cases"]:
+            with self.subTest(case["id"]):
+                self.assertEqual(redact_data(case["input"]), case["output"])
+
+    def test_each_pattern_has_cases_both_ways(self):
+        cases = self.fixture["text_cases"] + self.fixture["data_cases"]
+        ids = [case["id"] for case in cases]
+        self.assertEqual(len(ids), len(set(ids)), "case ids repeat")
+        seen = {(case["pattern"], case["redacted"]) for case in cases}
+        for pattern in self.patterns:
+            with self.subTest(pattern):
+                self.assertIn((pattern, True), seen, "no case is redacted")
+                self.assertIn((pattern, False), seen, "no case is kept")
+        for case in cases:
+            with self.subTest(case["id"]):
+                entry = self.patterns[case["pattern"]]
+                self.assertEqual(case["redacted"], case["output"] != case["input"])
+                if case["redacted"]:
+                    output = json.dumps(case["output"])
+                    self.assertIn(redaction_marker(entry["marker"]), output)
+
+    def test_file_spells_out_no_provider_key(self):
+        # Secret scanners would flag the file. Spell one character of the
+        # prefix as a JSON \u escape instead, as in "-----\u0042EGIN". A
+        # scanner's rules differ from these patterns, so the cases escape
+        # every prefix it looks for, in kept cases too.
+        for entry, secret in zip(self.text_patterns, SECRET_PATTERNS):
+            if entry["confidence"] == "high":
+                with self.subTest(entry["id"]):
+                    self.assertFalse(secret.found_in(self.raw))
+        cases = self.raw[self.raw.index('"text_cases"') :]
+        found = SCANNED_PREFIX.search(cases)
+        self.assertIsNone(found, found and cases[found.start() - 40 : found.end() + 40])
 
 
 if __name__ == "__main__":
